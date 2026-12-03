@@ -157,7 +157,10 @@ class CameraController private constructor(private val context: Context) {
         val selected = settings.state.value
         if (selected.sonySelected && !config.sonyCamera) {
             startWifiConnection(ConnectionPhase.BLUETOOTH) { WifiPlan(sony.connection(selected.sonyAddress, config)) }
-        } else startWifiConnection(ConnectionPhase.PHONE_WIFI) { WifiPlan(config) }
+        } else {
+            val make = if (config.sonyCamera) CameraMake.SONY else selected.selectedCamera?.make ?: CameraMake.OTHER
+            startWifiConnection(ConnectionPhase.PHONE_WIFI, make) { WifiPlan(config) }
+        }
     }
 
     @Synchronized fun retryConnection() {
@@ -172,20 +175,24 @@ class CameraController private constructor(private val context: Context) {
     }
 
     @Synchronized
-    private fun startWifiConnection(initialPhase: ConnectionPhase, prepare: suspend ((ConnectionPhase, String) -> Unit) -> WifiPlan) {
+    private fun startWifiConnection(
+        initialPhase: ConnectionPhase, make: CameraMake = settings.state.value.selectedCamera?.make ?: CameraMake.OTHER,
+        prepare: suspend ((ConnectionPhase, String) -> Unit) -> WifiPlan
+    ) {
         location.sonyStopped = false
         CameraService.start(context)
         preferWifi()
         disconnectWifi()
         val generation = connectionGeneration
         mutableState.update { it.copy(connecting = true, busy = true, connectionPhase = initialPhase, manuallyDisconnected = false,
-            protocolDiagnostic = null, bluetoothAssisted = initialPhase == ConnectionPhase.BLUETOOTH, stage = "正在准备相机连接", message = null) }
+            protocolDiagnostic = null, connectionMake = make, connectionTrail = listOf(initialPhase),
+            bluetoothAssisted = initialPhase == ConnectionPhase.BLUETOOTH, stage = "正在准备相机连接", message = null) }
         connectionJob = scope.launch {
             var attempt: PtpLink? = null
             fun progress(phase: ConnectionPhase, message: String) {
                 synchronized(this@CameraController) {
                     ensureGeneration(generation)
-                    mutableState.update { it.copy(connectionPhase = phase, stage = message) }
+                    mutableState.update { it.copy(connectionPhase = phase, connectionTrail = it.connectionTrail - phase + phase, stage = message) }
                 }
             }
             val networkLost: (Throwable) -> Unit = { cause -> scope.launch { connectionLost(generation, cause, networkLost = true) } }
@@ -250,7 +257,8 @@ class CameraController private constructor(private val context: Context) {
                     }
                     identity = cameraIdentity
                     mutableState.update { it.copy(connected = true, connecting = false, busy = false, connectionPhase = ConnectionPhase.READY,
-                        cameraName = device.optString("model"), make = session.make, stage = "已连接，可导入原片", sourceId = identity,
+                        cameraName = device.optString("model"), connectionMake = session.make, make = session.make,
+                        stage = "已连接，可导入原片", sourceId = identity,
                         activeCameraId = activeId, generation = generation, indexed = 0, total = 0, hasMore = false,
                         catalogIds = emptySet(), protocolDiagnostic = null) }
                 }
@@ -300,7 +308,9 @@ class CameraController private constructor(private val context: Context) {
         }
         disconnectWifi(message)
         if (networkLost || error !is PtpResponseException) mutableState.update {
-            it.copy(protocolDiagnostic = if (networkLost) "Android Wi-Fi · 本次连接的网络已丢失" else "PTP/IP · ${error.javaClass.simpleName}")
+            val trail = if (networkLost) it.connectionTrail - ConnectionPhase.PHONE_WIFI + ConnectionPhase.PHONE_WIFI else it.connectionTrail
+            it.copy(connectionTrail = trail,
+                protocolDiagnostic = if (networkLost) "Android Wi-Fi · 本次连接的网络已丢失" else "PTP/IP · ${error.javaClass.simpleName}")
         }
         releaseWifiPreference()
     }
@@ -385,6 +395,7 @@ class CameraController private constructor(private val context: Context) {
         repairingCameraId = known?.id.takeIf { repair }
         val pairingSony = camera.make == CameraMake.SONY
         mutableState.update { it.copy(connecting = true, busy = true, connectionPhase = ConnectionPhase.BLUETOOTH,
+            connectionTrail = listOf(ConnectionPhase.BLUETOOTH), connectionMake = camera.make,
             pairingTarget = camera, stage = "正在准备蓝牙配对", message = null, protocolDiagnostic = null) }
         connectionJob = scope.launch {
             try {

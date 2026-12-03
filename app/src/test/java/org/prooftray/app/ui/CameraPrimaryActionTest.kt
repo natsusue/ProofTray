@@ -6,12 +6,21 @@ import org.prooftray.app.camera.AutoDownloadState
 import org.prooftray.app.camera.BleCamera
 import org.prooftray.app.camera.BleState
 import org.prooftray.app.camera.CameraMake
+import org.prooftray.app.camera.CameraState
 import org.prooftray.app.camera.ConnectionPhase
 import org.prooftray.app.camera.disconnected
 import org.prooftray.app.domain.AppSettings
 import org.prooftray.app.domain.SavedCamera
 
 class CameraPrimaryActionTest {
+    @Test fun manualWifiSkipsBluetoothAndKeepsTheFailedSessionStep() {
+        val trail = listOf(ConnectionPhase.PHONE_WIFI, ConnectionPhase.PTP)
+        val failed = CameraState(connectionPhase = ConnectionPhase.FAILED, connectionTrail = trail)
+        assertEquals(StepStatus.SKIPPED, failed.stepStatus(ConnectionPhase.BLUETOOTH))
+        assertEquals(StepStatus.DONE, failed.stepStatus(ConnectionPhase.PHONE_WIFI))
+        assertEquals(StepStatus.FAILED, failed.stepStatus(ConnectionPhase.PTP))
+    }
+
     private val empty = LibraryUiState(ble = BleState(adapterEnabled = true))
     private val nikon = empty.copy(settings = AppSettings().withCamera(SavedCamera("1", CameraMake.NIKON, "Nikon", "nikon")),
         camera = empty.camera.copy(make = CameraMake.NIKON))

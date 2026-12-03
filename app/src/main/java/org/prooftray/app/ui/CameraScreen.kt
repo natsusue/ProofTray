@@ -2,30 +2,31 @@ package org.prooftray.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,7 +39,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -58,7 +62,6 @@ internal fun CameraScreen(
     var panel by rememberSaveable { mutableStateOf(initialPanel) }
     var manualMode by rememberSaveable(state.settings.selectedCameraId) { mutableStateOf(CameraMode.AP) }
     var menu by remember { mutableStateOf(false) }
-    var pendingSwitch by remember(state.settings.selectedCameraId) { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     fun openPanel(next: CameraPanel?) {
         menu = false
         if (panel == CameraPanel.SEARCH && next != panel) actions.onStopBleScan()
@@ -67,27 +70,8 @@ internal fun CameraScreen(
     }
     BackHandler(enabled = panel != null) { openPanel(null) }
     val summary = cameraConnectionSummary(state)
-    val addReason = when {
-        state.cameraTransferRunning -> "请先完成或停止当前传图"
-        state.camera.connected -> "请先断开当前相机"
-        summary.busy -> "等待当前连接操作完成"
-        !state.ble.adapterEnabled -> "请先打开手机蓝牙"
-        else -> null
-    }
-    fun switchTo(label: String, change: () -> Unit) {
-        if (state.cameraSelectionBlock != null) return
-        if (state.hasCameraConnection) pendingSwitch = label to change else change()
-    }
-    fun selectCamera(id: String) {
-        val target = state.settings.cameras.firstOrNull { it.id == id } ?: return
-        if (id == state.settings.selectedCameraId && state.camera.pairingTarget == null &&
-            (!state.camera.connected || state.camera.activeCameraId == id)) {
-            openPanel(null)
-        } else switchTo(target.selectionLabel(state.settings.cameras)) {
-            openPanel(null)
-            actions.onSelectCamera(id)
-        }
-    }
+    val addReason = state.addCameraBlockReason(summary)
+    val switcher = rememberCameraSwitcher(state, actions) { openPanel(null) }
     val saved = state.settings.selectedAddress.isNotBlank()
     val nikon = state.hasSelectedNikon
     val pairing = state.camera.pairingTarget
@@ -115,6 +99,13 @@ internal fun CameraScreen(
                         IconButton(onClick = { menu = true }) { AppIcon(AppGlyph.MORE, "连接选项") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             ConnectionMenuItem("添加新相机", addReason) { openPanel(CameraPanel.SEARCH) }
+                            if (!state.camera.connected) {
+                                ConnectionMenuItem("通过局域网连接", "等待当前连接操作完成".takeIf { summary.busy }) {
+                                    manualMode = CameraMode.STA
+                                    openPanel(CameraPanel.MANUAL)
+                                    actions.onDiscoverCamera()
+                                }
+                            }
                             ConnectionMenuItem("手动连接相机热点", "等待当前连接操作完成".takeIf { summary.busy }) {
                                 manualMode = CameraMode.AP
                                 openPanel(CameraPanel.MANUAL)
@@ -129,33 +120,31 @@ internal fun CameraScreen(
                         Text(summary.detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+                if (state.camera.connectionTrail.isNotEmpty() &&
+                    state.camera.connectionPhase !in setOf(ConnectionPhase.IDLE, ConnectionPhase.DISCONNECTING)) {
+                    ConnectionSteps(state.camera)
+                }
                 if (failed) {
                     ErrorNotice(state.camera.message ?: summary.detail.ifBlank { "Wi-Fi 连接未完成" }) {
                         if (nikon && !state.camera.bluetoothAssisted) TextButton(onClick = actions.onRetryConnection) { Text("重试上次连接") }
                         TextButton(onClick = { openPanel(CameraPanel.DIAGNOSTICS) }) { Text("诊断") }
                     }
+                    ConnectionTroubleshooting(state.camera.connectionMake)
                 } else state.camera.message?.let { ErrorNotice(it) }
                 if (summary.busy) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
-                if (primary.action != CameraAction.NONE && (primary.action != CameraAction.ADD || panel != CameraPanel.SEARCH)) {
+                if (primary.action != CameraAction.NONE && panel != CameraPanel.MANUAL && panel != CameraPanel.SEARCH) {
                     PrimaryAction(primary.label, {
                         performCameraAction(primary.action, actions, onBrowse, ::openPanel)
-                    }, enabled = primary.action != CameraAction.NONE, modifier = Modifier.fillMaxWidth(), glyph = primary.glyph)
-                }
-                val lanOpen = panel == CameraPanel.MANUAL && manualMode == CameraMode.STA
-                OutlinedButton(onClick = {
-                    if (lanOpen) openPanel(null) else {
-                        manualMode = CameraMode.STA
-                        openPanel(CameraPanel.MANUAL)
-                        actions.onDiscoverCamera()
-                    }
-                }, enabled = !summary.busy, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (lanOpen) "收起局域网连接" else "通过同一局域网连接")
+                    }, modifier = Modifier.fillMaxWidth(), glyph = primary.glyph)
                 }
                 key(state.settings.selectedCameraId) {
                     ManualConnection(state, actions, visible = panel == CameraPanel.MANUAL, mode = manualMode,
-                        onModeChange = { manualMode = it }, onRegister = onRegister)
+                        onModeChange = { manualMode = it }, onRegister = onRegister, onConnect = { config ->
+                            openPanel(null)
+                            actions.onConnectCamera(config)
+                        })
                 }
                 if (nikon) {
                     val wifi = state.camera.connected
@@ -188,7 +177,7 @@ internal fun CameraScreen(
                 val canDisconnect = state.camera.connected || state.camera.sonyControlConnected ||
                     state.ble.authenticated || state.automatic.transferring
                 if (!summary.busy && canDisconnect) {
-                    OutlinedButton(onClick = actions.onDisconnectCamera, modifier = Modifier.fillMaxWidth()) { Text("断开相机") }
+                    TextButton(onClick = actions.onDisconnectCamera) { Text("断开相机") }
                 }
                 if (nikon && !summary.busy && state.ble.adapterEnabled && !state.camera.connected) {
                     if (state.automatic.transferring) TextButton(onClick = actions.onDisconnectControl) { Text("停止蓝牙接收") }
@@ -204,17 +193,18 @@ internal fun CameraScreen(
                     if (!state.ble.scanning && state.ble.cameras.isEmpty()) Text("未发现相机")
                     state.ble.cameras.forEach { camera ->
                         val target = state.settings.cameras.singleOrNull { it.make == camera.make && camera.address.equals(it.controlAddress, true) }
-                        OutlinedButton(onClick = {
-                            if (target != null && target.hasScanRegistration) selectCamera(target.id)
-                            else switchTo(camera.name) { panel = null; actions.onConnectBle(camera) }
-                        }, enabled = (target?.hasScanRegistration == true || camera.pairingAvailable) && addReason == null,
-                            modifier = Modifier.fillMaxWidth()) {
-                            Text(when {
-                                target?.hasScanRegistration == true -> "${target.selectionLabel(state.settings.cameras)} · 已保存"
-                                target != null && camera.pairingAvailable -> "${target.selectionLabel(state.settings.cameras)} · 完成配对"
-                                camera.pairingAvailable -> camera.name
-                                else -> "${camera.name} · 请在机身打开「智能手机连接」"
-                            })
+                        val registered = target?.hasScanRegistration == true
+                        val status = when {
+                            addReason != null -> addReason
+                            registered -> "已保存"
+                            !camera.pairingAvailable -> "请在机身打开「智能手机连接」"
+                            target != null -> "待完成配对"
+                            else -> "可配对"
+                        }
+                        DiscoveredCameraRow(camera.make, target?.selectionLabel(state.settings.cameras) ?: camera.name, status,
+                            enabled = (registered || camera.pairingAvailable) && addReason == null) {
+                            if (target != null && registered) switcher.selectCamera(target.id)
+                            else switcher.switchTo(camera.name) { panel = null; actions.onConnectBle(camera) }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -266,15 +256,25 @@ internal fun CameraScreen(
         }
     }
     if (panel == CameraPanel.DEVICES) {
-        CameraDeviceSheet(state, actions, addReason, ::selectCamera, { openPanel(CameraPanel.SEARCH) }, { openPanel(null) })
+        CameraDeviceSheet(state, actions, addReason, switcher, { openPanel(CameraPanel.SEARCH) }, { openPanel(null) })
     }
-    pendingSwitch?.let { (target, change) ->
-        val source = state.currentCameraLabel
-        AlertDialog(onDismissRequest = { pendingSwitch = null }, title = { Text("断开 $source 并切换到 $target？") },
-            text = state.cameraSelectionBlock?.let { reason -> { Text(reason) } },
-            confirmButton = { TextButton(onClick = { pendingSwitch = null; change() }, enabled = state.cameraSelectionBlock == null) { Text("切换") } },
-            dismissButton = { TextButton(onClick = { pendingSwitch = null }) { Text("取消") } })
-    }
+}
+
+@Composable
+private fun DiscoveredCameraRow(make: CameraMake, name: String, status: String, enabled: Boolean, onClick: () -> Unit) {
+    ListItem(headlineContent = { Text(name.ifBlank { "相机" }) }, supportingContent = { Text(status) },
+        leadingContent = {
+            Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer) {
+                Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                    when (make) {
+                        CameraMake.NIKON -> Text("Nikon", style = MaterialTheme.typography.labelSmall)
+                        CameraMake.SONY -> Text("SONY", style = MaterialTheme.typography.labelSmall)
+                        CameraMake.OTHER -> AppIcon(AppGlyph.CAMERA, "相机")
+                    }
+                }
+            }
+        }, colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.55f).clickable(enabled = enabled, role = Role.Button, onClick = onClick))
 }
 
 @Composable
@@ -290,7 +290,7 @@ private fun ConnectionMenuItem(title: String, disabledReason: String?, onClick: 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ManualConnection(state: LibraryUiState, actions: LibraryActions, visible: Boolean, mode: CameraMode,
-    onModeChange: (CameraMode) -> Unit, onRegister: () -> Unit) {
+    onModeChange: (CameraMode) -> Unit, onRegister: () -> Unit, onConnect: (CameraConnection) -> Unit) {
     var apHost by rememberSaveable { mutableStateOf("") }
     var staHost by rememberSaveable { mutableStateOf("") }
     var discoveredSonyHost by rememberSaveable { mutableStateOf("") }
@@ -329,13 +329,13 @@ private fun ManualConnection(state: LibraryUiState, actions: LibraryActions, vis
                     modifier = Modifier.fillMaxWidth())
                 TextButton(onClick = actions.onDiscoverCamera, enabled = enabled) { Text("搜索局域网相机") }
                 state.cameraEndpoints.forEach { endpoint ->
-                    OutlinedButton(onClick = {
+                    val selected = staHost == endpoint.host && port == endpoint.port.toString()
+                    val status = "${endpoint.host}:${endpoint.port} · " + if (selected) "已选中" else "局域网已发现"
+                    DiscoveredCameraRow(endpoint.make, endpoint.name, status, enabled) {
                         staHost = endpoint.host
                         port = endpoint.port.toString()
                         discoveredSonyHost = if (endpoint.make == CameraMake.SONY) endpoint.host else ""
                         if (endpoint.make != CameraMake.SONY) manualAuth = false
-                    }, enabled = enabled) {
-                        Text("${endpoint.name} · ${endpoint.host}")
                     }
                 }
                 if (state.camera.connected && state.camera.make == CameraMake.NIKON) {
@@ -364,12 +364,12 @@ private fun ManualConnection(state: LibraryUiState, actions: LibraryActions, vis
             }
             PrimaryAction("连接", onClick = {
                 val discoveredSony = mode == CameraMode.STA && discoveredSonyHost.isNotBlank() && host == discoveredSonyHost
-                if (portNumber != null) actions.onConnectCamera(CameraConnection(mode, host, portNumber,
+                if (portNumber != null) onConnect(CameraConnection(mode, host, portNumber,
                     if (mode == CameraMode.AP) ssid else "", if (mode == CameraMode.AP) password else "",
                     sonyAccess = access, sonyCamera = manualAuth || (discoveredSony && !state.settings.sonySelected)))
                 if (manualAuth) secret = ""
             }, modifier = Modifier.fillMaxWidth(), enabled = enabled && portNumber != null && portNumber in 1..65535 &&
-                (!manualAuth || access != null) && (mode == CameraMode.AP || host.isNotBlank()), glyph = AppGlyph.CAMERA)
+                (!manualAuth || access != null) && (mode == CameraMode.AP || host.isNotBlank()), glyph = AppGlyph.WIFI)
         }
     }
 }

@@ -44,9 +44,58 @@ internal val LibraryUiState.currentCameraLabel: String get() {
 
 private enum class CameraActionForEntry { RENAME, REMOVE, REPAIR }
 
+internal fun LibraryUiState.addCameraBlockReason(summary: CameraConnectionSummary = cameraConnectionSummary(this)): String? = when {
+    cameraTransferRunning -> "请先完成或停止当前传图"
+    camera.connected -> "请先断开当前相机"
+    summary.busy -> "等待当前连接操作完成"
+    !ble.adapterEnabled -> "请先打开手机蓝牙"
+    else -> null
+}
+
+internal class CameraSwitcher(val selectCamera: (String) -> Unit, val switchTo: (String, () -> Unit) -> Unit)
+
+@Composable
+internal fun rememberCameraSwitcher(state: LibraryUiState, actions: LibraryActions, onSelected: () -> Unit): CameraSwitcher {
+    var pending by remember(state.settings.selectedCameraId) { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    fun switchTo(label: String, change: () -> Unit) {
+        if (state.cameraSelectionBlock != null) return
+        if (state.hasCameraConnection) pending = label to change else change()
+    }
+    fun selectCamera(id: String) {
+        val target = state.settings.cameras.firstOrNull { it.id == id } ?: return
+        if (id == state.settings.selectedCameraId && state.camera.pairingTarget == null &&
+            (!state.camera.connected || state.camera.activeCameraId == id)) {
+            onSelected()
+        } else switchTo(target.selectionLabel(state.settings.cameras)) {
+            onSelected()
+            actions.onSelectCamera(id)
+        }
+    }
+    pending?.let { (target, change) ->
+        val source = state.currentCameraLabel
+        AlertDialog(onDismissRequest = { pending = null }, title = { Text("断开 $source 并切换到 $target？") },
+            text = state.cameraSelectionBlock?.let { reason -> { Text(reason) } },
+            confirmButton = { TextButton(onClick = { pending = null; change() }, enabled = state.cameraSelectionBlock == null) { Text("切换") } },
+            dismissButton = { TextButton(onClick = { pending = null }) { Text("取消") } })
+    }
+    return CameraSwitcher(::selectCamera, ::switchTo)
+}
+
 @Composable
 internal fun CameraDeviceSheet(
-    state: LibraryUiState, actions: LibraryActions, addReason: String?, select: (String) -> Unit, add: () -> Unit, dismiss: () -> Unit
+    state: LibraryUiState, actions: LibraryActions, addReason: String?, switcher: CameraSwitcher, add: () -> Unit, dismiss: () -> Unit
+) {
+    AppSheet("我的相机", dismiss, actions = {
+        TextButton(onClick = add, enabled = addReason == null) { Text("添加新相机") }
+        TextButton(onClick = dismiss) { Text("关闭") }
+    }, compact = true) {
+        CameraDeviceList(state, actions, addReason, switcher, onRepair = { dismiss(); actions.onRepairSelectedCamera() })
+    }
+}
+
+@Composable
+internal fun CameraDeviceList(
+    state: LibraryUiState, actions: LibraryActions, addReason: String?, switcher: CameraSwitcher, onRepair: () -> Unit
 ) {
     val selected = state.settings.selectedCameraId
     val cameras = remember(state.settings.cameras, selected) {
@@ -57,10 +106,7 @@ internal fun CameraDeviceSheet(
     val context = LocalContext.current
     val target = cameras.firstOrNull { it.id == targetId }
     val selectionBlock = state.cameraSelectionBlock
-    AppSheet("我的相机", dismiss, actions = {
-        TextButton(onClick = add, enabled = addReason == null) { Text("添加新相机") }
-        TextButton(onClick = dismiss) { Text("关闭") }
-    }, compact = true) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (cameras.isEmpty()) Text("尚未添加相机")
         for (camera in cameras) {
             val label = camera.selectionLabel(cameras)
@@ -78,7 +124,8 @@ internal fun CameraDeviceSheet(
             val brand = when (camera.make) { CameraMake.NIKON -> "尼康"; CameraMake.SONY -> "索尼"; CameraMake.OTHER -> "相机" }
             val details = listOfNotNull(brand, camera.name.takeIf { camera.alias.isNotBlank() && it.isNotBlank() }, status)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f).clickable(enabled = current || selectionBlock == null) { select(camera.id) }.padding(vertical = 6.dp),
+                Row(Modifier.weight(1f).clickable(enabled = current || selectionBlock == null) { switcher.selectCamera(camera.id) }
+                    .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f)) {
                         Text(label, style = MaterialTheme.typography.titleMedium)
@@ -133,7 +180,7 @@ internal fun CameraDeviceSheet(
             AlertDialog(onDismissRequest = cancel, title = { Text("重新配对 $name？") }, text = {
                 Text("请先在这台机身上打开智能手机配对。完成后会更新现有的相机记录。")
             }, confirmButton = {
-                TextButton(onClick = { cancel(); dismiss(); actions.onRepairSelectedCamera() }, enabled = addReason == null) { Text("开始配对") }
+                TextButton(onClick = { cancel(); onRepair() }, enabled = addReason == null) { Text("开始配对") }
             }, dismissButton = { TextButton(onClick = cancel) { Text("取消") } })
         }
         null -> Unit

@@ -9,6 +9,7 @@ internal data class BrowseProgress(
 /** Disconnecting releases UI work flags; download tasks and user pause choices remain intact. */
 internal fun CameraState.disconnected(nextGeneration: Int, reason: String? = null): CameraState = copy(
     connected = false, connecting = false, busy = false, transmissionPaused = false, generation = nextGeneration,
+    connectionTrail = if (reason == null) emptyList() else connectionTrail,
     connectionPhase = if (reason == null) ConnectionPhase.IDLE else ConnectionPhase.FAILED,
     stage = if (reason == null) "相机未连接" else "连接已断开", message = reason, pairingCode = null,
     sourceId = "", activeCameraId = null, hasMore = false, catalogIds = emptySet(), catalogError = null, catalogStopped = false,

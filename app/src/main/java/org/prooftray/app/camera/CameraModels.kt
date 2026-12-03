@@ -31,6 +31,7 @@ data class CameraState(
     val catalogStopped: Boolean = false, val catalogError: String? = null, val catalogReadId: Long = 0,
     val catalogDates: List<SonyCaptureDay> = emptyList(), val catalogStartDay: SonyCaptureDay? = null, val transmissionPaused: Boolean = false,
     val connecting: Boolean = false, val connectionPhase: ConnectionPhase = ConnectionPhase.IDLE, val bluetoothAssisted: Boolean = false,
+    val connectionTrail: List<ConnectionPhase> = emptyList(), val connectionMake: CameraMake = CameraMake.OTHER,
     val make: CameraMake = CameraMake.OTHER, val protocolDiagnostic: String? = null, val manuallyDisconnected: Boolean = false,
     val sonyControlConnected: Boolean = false, val pairingTarget: BleCamera? = null, val activeCameraId: String? = null
 ) {

@@ -83,9 +83,9 @@ internal fun SettingsScreen(
         AppSheet(selected.title, dismiss, actions = { TextButton(onClick = dismiss) { Text("完成") } }, compact = true) {
             LibraryErrorNotice(state, actions)
             when (selected) {
-                SettingsSection.DEVICES -> DevicesSettings(state, actions) {
+                SettingsSection.DEVICES -> DevicesSettings(state, actions) { panel ->
                     section = null
-                    onCamera(if (settings.cameras.isEmpty()) CameraPanel.SEARCH else CameraPanel.DEVICES)
+                    onCamera(panel)
                 }
                 SettingsSection.AUTO -> {
                     SettingSwitch("自动导入", settings.automaticEnabled) { enabled ->
@@ -110,7 +110,7 @@ internal fun SettingsScreen(
                     }
                 }
                 SettingsSection.IMPORT -> {
-                    if (settings.sonySelected) Text("导入相机原片")
+                    if (settings.sonySelected) Text("索尼机身仅支持导入原格式原片")
                     else ChoiceRow(DownloadVariant.entries, settings.manualVariant, DownloadVariant::label, actions.onSetManualVariant)
                     Text("每批加载与导入上限", style = MaterialTheme.typography.labelLarge)
                     CatalogBatchOptions(state.camera.catalogBatchSize, actions.onSetBatchSize)
@@ -146,10 +146,11 @@ private fun ImportHistoryControl(state: LibraryUiState, onClear: () -> Unit) {
     var confirming by rememberSaveable { mutableStateOf(false) }
     val reason = if (state.clearingImportHistory) "正在清除导入历史" else importHistoryBlockReason(state.camera.tasks, state.automatic)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { confirming = true }, enabled = !state.clearingImportHistory,
+        TextButton(onClick = { confirming = true }, enabled = reason == null,
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("清除导入历史") }
         Text("${state.importHistoryCount} 条", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.End)
     }
+    if (reason != null) Text(reason, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (confirming) AlertDialog(onDismissRequest = { confirming = false }, title = { Text("清除 ${state.importHistoryCount} 条导入历史？") },
         text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("不在手机上的相机照片会重新显示为未导入，再次导入可能产生重复文件。")
@@ -176,12 +177,14 @@ private fun SettingsRow(title: String, glyph: AppGlyph, value: String? = null, o
 }
 
 @Composable
-private fun DevicesSettings(state: LibraryUiState, actions: LibraryActions, onCamera: () -> Unit) {
+private fun DevicesSettings(state: LibraryUiState, actions: LibraryActions, onCamera: (CameraPanel?) -> Unit) {
     val settings = state.settings
     var advanced by rememberSaveable(settings.selectedCameraId) { mutableStateOf(false) }
     val hasCameras = settings.cameras.isNotEmpty()
-    Text(settings.selectedName.ifBlank { if (hasCameras) "请选择相机" else "尚未添加相机" }, style = MaterialTheme.typography.titleMedium)
-    TextButton(onClick = onCamera) { Text(if (hasCameras) "我的相机（${settings.cameras.size}）" else "添加相机") }
+    val addReason = state.addCameraBlockReason()
+    val switcher = rememberCameraSwitcher(state, actions, onSelected = {})
+    CameraDeviceList(state, actions, addReason, switcher, onRepair = { onCamera(null); actions.onRepairSelectedCamera() })
+    TextButton(onClick = { onCamera(CameraPanel.SEARCH) }, enabled = addReason == null) { Text("添加新相机") }
     if (settings.sonySelected || (hasCameras && settings.selectedCameraId == null)) return
     val otherDevices = settings.cameras.filter { it.id != settings.selectedCameraId }
     fun available(device: BleCamera) = device.make != CameraMake.SONY && otherDevices.none {
