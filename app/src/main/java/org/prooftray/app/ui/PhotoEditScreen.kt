@@ -21,7 +21,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -33,14 +32,15 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import org.prooftray.app.AppLaunch
+import org.prooftray.app.AppTarget
 import org.prooftray.app.domain.ColorLookSettings
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.PhotoAsset
@@ -53,7 +53,8 @@ internal typealias PhotoEditHeaderContent = @Composable (PhotoEditMenuContent) -
 /** The retained session owns drafts/history; this dialog owns preview buffers and views. Drafts are never written to disk. */
 @Composable
 internal fun PhotoEditScreen(
-    assets: List<PhotoAsset>, session: PhotoEditorState, state: LibraryUiState, actions: LibraryActions, onDismiss: () -> Unit
+    assets: List<PhotoAsset>, session: PhotoEditorState, state: LibraryUiState, actions: LibraryActions,
+    launch: AppLaunch?, onLaunchHandled: (String) -> Unit, onNavigate: (AppTarget, String?) -> Unit, onDismiss: () -> Unit
 ) {
     val allowLog = assets.all { it.format == MediaFormat.RAW }
     var draftLook by session.look
@@ -69,6 +70,8 @@ internal fun PhotoEditScreen(
     var ready by remember { mutableStateOf(false) }
     val frameScope = rememberCoroutineScope()
     val frameSnackbar = remember { SnackbarHostState() }
+    var pendingDestination by rememberSaveable { mutableStateOf<AppTarget?>(null) }
+    var pendingPhotoId by rememberSaveable { mutableStateOf<String?>(null) }
     val currentIndex = index.coerceIn(0, assets.lastIndex)
     LaunchedEffect(assets.size) { session.clampIndex(assets.size) }
     val asset = assets[currentIndex]
@@ -104,7 +107,21 @@ internal fun PhotoEditScreen(
         val committed = photoEditSession(draftLook, draftFrame)
         actions.onCommitEdit(committed.look ?: ColorLookSettings(), committed.frame, assets.mapTo(linkedSetOf()) { it.id })
     }
-    fun close() { if (session.requestClose()) onDismiss() }
+    fun finishClose() {
+        onDismiss()
+        pendingDestination?.let { onNavigate(it, pendingPhotoId) }
+    }
+    fun close() { if (session.requestClose()) finishClose() }
+    fun cancelClose() { confirmingClose = false; pendingDestination = null; pendingPhotoId = null }
+    LaunchedEffect(launch?.id) {
+        if (launch != null) {
+            pendingDestination = launch.target
+            pendingPhotoId = launch.photoId
+            onLaunchHandled(launch.id)
+            exporting = false
+            close()
+        }
+    }
     fun switchTo(value: PhotoEditTab) { session.endColorGesture(); editor?.endGesture(); tab = value; ready = false }
     val sources = rememberPhotoEditSource(asset, reload)
     val graded = key(asset.uri, reload) { rememberGradedPhoto(sources, draftLook, tab == PhotoEditTab.FRAME || sources.raw) }
@@ -121,58 +138,60 @@ internal fun PhotoEditScreen(
             editor?.endGesture(); editor?.selectedId = null; index = next; ready = false
         }
     }
-    Dialog(onDismissRequest = ::close, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        BackHandler(enabled = !exporting && !confirmingClose, onBack = ::close)
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Column(Modifier.fillMaxSize()) {
-                    key(asset.uri, reload) {
-                        holder.SaveableStateProvider(tab) {
-                            if (tab == PhotoEditTab.COLOR) ColorEditor(asset, state, actions, draftLook, {
-                                session.changeLook(it); if (it.isIdentity) draftLookKey = null
-                            }, draftLookKey, { draftLookKey = it }, onImport = {
-                                awaitingImport = state.colorImportRevision; actions.onImportColor()
-                            },
-                                photos = sources, graded = graded, allowLog = allowLog,
-                                canUndo = session.canUndoColor, canRedo = session.canRedoColor,
-                                onUndo = session::undoColor, onRedo = session::redoColor,
-                                onGesture = { if (it) session.beginColorGesture() else session.endColorGesture() },
-                                onReady = { ready = it }, onRetry = { reload++; ready = false },
-                                header = header, status = {
-                                    EditStatus("边框 · " + (draftFrame?.name ?: "无")) { switchTo(PhotoEditTab.FRAME) }
-                                }, pager = pager)
-                            else if (editor != null) FrameEditorScreen(asset, graded, metadataOverride ?: sources.values, editor, state, actions,
-                                operationScope = frameScope, snackbar = frameSnackbar,
-                                onMetadataChanged = { metadataOverride = it },
-                                onReady = { ready = it && graded.renderedLook == draftLook }, onRetry = { reload++; ready = false },
-                                header = header, status = {
-                                    EditStatus("调色 · " + if (draftLook.isIdentity) "原图" else draftLook.name) { switchTo(PhotoEditTab.COLOR) }
-                                }, pager = pager)
-                            else {
-                                header { _ -> }
-                                FrameEditorLoadError(frameState.exceptionOrNull()?.message ?: "无法读取边框模板",
-                                    onRetry = session::retryFrame, onDismiss = { switchTo(PhotoEditTab.COLOR) })
-                            }
+    BackHandler(enabled = !exporting && !confirmingClose, onBack = ::close)
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Column(Modifier.fillMaxSize()) {
+                key(asset.uri, reload) {
+                    holder.SaveableStateProvider(tab) {
+                        if (tab == PhotoEditTab.COLOR) ColorEditor(asset, state, actions, draftLook, {
+                            session.changeLook(it); if (it.isIdentity) draftLookKey = null
+                        }, draftLookKey, { draftLookKey = it }, onImport = {
+                            awaitingImport = state.colorImportRevision; actions.onImportColor()
+                        },
+                            photos = sources, graded = graded, allowLog = allowLog,
+                            canUndo = session.canUndoColor, canRedo = session.canRedoColor,
+                            onUndo = session::undoColor, onRedo = session::redoColor,
+                            onGesture = { if (it) session.beginColorGesture() else session.endColorGesture() },
+                            onReady = { ready = it }, onRetry = { reload++; ready = false },
+                            header = header, status = {
+                                EditStatus("边框 · " + (draftFrame?.name ?: "无")) { switchTo(PhotoEditTab.FRAME) }
+                            }, pager = pager)
+                        else if (editor != null) FrameEditorScreen(asset, graded, metadataOverride ?: sources.values, editor, state, actions,
+                            operationScope = frameScope, snackbar = frameSnackbar,
+                            onMetadataChanged = { metadataOverride = it },
+                            onReady = { ready = it && graded.renderedLook == draftLook }, onRetry = { reload++; ready = false },
+                            header = header, status = {
+                                EditStatus("调色 · " + if (draftLook.isIdentity) "原图" else draftLook.name) { switchTo(PhotoEditTab.COLOR) }
+                            }, pager = pager)
+                        else {
+                            header { _ -> }
+                            FrameEditorLoadError(frameState.exceptionOrNull()?.message ?: "无法读取边框模板",
+                                onRetry = session::retryFrame, onDismiss = { switchTo(PhotoEditTab.COLOR) })
                         }
                     }
                 }
-                SnackbarHost(frameSnackbar, Modifier.align(Alignment.BottomCenter))
             }
+            NoticeHost(state, actions, !exporting && !confirmingClose, { action ->
+                pendingDestination = action.action?.appTarget()
+                pendingPhotoId = action.photoId
+                close()
+            }, Modifier.align(Alignment.BottomCenter), frameSnackbar)
         }
-        if (exporting) ExportDialog(assets, draftLook, draftFrame, state, actions, sessionPhotoIds = null,
-            onChange = { target, choices -> exportDraft = choices; exporting = false; switchTo(target) }, onExport = { options, directory ->
-                commit(); actions.onExportPhotos(assets.mapTo(linkedSetOf()) { it.id }, options, directory); onDismiss()
-            }, onDismiss = { exporting = false; exportDraft = null }, initial = exportDraft)
-        if (confirmingClose) AlertDialog(onDismissRequest = { confirmingClose = false }, title = { Text("保留修改？") },
-            text = { Text("可以保留本次编辑，或放弃修改并关闭。") }, confirmButton = {
-                TextButton(onClick = { confirmingClose = false; commit(); onDismiss() }) { Text("保留修改") }
-            }, dismissButton = {
-                Row {
-                    TextButton(onClick = { confirmingClose = false; onDismiss() }) { Text("放弃修改") }
-                    TextButton(onClick = { confirmingClose = false }) { Text("取消") }
-                }
-            })
     }
+    if (exporting) ExportDialog(assets, draftLook, draftFrame, state, actions, sessionPhotoIds = null,
+        onChange = { target, choices -> exportDraft = choices; exporting = false; switchTo(target) }, onExport = { options, directory ->
+            commit(); actions.onExportPhotos(assets.mapTo(linkedSetOf()) { it.id }, options, directory); onDismiss()
+        }, onDismiss = { exporting = false; exportDraft = null }, initial = exportDraft)
+    if (confirmingClose) AlertDialog(onDismissRequest = ::cancelClose, title = { Text("保留修改？") },
+        text = { Text("可以保留本次编辑，或放弃修改并关闭。") }, confirmButton = {
+            TextButton(onClick = { confirmingClose = false; commit(); finishClose() }) { Text("保留修改") }
+        }, dismissButton = {
+            Row {
+                TextButton(onClick = { confirmingClose = false; finishClose() }) { Text("放弃修改") }
+                TextButton(onClick = ::cancelClose) { Text("取消") }
+            }
+        })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

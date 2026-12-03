@@ -22,6 +22,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -50,9 +51,13 @@ private enum class SettingsSection(val title: String, val glyph: AppGlyph) {
 
 @Composable
 internal fun SettingsScreen(
-    state: LibraryUiState, actions: LibraryActions, onCamera: (CameraPanel?) -> Unit, onAbout: () -> Unit, onManage: () -> Unit
+    state: LibraryUiState, actions: LibraryActions, onCamera: (CameraPanel?) -> Unit, onAbout: () -> Unit, onManage: () -> Unit,
+    openLocation: Boolean, onLocationOpened: () -> Unit
 ) {
     var section by rememberSaveable { mutableStateOf<SettingsSection?>(null) }
+    LaunchedEffect(openLocation) {
+        if (openLocation) { section = SettingsSection.LOCATION; onLocationOpened() }
+    }
     val settings = state.settings
     val autoKind = if (settings.sonySelected && settings.autoKind == AutoDownloadKind.CAMERA_JPEG) AutoDownloadKind.JPEG else settings.autoKind
     val connection = cameraConnectionSummary(state).title

@@ -13,16 +13,17 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.runtime.getValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.lifecycleScope
-import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.getValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import org.prooftray.app.domain.photoMimeType
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -32,6 +33,7 @@ import org.prooftray.app.ui.LibraryScreen
 import org.prooftray.app.ui.TaskQueueActions
 import org.prooftray.app.ui.TransferScreenActions
 import org.prooftray.app.domain.ExportDestination
+import org.prooftray.app.domain.photoMimeType
 import org.prooftray.app.domain.ExportOptions
 import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.camera.CameraController
@@ -41,6 +43,24 @@ import org.prooftray.app.data.AppSettingsRepository
 
 class MainActivity : ComponentActivity() {
     private val model: LibraryViewModel by viewModels()
+    private var handledLaunchId: String? = null
+    private var pendingLaunch by mutableStateOf<AppLaunch?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.appLaunch()?.let { pendingLaunch = it }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("handledLaunchId", handledLaunchId)
+        pendingLaunch?.let {
+            outState.putString("pendingTarget", it.target.name)
+            outState.putString("pendingTargetId", it.id)
+            outState.putString("pendingPhotoId", it.photoId)
+        }
+    }
 
     override fun onResume() {
         super.onResume()
@@ -58,6 +78,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handledLaunchId = savedInstanceState?.getString("handledLaunchId")
+        pendingLaunch = savedInstanceState?.let { saved ->
+            AppTarget.entries.find { it.name == saved.getString("pendingTarget") }?.let {
+                AppLaunch(it, saved.getString("pendingTargetId") ?: it.name, saved.getString("pendingPhotoId"))
+            }
+        } ?: intent.appLaunch()?.takeUnless { it.id == handledLaunchId }
         enableEdgeToEdge()
         setContent {
             val state by model.state.collectAsStateWithLifecycle()
@@ -113,8 +139,10 @@ class MainActivity : ComponentActivity() {
                     onSetCollapseStacks = model.browser::setCollapseStacks,
                     onSetRating = model::setRating,
                     onSetPickState = model::setPickState,
-                    onRatePhoto = { id, rating -> model.setRating(rating, setOf(id)) },
-                    onPickPhoto = { id, pick -> model.setPickState(pick, setOf(id)) },
+                    onResolveImportedPhoto = model::resolveImportedPhoto,
+                    onViewerOrder = model::setViewerOrder,
+                    onRatePhoto = { id, rating, applied -> model.setRating(rating, setOf(id), applied) },
+                    onPickPhoto = { id, pick, applied -> model.setPickState(pick, setOf(id), applied) },
                     onEditTags = model::editTags,
                     onRefreshExportDirectory = model::refreshExportDirectory,
                     onCheckExportDirectory = model::checkExportDirectory,
@@ -228,7 +256,9 @@ class MainActivity : ComponentActivity() {
                         val selected = state.assets.filter { it.id in state.selectedIds }
                         if (selected.size == 1) editInSystem(selected.single()) else model.showNotice("系统编辑目前一次处理一张照片。")
                     }
-                ), showAboutOnStart = intent.getBooleanExtra("open_about", false)
+                ), launch = pendingLaunch, onLaunchHandled = { id ->
+                    if (pendingLaunch?.id == id) { handledLaunchId = id; pendingLaunch = null }
+                }
             )
         }
     }

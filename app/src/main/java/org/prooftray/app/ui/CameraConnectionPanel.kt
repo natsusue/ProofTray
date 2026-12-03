@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -21,8 +20,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 
 @Composable
 internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, onOpen: (CameraPanel?) -> Unit) {
@@ -74,18 +71,17 @@ internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, on
 
 @Composable
 internal fun CameraConnectionPage(
-    state: LibraryUiState, actions: LibraryActions, panel: CameraPanel?, onBrowse: () -> Unit, onRegister: () -> Unit, onDismiss: () -> Unit
+    state: LibraryUiState, actions: LibraryActions, panel: CameraPanel?, showNotices: Boolean, onNoticeAction: (UiNotice) -> Unit,
+    onBrowse: () -> Unit, onRegister: () -> Unit, onDismiss: () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.safeDrawingPadding()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onDismiss) { AppIcon(AppGlyph.BACK, "返回") }
-                    Text("相机连接", style = MaterialTheme.typography.titleLarge)
-                }
-                LibraryErrorNotice(state, actions)
-                CameraScreen(state, actions, onBrowse, onRegister, Modifier.weight(1f), panel)
+    NoticeSurface(state, actions, showNotices, onNoticeAction) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onDismiss) { AppIcon(AppGlyph.BACK, "返回") }
+                Text("相机连接", style = MaterialTheme.typography.titleLarge)
             }
+            LibraryErrorNotice(state, actions)
+            CameraScreen(state, actions, onBrowse, onRegister, Modifier.weight(1f), panel)
         }
     }
 }

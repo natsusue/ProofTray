@@ -20,8 +20,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,7 +29,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,18 +40,17 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.launch
 import org.prooftray.app.R
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AboutScreen(onBack: () -> Unit) {
+fun AboutScreen(
+    state: LibraryUiState, actions: LibraryActions, showNotices: Boolean, onNoticeAction: (UiNotice) -> Unit, onBack: () -> Unit
+) {
     val context = LocalContext.current
     val appName = stringResource(R.string.app_name)
     val info = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0) }
     val version = info.versionName.orEmpty()
-    val snackbar = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
     var licenses by remember { mutableStateOf(false) }
     var help by remember { mutableStateOf(false) }
     BackHandler(onBack = onBack)
@@ -65,7 +61,7 @@ fun AboutScreen(onBack: () -> Unit) {
                 IconButton(onClick = onBack) { AppIcon(AppGlyph.BACK, "返回设置") }
             }, colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background))
         },
-        snackbarHost = { SnackbarHost(snackbar) }
+        snackbarHost = { NoticeHost(state, actions, showNotices, onNoticeAction) }
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(start = 24.dp, end = 24.dp, bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -86,7 +82,7 @@ fun AboutScreen(onBack: () -> Unit) {
                             "Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}\n" +
                             "${Build.MANUFACTURER} ${Build.MODEL}\nABI: ${Build.SUPPORTED_ABIS.joinToString()}\n${context.packageName}"
                         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("$appName 应用信息", details))
-                        scope.launch { snackbar.showSnackbar("应用信息已复制") }
+                        actions.onShowNotice("应用信息已复制")
                     }, modifier = Modifier.fillMaxWidth()) {
                         Text("复制应用信息")
                     }

@@ -135,7 +135,7 @@ private fun originalState(
 internal fun PhotoBrowserScreen(
     state: LibraryUiState, actions: LibraryActions, selecting: Boolean, originalOf: (PhotoAsset) -> OriginalState,
     onLibrarySection: (LibrarySection) -> Unit, onCamera: (CameraPanel?) -> Unit, onRegister: () -> Unit,
-    onFilters: () -> Unit, onExpand: (String) -> Unit, onPreview: (String) -> Unit
+    onBrowseImport: () -> Unit, onFilters: () -> Unit, onExpand: (String) -> Unit, onPreview: (String) -> Unit
 ) {
     val importing = state.browser.collection == PhotoCollection.CAMERA_IMPORT
     val filtering = state.filter.hasConditions()
@@ -143,7 +143,7 @@ internal fun PhotoBrowserScreen(
     val browsingCamera = state.camera.connected || (state.browser.showOfflinePreviews && cached > 0)
     if (importing && !browsingCamera) {
         Column(Modifier.fillMaxSize()) {
-            CameraScreen(state, actions, onBrowse = { actions.onSetCollection(PhotoCollection.CAMERA_IMPORT) },
+            CameraScreen(state, actions, onBrowse = onBrowseImport,
                 onRegister = onRegister, modifier = Modifier.weight(1f))
             if (cached > 0) TextButton(onClick = { actions.onSetOfflinePreviews(true) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
                 Text("查看 $cached 张离线预览")
@@ -203,7 +203,7 @@ internal fun PhotoBrowserScreen(
         if (state.isLoading || (importing && state.camera.busy)) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
         }
-        if (state.catalog.groups.isEmpty()) BrowserEmptyState(state, actions, { onCamera(null) }, onFilters, cached)
+        if (state.catalog.groups.isEmpty()) BrowserEmptyState(state, actions, { onCamera(null) }, onBrowseImport, onFilters, cached)
         else LazyVerticalGrid(columns = GridCells.Adaptive(112.dp), state = grid, contentPadding = PaddingValues(4.dp),
             modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -288,7 +288,9 @@ private fun SonyDatePicker(camera: CameraState, sort: SortOrder, onDay: (SonyCap
 }
 
 @Composable
-private fun BrowserEmptyState(state: LibraryUiState, actions: LibraryActions, onCamera: () -> Unit, onFilters: () -> Unit, cached: Int) {
+private fun BrowserEmptyState(
+    state: LibraryUiState, actions: LibraryActions, onCamera: () -> Unit, onBrowseImport: () -> Unit, onFilters: () -> Unit, cached: Int
+) {
     val importing = state.browser.collection == PhotoCollection.CAMERA_IMPORT
     val filtering = state.filter.hasConditions()
     val disconnecting = importing && state.camera.connectionPhase == ConnectionPhase.DISCONNECTING
@@ -328,7 +330,7 @@ private fun BrowserEmptyState(state: LibraryUiState, actions: LibraryActions, on
                     }
                 }
                 !importing && !exports && !filtering -> {
-                    PrimaryAction("从相机导入", { actions.onSetCollection(PhotoCollection.CAMERA_IMPORT) }, glyph = AppGlyph.DOWNLOAD)
+                    PrimaryAction("从相机导入", onBrowseImport, glyph = AppGlyph.DOWNLOAD)
                     TextButton(onClick = actions.onImport) { Text("添加手机照片") }
                 }
             }

@@ -8,11 +8,9 @@ import androidx.annotation.MainThread
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.File
-import kotlinx.coroutines.Job
-import org.prooftray.app.data.PhotoShareCache
-import org.prooftray.app.ui.ExportDirectoryInfo
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -26,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.prooftray.app.data.PhotoShareCache
 import org.prooftray.app.data.BatchExportManager
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.ExportOptions
@@ -37,6 +36,7 @@ import org.prooftray.app.domain.PhotoListChange
 import org.prooftray.app.domain.PickState
 import org.prooftray.app.domain.SavedFilter
 import org.prooftray.app.ui.LibraryUiState
+import org.prooftray.app.ui.ExportDirectoryInfo
 import org.prooftray.app.ui.UiNotice
 import org.prooftray.app.ui.UiNoticeAction
 import org.prooftray.app.ui.PhotoEditorState
@@ -71,8 +71,8 @@ import org.prooftray.app.data.withGeometryFrom
 
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     private data class PendingExport(val assets: List<PhotoAsset>, val options: ExportOptions)
-
     private data class PendingUndo(val noticeId: String, val changes: Map<String, PhotoListChange>, val total: Int = changes.size)
+
     private val repository = PhotoRepository.get(application)
     private val exporter = BatchExportManager(application)
     private val colors = LutRepository.get(application)
@@ -284,16 +284,16 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (rating in 0..5) updateMarks(rating = rating)
     }
 
-    fun setRating(rating: Int, ids: Set<String>) {
+    fun setRating(rating: Int, ids: Set<String>, onApplied: () -> Unit) {
         if (rating !in 0..5) return
         browser.retainViewerSelection(ids)
-        updateMarks(ids, rating = rating, fromViewer = true)
+        updateMarks(ids, rating = rating, onViewerApplied = onApplied)
     }
 
     fun setPickState(pickState: PickState) = updateMarks(pickState = pickState)
-    fun setPickState(pickState: PickState, ids: Set<String>) {
+    fun setPickState(pickState: PickState, ids: Set<String>, onApplied: () -> Unit) {
         browser.retainViewerSelection(ids)
-        updateMarks(ids, pickState = pickState, fromViewer = true)
+        updateMarks(ids, pickState = pickState, onViewerApplied = onApplied)
     }
     fun editTags(ids: Set<String>, add: Set<String>, remove: Set<String>) {
         if (ids.isEmpty()) return
@@ -304,7 +304,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun updateMarks(
-        ids: Set<String> = state.value.selectedIds, rating: Int? = null, pickState: PickState? = null, fromViewer: Boolean = false
+        ids: Set<String> = state.value.selectedIds, rating: Int? = null, pickState: PickState? = null, onViewerApplied: (() -> Unit)? = null
     ) {
         if (ids.isEmpty()) return
         runOperation {
@@ -316,7 +316,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 else -> "已清除标记"
             }
             val changes = repository.updateMarks(ids, rating, pickState)
-            if (fromViewer) protectViewerMarks(changes) else offerUndo(changes, message)
+            if (onViewerApplied != null) {
+                protectViewerMarks(changes)
+                if (changes.isNotEmpty()) onViewerApplied()
+            } else offerUndo(changes, message)
             reloadAssets()
         }
     }
@@ -516,6 +519,22 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             .onFailure { showError(it.message ?: "无法读取系统配对设备") }
     }
 
+    suspend fun resolveImportedPhoto(id: String): Boolean {
+        if (state.value.assets.none { it.id == id }) {
+            try { reloadAssets() }
+            catch (stop: CancellationException) { throw stop }
+            catch (error: Exception) {
+                showError(error.message ?: "无法读取导入的照片")
+                return false
+            }
+        }
+        val available = state.value.assets.any { it.id == id && it.downloadState == DownloadState.DOWNLOADED && !it.hiddenFromLibrary }
+        if (!available) showNotice("这张照片已不在图库中")
+        return available
+    }
+
+    fun setViewerOrder(ids: List<String>) = mutableState.update { it.copy(viewerIds = ids) }
+
     fun setEditor(editor: PhotoEditorState?) = mutableState.update { it.copy(editor = editor) }
     fun setTagEditIds(ids: Set<String>?) = mutableState.update { it.copy(tagEditIds = ids?.toSet()) }
     fun setDeleteIds(ids: Set<String>?) = mutableState.update { it.copy(deleteIds = ids?.toSet()) }
@@ -661,7 +680,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             val remote = selected.filter { portable || it.downloadState != DownloadState.DOWNLOADED }.mapTo(linkedSetOf()) { it.id }
             if (remote.isNotEmpty()) {
                 check(camera.state.value.connected) { "离线预览可以选片；导入原片需要重新连接相机" }
-                camera.enqueue(remote)
+                val queued = camera.enqueue(remote)
+                if (queued > 0) showNotice("已加入任务：导入 $queued 张", "查看", UiNoticeAction.VIEW_IMPORTS)
             }
             repository.setLibraryVisibility(local, true)
             val submitted = local + remote

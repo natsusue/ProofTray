@@ -7,20 +7,23 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -28,7 +31,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,16 +49,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import java.util.Locale
 import org.prooftray.app.domain.PickState
 import org.prooftray.app.domain.PhotoAsset
+import org.prooftray.app.domain.PhotoEditTab
 
 private data class PreviewTransform(val scale: Float = 1f, val x: Float = 0f, val y: Float = 0f) {
     /** Zooms around a focus given in viewport fractions (-0.5..0.5), then pans, keeping the image inside the viewport. */
@@ -100,48 +102,55 @@ private fun Modifier.photoZoom(key: Any, current: () -> PreviewTransform, onTran
 /** Single-photo viewer: swipe between [assets], pick photos and jump to compare or color without returning to the grid. */
 @Composable
 fun PhotoViewer(
-    assets: List<PhotoAsset>, startId: String, selectedIds: Set<String>, onToggleSelection: (String) -> Unit,
+    assets: List<PhotoAsset>, startId: String, state: LibraryUiState, actions: LibraryActions,
+    showNotices: Boolean, onNoticeAction: (UiNotice) -> Unit,
     detailOf: (PhotoAsset) -> String, importing: Boolean, canImport: (PhotoAsset) -> Boolean,
-    onRate: (PhotoAsset, Int) -> Unit, onPick: (PhotoAsset, PickState) -> Unit,
     onExport: (PhotoAsset) -> Unit, onImport: (PhotoAsset) -> Unit, onCamera: () -> Unit, onCompare: (() -> Unit)?,
     canEdit: (PhotoAsset) -> Boolean, onEdit: (PhotoAsset) -> Unit,
     onFrame: (PhotoAsset) -> Unit,
     versionCount: (PhotoAsset) -> Int, onShowVersions: (PhotoAsset) -> Unit, onPromote: ((PhotoAsset) -> Unit)?,
     onDismiss: () -> Unit
 ) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        // The camera catalog can change while the dialog is open. Update page count and content in the same composition.
-        val pager = rememberPagerState(initialPage = assets.indexOfFirst { it.id == startId }.coerceAtLeast(0)) { assets.size }
-        var zoomed by remember { mutableStateOf(false) }
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.safeDrawingPadding()) {
-                val current = assets.getOrNull(pager.currentPage)
-                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onDismiss) { AppIcon(AppGlyph.CLOSE, "关闭") }
-                    Column(Modifier.weight(1f)) {
-                        Text(current?.name.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                        if (assets.size > 1) Text("${pager.currentPage + 1} / ${assets.size}", style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    if (current != null) {
-                        val picked = current.id in selectedIds
-                        IconButton(onClick = { onToggleSelection(current.id) },
-                            modifier = Modifier.semantics { contentDescription = if (picked) "取消选择" else "选择" }) {
-                            SelectionMark(picked)
-                        }
-                    }
-                }
-                Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
-                    HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = !zoomed,
-                        key = { page -> assets.getOrNull(page)?.id ?: page }) { page ->
-                        val asset = assets.getOrNull(page) ?: return@HorizontalPager
-                        ZoomablePhoto(asset) { if (page == pager.currentPage) zoomed = it }
-                    }
+    // The camera catalog can change while the dialog is open. Update page count and content in the same composition.
+    val pager = rememberPagerState(initialPage = assets.indexOfFirst { it.id == startId }.coerceAtLeast(0)) { assets.size }
+    var zoomed by remember(pager.currentPage) { mutableStateOf(false) }
+    NoticeSurface(state, actions, showNotices, onNoticeAction) {
+        Column(Modifier.fillMaxSize()) {
+            LibraryErrorNotice(state, actions)
+            val current = assets.getOrNull(pager.currentPage)
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onDismiss) { AppIcon(AppGlyph.CLOSE, "关闭") }
+                Column(Modifier.weight(1f)) {
+                    Text(current?.name.orEmpty(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+                    if (assets.size > 1) Text("${pager.currentPage + 1} / ${assets.size}", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (current != null) {
-                    ViewerActions(current, detailOf(current), selectedIds.size, importing, canImport(current), canEdit(current), onRate, onPick,
-                        onExport, onImport, onCamera, onEdit, onFrame, onCompare, versionCount(current), onShowVersions, onPromote)
+                    val picked = current.id in state.selectedIds
+                    IconButton(onClick = { actions.onToggleSelection(current.id) },
+                        modifier = Modifier.semantics { contentDescription = if (picked) "取消选择" else "选择" }) {
+                        SelectionMark(picked)
+                    }
                 }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth().background(Color.Black)) {
+                HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = !zoomed,
+                    key = { page -> assets.getOrNull(page)?.id ?: page }) { page ->
+                    val asset = assets.getOrNull(page) ?: return@HorizontalPager
+                    ZoomablePhoto(asset) { if (page == pager.currentPage) zoomed = it }
+                }
+            }
+            if (current != null) {
+                if (!importing) EditSessionBar(state, actions, canEdit(current)) { tab ->
+                    when (tab) {
+                        PhotoEditTab.COLOR -> onEdit(current)
+                        PhotoEditTab.FRAME -> onFrame(current)
+                    }
+                }
+                ViewerActions(current, detailOf(current), state.selectedIds.size, importing, canImport(current), canEdit(current),
+                    { photo, rating -> actions.onRatePhoto(photo.id, rating) {} },
+                    { photo, pick -> actions.onPickPhoto(photo.id, pick) {} },
+                    onExport, onImport, onCamera, onEdit, onFrame, onCompare, versionCount(current), onShowVersions, onPromote)
             }
         }
     }
@@ -222,41 +231,51 @@ private fun ZoomablePhoto(asset: PhotoAsset, onZoomChange: (Boolean) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun CompareDialog(assets: List<PhotoAsset>, selectedIds: Set<String>, onToggleSelection: (String) -> Unit, onDismiss: () -> Unit) {
+fun CompareDialog(
+    assets: List<PhotoAsset>, state: LibraryUiState, actions: LibraryActions, showNotices: Boolean, onNoticeAction: (UiNotice) -> Unit,
+    onDismiss: () -> Unit
+) {
     var linked by remember { mutableStateOf(true) }
     var shared by remember { mutableStateOf(PreviewTransform()) }
     var individual by remember { mutableStateOf(emptyMap<String, PreviewTransform>()) }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.safeDrawingPadding().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onDismiss) { AppIcon(AppGlyph.CLOSE, "关闭比较") }
-                    Text("比较 ${assets.size} 张", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    Text("同步缩放", style = MaterialTheme.typography.labelLarge)
-                    Spacer(Modifier.width(8.dp))
-                    Switch(checked = linked, onCheckedChange = { value ->
-                        if (!value) individual = assets.associate { it.id to shared }
-                        else shared = assets.firstOrNull()?.let { individual[it.id] } ?: PreviewTransform()
-                        linked = value
-                    })
-                    TextButton(onClick = { shared = PreviewTransform(); individual = emptyMap() }) { Text("复位") }
+    NoticeSurface(state, actions, showNotices, onNoticeAction) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LibraryErrorNotice(state, actions)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val stacked = maxWidth < 400.dp || LocalDensity.current.fontScale >= 1.3f
+                FlowRow(Modifier.fillMaxWidth(), maxItemsInEachRow = if (stacked) 1 else 2, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onDismiss) { AppIcon(AppGlyph.CLOSE, "关闭比较") }
+                        Text("比较 ${assets.size} 张", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                        Text("同步缩放", style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.width(8.dp))
+                        Switch(checked = linked, onCheckedChange = { value ->
+                            if (!value) individual = assets.associate { it.id to shared }
+                            else shared = assets.firstOrNull()?.let { individual[it.id] } ?: PreviewTransform()
+                            linked = value
+                        })
+                        TextButton(onClick = { shared = PreviewTransform(); individual = emptyMap() }) { Text("复位") }
+                    }
                 }
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                    val columns = if (assets.size > 2 || maxWidth > 640.dp) 2 else 1
-                    val rows = assets.chunked(columns)
-                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        rows.forEach { row ->
-                            Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                row.forEach { asset ->
-                                    val transform = if (linked) shared else individual[asset.id] ?: PreviewTransform()
-                                    ComparePanel(asset, asset.id in selectedIds, { onToggleSelection(asset.id) }, transform,
-                                        Modifier.weight(1f)) { next ->
-                                        if (linked) shared = next else individual = individual + (asset.id to next)
-                                    }
+            }
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val columns = if (assets.size > 2 || maxWidth > 640.dp) 2 else 1
+                val rows = assets.chunked(columns)
+                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rows.forEach { row ->
+                        Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { asset ->
+                                val transform = if (linked) shared else individual[asset.id] ?: PreviewTransform()
+                                ComparePanel(asset, asset.id in state.selectedIds, { actions.onToggleSelection(asset.id) }, transform,
+                                    Modifier.weight(1f)) { next ->
+                                    if (linked) shared = next else individual = individual + (asset.id to next)
                                 }
-                                if (row.size < columns) Box(Modifier.weight(1f))
                             }
+                            if (row.size < columns) Box(Modifier.weight(1f))
                         }
                     }
                 }
