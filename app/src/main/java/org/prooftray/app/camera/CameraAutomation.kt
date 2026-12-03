@@ -47,7 +47,8 @@ internal interface AutomaticTransferHost {
     suspend fun handles(session: CameraBrowseSession): CameraObjectSnapshot
     suspend fun photo(session: CameraBrowseSession, handle: Long): RemotePhoto?
     suspend fun enqueueOriginals(photos: List<RemotePhoto>)
-    suspend fun receiveBluetooth(photo: RemotePhoto, bytes: () -> ByteArray)
+    suspend fun receiveBluetooth(photo: RemotePhoto, bytes: () -> ByteArray): String
+    fun announceImports(count: Int, photoId: String, automatic: Boolean)
     suspend fun reconnectBluetooth(camera: BleCamera, cameraId: String)
 }
 
@@ -353,6 +354,8 @@ internal class CameraAutomation(
         setTransferring(true)
         val releaseControl = needsBluetoothHandoff(control.modelNumber)
         var handedOff = false
+        var downloaded = 0
+        var lastImportedId: String? = null
         try {
             progress("正在建立蓝牙数据通道并读取待传列表")
             connection.prepare()
@@ -378,7 +381,6 @@ internal class CameraAutomation(
             val selection = connection.pendingImages()
             val marked = selection.handles.toSet()
             var allSupported = !selection.hasUnsupportedEntries
-            var downloaded = 0
             val waiting = host.camera.value.tasks.filter {
                 it.channel == DownloadChannel.BLUETOOTH && it.status == DownloadStatus.WAITING && it.photo.cameraIdentity == source
             }.associateBy { it.photo.handle }
@@ -402,7 +404,8 @@ internal class CameraAutomation(
                 }
                 if (cancelled) { allSupported = false; continue }
                 progress("蓝牙便携 JPEG：${index + 1} / ${handles.size}")
-                host.receiveBluetooth(photo) { connection.portableJpeg(handle) }
+                val importedId = host.receiveBluetooth(photo) { connection.portableJpeg(handle) }
+                if (manual) lastImportedId = importedId else host.announceImports(1, importedId, automatic = true)
                 history += key
                 downloaded++
             }
@@ -429,6 +432,7 @@ internal class CameraAutomation(
             if (retryVersion.get() == retryEpoch) transferRetry.failed(SystemClock.elapsedRealtime(), current.powerProfile.pollSeconds * 1000L)
             throw error
         } finally {
+            lastImportedId?.let { host.announceImports(downloaded, it, automatic = false) }
             if (bluetooth.get() === active && currentCoroutineContext().isActive) connection.finishSession()
             connection.close()
             try {

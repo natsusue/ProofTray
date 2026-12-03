@@ -111,6 +111,7 @@ class CameraController private constructor(private val context: Context) {
             downloads.enqueue(photos, DownloadVariant.ORIGINAL, automatic = true)
         }
         override suspend fun receiveBluetooth(photo: RemotePhoto, bytes: () -> ByteArray) = downloads.receiveBluetooth(photo, bytes)
+        override fun announceImports(count: Int, photoId: String, automatic: Boolean) = downloads.announceImports(count, photoId, automatic)
         override suspend fun reconnectBluetooth(camera: BleCamera, cameraId: String) {
             currentCoroutineContext().ensureActive()
             val job = synchronized(this@CameraController) {

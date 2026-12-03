@@ -3,12 +3,10 @@ package org.prooftray.app.camera
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +16,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
-import org.prooftray.app.MainActivity
+import org.prooftray.app.taskNotificationIntent
 import org.prooftray.app.R
 
 class CameraService : Service() {
@@ -71,8 +69,7 @@ class CameraService : Service() {
         super.onDestroy()
     }
     private fun notification(text: String): Notification {
-        val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
+        val open = taskNotificationIntent(this)
         return Notification.Builder(this, "camera").setSmallIcon(R.drawable.ic_notification).setContentTitle(getString(R.string.app_name))
             .setContentText(text).setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build()
     }

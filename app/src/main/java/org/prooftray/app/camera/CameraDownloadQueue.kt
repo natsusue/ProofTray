@@ -23,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.prooftray.app.ImportFeedback
 import org.prooftray.app.data.GalleryPublisher
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.data.sourceGeometry
@@ -59,19 +60,26 @@ internal class CameraDownloadQueue(
         wake()
         scope.launch {
             for (signal in signals) {
+                var completed = 0
+                var lastPhoto: String? = null
                 try {
                     while (true) {
                         val next = nextWifiTask() ?: break
-                        download(next)
+                        download(next)?.let { id ->
+                            if (next.automatic) announceImports(1, id, automatic = true)
+                            else { completed++; lastPhoto = id }
+                        }
                     }
                 } catch (stop: CancellationException) {
                     throw stop
                 } catch (error: Exception) {
                     state.update { it.copy(paused = true, message = "导入任务记录读写失败，队列已暂停：${error.message}") }
-                }
+                } finally { lastPhoto?.let { announceImports(completed, it, automatic = false) } }
             }
         }
     }
+
+    fun announceImports(count: Int, photoId: String, automatic: Boolean) = ImportFeedback.report(context, count, photoId, automatic)
 
     fun wake() { signals.trySend(Unit) }
 
@@ -181,7 +189,7 @@ internal class CameraDownloadQueue(
         }
     }
 
-    suspend fun receiveBluetooth(photo: RemotePhoto, bytes: () -> ByteArray) {
+    suspend fun receiveBluetooth(photo: RemotePhoto, bytes: () -> ByteArray): String {
         val task = withTasks { tasks ->
             val previous = tasks.firstOrNull {
                 val sameFile = it.photo.asset.id == photo.asset.id ||
@@ -202,6 +210,7 @@ internal class CameraDownloadQueue(
             val completed = jpegSaver.save(task, bytes(), { updateTask(task.id, it) }, { task.id in cancelled })
             publish(listOf(completed))
             updateTask(task.id) { it.copy(status = DownloadStatus.COMPLETED, message = "蓝牙便携 JPEG 已保存；原片未导入") }
+            return completed.id
         } catch (error: Exception) {
             withContext(NonCancellable) {
                 if (task.id in cancelled) finishCancelled(task, state.value.tasks.find { it.id == task.id }?.outputUri)
@@ -232,7 +241,7 @@ internal class CameraDownloadQueue(
         scope.launch { gallery.restoreIndexOnce("camera-originals-v1", originals) }
     }
 
-    private suspend fun download(task: CameraDownload) {
+    private suspend fun download(task: CameraDownload): String? {
         var current = task
         try {
             checkNotCancelled(task.id)
@@ -252,7 +261,7 @@ internal class CameraDownloadQueue(
                 }
                 publish(listOf(complete))
                 updateTask(task.id) { it.copy(status = DownloadStatus.COMPLETED, message = "便携 JPEG 已保存；原片未导入") }
-                return
+                return complete.id
             }
             check(photo.asset.sizeBytes > 0 && (sony || photo.asset.sizeBytes != 0xffff_ffffL)) { "当前机身未提供可验证的文件大小，暂不导入此文件" }
             val uri = task.outputUri?.let(Uri::parse) ?: createPendingOriginal(photo).also { output ->
@@ -278,10 +287,12 @@ internal class CameraDownloadQueue(
             publish(listOf(repository.readCameraDownload(photo.asset, uri)))
             updateTask(task.id) { it.copy(status = DownloadStatus.COMPLETED, message = "原片已保存") }
             Log.i("ProofTray.Camera", "download stage=complete; bytes=${photo.asset.sizeBytes}")
+            return photo.asset.id
         } catch (error: Exception) {
             Log.w("ProofTray.Camera", "download interrupted; cancelled=${task.id in cancelled}", error)
             if (task.id in cancelled) finishCancelled(task, (state.value.tasks.find { it.id == task.id } ?: current).outputUri)
             else updateTask(task.id) { it.copy(status = DownloadStatus.WAITING, message = error.message ?: "连接中断，请重试") }
+            return null
         }
     }
 

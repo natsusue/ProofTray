@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -34,7 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.prooftray.app.MainActivity
+import org.prooftray.app.locationNotificationIntent
 import org.prooftray.app.R
 import org.prooftray.app.data.AppSettingsRepository
 
@@ -173,7 +172,7 @@ class CameraLocationService : Service() {
     }
 
     private fun notification(message: String): Notification {
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val open = locationNotificationIntent(this)
         return Notification.Builder(this, "location").setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("${getString(R.string.app_name)} 位置同步")
             .setContentText(message).setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true).build()

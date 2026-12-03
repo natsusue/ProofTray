@@ -88,6 +88,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private var preparedShare: File? = null
     private var shareJob: Job? = null
     private var pendingExport: PendingExport? = null
+    private var autoImportNoticeId: String? = null
     private var pendingUndo: PendingUndo? = null
     internal val browser = LibraryBrowser(viewModelScope, mutableState, camera::setCatalogSort,
         onQueryRunning = { queryRunning = it; updateLoading() }, onError = { showError(it) })
@@ -694,6 +695,17 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
     fun retryTask(id: String) = exporter.retry(id)
     fun pauseExports(paused: Boolean) = exporter.setPaused(paused)
+    internal fun showImportCompletion(summary: ImportSummary) {
+        if (!summary.automatic) {
+            showNotice(summary.message, "在图库查看", UiNoticeAction.VIEW_PHOTOS, summary.photoId)
+            return
+        }
+        val notice = UiNotice(UUID.randomUUID().toString(), summary.message, "在图库查看", UiNoticeAction.VIEW_PHOTOS, summary.photoId)
+        val previous = autoImportNoticeId
+        autoImportNoticeId = notice.id
+        mutableState.update { it.copy(notices = it.notices.filterNot { item -> item.id == previous } + notice) }
+    }
+
     fun showNotice(message: String, actionLabel: String? = null, action: UiNoticeAction? = null, photoId: String? = null) {
         val notice = UiNotice(UUID.randomUUID().toString(), message, actionLabel, action, photoId)
         mutableState.update { it.copy(notices = it.notices + notice) }

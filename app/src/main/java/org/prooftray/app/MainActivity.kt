@@ -62,6 +62,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        ImportFeedback.enter(this, model)
+    }
+
+    override fun onStop() {
+        ImportFeedback.leave(model)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         if (!AppSettingsRepository.get(this).state.value.automaticEnabled) return
