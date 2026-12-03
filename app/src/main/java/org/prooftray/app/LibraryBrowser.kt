@@ -12,6 +12,7 @@ import org.prooftray.app.domain.PhotoCollection
 import org.prooftray.app.domain.SortOrder
 import org.prooftray.app.domain.collectionAssets
 import org.prooftray.app.domain.selectionAfterQuery
+import org.prooftray.app.domain.tileRange
 import org.prooftray.app.domain.visiblePhotoIds
 import org.prooftray.app.ui.LibraryUiState
 
@@ -78,6 +79,16 @@ internal class LibraryBrowser(
         if (id !in current.selectedIds && current.catalog.groups.none { group -> group.members.any { it.id == id } }) return
         retainedSelection -= id
         state.update { it.copy(selectedIds = if (id in it.selectedIds) it.selectedIds - id else it.selectedIds + id) }
+    }
+
+    fun selectRange(anchor: String, end: String): Int {
+        var added = 0
+        state.update { current ->
+            val selected = current.selectedIds + current.catalog.tileRange(anchor, end)
+            added = selected.size - current.selectedIds.size
+            current.copy(selectedIds = selected)
+        }
+        return added
     }
 
     fun selectVisible() {

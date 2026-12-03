@@ -142,6 +142,7 @@ class MainActivity : ComponentActivity() {
                     onSaveFilter = model::saveFilter,
                     onDeleteSavedFilter = model::deleteSavedFilter,
                     onToggleSelection = model.browser::toggleSelection,
+                    onSelectRange = model.browser::selectRange,
                     onSelectVisible = model.browser::selectVisible,
                     onClearSelection = model.browser::clearSelection,
                     onGroupSelection = model::groupSelection,

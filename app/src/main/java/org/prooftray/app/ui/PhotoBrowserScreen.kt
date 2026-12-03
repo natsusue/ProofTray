@@ -3,13 +3,15 @@ package org.prooftray.app.ui
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,11 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -31,6 +29,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +59,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.time.ZoneId
 import java.time.LocalDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -153,7 +154,12 @@ internal fun PhotoBrowserScreen(
     }
     val mixedFormats = remember(state.catalog) { state.catalog.groups.mapTo(hashSetOf()) { it.members.first().format }.size > 1 }
     val grid = key(if (importing) state.camera.catalogReadId else null, if (importing) state.filter.sortOrder else null) { rememberLazyGridState() }
-    if (importing) CatalogPrefetch(grid, state, actions.onAutoLoadMoreCamera)
+    val zone = ZoneId.systemDefault()
+    val dated = state.filter.sortOrder == SortOrder.NEWEST || state.filter.sortOrder == SortOrder.OLDEST
+    val entries = remember(state.catalog, dated, zone) { browserGridItems(state.catalog.groups, dated, zone) }
+    var anchor by rememberSaveable(state.browser.collection, state.browser.librarySection) { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.selectedIds) { if (anchor !in state.selectedIds) anchor = null }
+    if (importing) CatalogPrefetch(grid, state, entries, actions.onAutoLoadMoreCamera)
     Column(Modifier.fillMaxSize()) {
         if (importing) CameraStatusCard(state, actions, onCamera)
         if (!importing) {
@@ -171,19 +177,6 @@ internal fun PhotoBrowserScreen(
                     TextButton(onClick = { onLibrarySection(LibrarySection.EXPORTS) }) { Text("查看全部导出版本") }
                 }
             }
-        } else if (browsingCamera) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
-                    ImportVisibility.entries.forEachIndexed { index, visibility ->
-                        SegmentedButton(selected = state.browser.importVisibility == visibility,
-                            onClick = { actions.onSetImportVisibility(visibility) },
-                            shape = SegmentedButtonDefaults.itemShape(index, ImportVisibility.entries.size)) { Text(visibility.label()) }
-                    }
-                }
-                if (state.camera.connected && state.camera.make == CameraMake.SONY && state.camera.catalogDates.isNotEmpty()) {
-                    SonyDatePicker(state.camera, state.filter.sortOrder, actions.onJumpToDay)
-                }
-            }
         }
         if (importing) (state.camera.catalogError ?: state.camera.message)?.let { message ->
             ErrorNotice(message, Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
@@ -193,32 +186,57 @@ internal fun PhotoBrowserScreen(
         }
         if (importing && state.camera.connecting) Text(state.camera.stage, Modifier.padding(horizontal = 16.dp))
         val pending = state.catalog.pendingMetadataCount
-        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            val summary = listOfNotNull(state.filter.summary().takeIf { filtering }, "$pending 张信息不全".takeIf { pending > 0 })
-            Text(summary.joinToString(" · ").ifEmpty { "全部照片" }, Modifier.weight(1f).clickable(onClick = onFilters).padding(vertical = 12.dp),
-                style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            CatalogSortMenu(state.filter.sortOrder) { actions.onFilterChange(state.filter.copy(sortOrder = it)) }
-            if (filtering) TextButton(onClick = { actions.onFilterChange(FilterSpec(sortOrder = state.filter.sortOrder)) }) { Text("重置") }
+        val filter = state.filter
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(filter.minimumRating >= 3, {
+                val minimum = if (filter.minimumRating >= 3) 0 else 3
+                actions.onFilterChange(filter.copy(minimumRating = minimum, maximumRating = maxOf(minimum, filter.maximumRating)))
+            }, label = { Text("★ ≥ 3") })
+            val picked = filter.pickStates == setOf(PickState.PICKED)
+            FilterChip(picked, { actions.onFilterChange(filter.copy(pickStates = if (picked) emptySet() else setOf(PickState.PICKED))) },
+                label = { Text("入选") })
+            val raw = filter.formats == setOf(MediaFormat.RAW)
+            FilterChip(raw, { actions.onFilterChange(filter.copy(formats = if (raw) emptySet() else setOf(MediaFormat.RAW))) },
+                label = { Text("RAW") })
+            if (importing) listOf(ImportVisibility.NEW, ImportVisibility.IMPORTED).forEach { visibility ->
+                val active = state.browser.importVisibility == visibility
+                FilterChip(active, { actions.onSetImportVisibility(if (active) ImportVisibility.ALL else visibility) },
+                    label = { Text(visibility.label()) })
+            }
+            TextButton(onClick = onFilters) { Text("更多筛选") }
+            CatalogSortMenu(filter.sortOrder) { actions.onFilterChange(filter.copy(sortOrder = it)) }
+            if (importing && state.camera.connected && state.camera.make == CameraMake.SONY && state.camera.catalogDates.isNotEmpty()) {
+                SonyDatePicker(state.camera, filter.sortOrder, actions.onJumpToDay)
+            }
+            if (filtering) TextButton(onClick = { actions.onFilterChange(FilterSpec(sortOrder = filter.sortOrder)) }) { Text("重置筛选") }
+        }
+        val otherFilters = filter.copy(minimumRating = if (filter.minimumRating == 3) 0 else filter.minimumRating,
+            formats = filter.formats - MediaFormat.RAW, pickStates = filter.pickStates - PickState.PICKED)
+        if (pending > 0 || otherFilters.hasConditions()) {
+            val summary = listOfNotNull(filter.summary().takeIf { filtering }, "$pending 张信息不全".takeIf { pending > 0 })
+            Text(summary.joinToString(" · "), Modifier.clickable(onClick = onFilters).padding(horizontal = 16.dp),
+                style = MaterialTheme.typography.bodySmall)
         }
         if (state.isLoading || (importing && state.camera.busy)) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
         }
         if (state.catalog.groups.isEmpty()) BrowserEmptyState(state, actions, { onCamera(null) }, onBrowseImport, onFilters, cached)
-        else LazyVerticalGrid(columns = GridCells.Adaptive(112.dp), state = grid, contentPadding = PaddingValues(4.dp),
-            modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(state.catalog.groups, key = { it.id }) { group ->
-                val photo = group.members.first()
-                PhotoCard(photo, photo.id in state.selectedIds, { actions.onToggleSelection(photo.id) }, onOpen = { onPreview(photo.id) },
-                    selecting = selecting, badge = originalOf(photo).badge, showFormat = mixedFormats, groupSize = group.members.size,
-                    onExpand = { onExpand(group.id) })
-            }
-            if (importing && state.camera.connected && state.camera.hasMore) item(key = "catalog-load-more", span = { GridItemSpan(maxLineSpan) }) {
-                FilledTonalButton(onClick = actions.onLoadMoreCamera, enabled = !state.camera.busy && !state.camera.connecting,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Text(state.camera.loadMoreLabel())
-                }
-            }
+        else BrowserGrid(entries, grid, footer = if (importing && state.camera.connected && state.camera.hasMore) ({
+            FilledTonalButton(onClick = actions.onLoadMoreCamera, enabled = !state.camera.busy && !state.camera.connecting,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) { Text(state.camera.loadMoreLabel()) }
+        }) else null) { group ->
+            val photo = group.members.first()
+            PhotoCard(photo, photo.id in state.selectedIds, { actions.onToggleSelection(photo.id); anchor = photo.id },
+                onOpen = { onPreview(photo.id) }, selecting = selecting, badge = originalOf(photo).badge, showFormat = mixedFormats,
+                groupSize = group.members.size, onExpand = { onExpand(group.id) }, isAnchor = photo.id == anchor, onLongSelect = {
+                    val first = anchor
+                    if (first != null && first != photo.id && first in state.selectedIds && grid.hasVisibleAnchor(entries, first)) {
+                        val added = actions.onSelectRange(first, photo.id)
+                        if (added > 0) actions.onShowNotice("已按范围选中 $added 张")
+                    } else actions.onToggleSelection(photo.id)
+                    anchor = photo.id
+                })
         }
     }
 }
@@ -243,9 +261,10 @@ private fun CameraState.loadMoreLabel(): String = when {
 }
 
 @Composable
-private fun CatalogPrefetch(grid: LazyGridState, state: LibraryUiState, load: (Long) -> Unit) {
+private fun CatalogPrefetch(grid: LazyGridState, state: LibraryUiState, entries: List<BrowserGridItem>, load: (Long) -> Unit) {
     val latest by rememberUpdatedState(state)
     val onLoad by rememberUpdatedState(load)
+    val items by rememberUpdatedState(entries)
     LaunchedEffect(grid) {
         var requested: Pair<Long, Any>? = null
         snapshotFlow {
@@ -254,10 +273,10 @@ private fun CatalogPrefetch(grid: LazyGridState, state: LibraryUiState, load: (L
             val groups = latest.catalog.groups
             val layout = grid.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull { item ->
-                val group = groups.getOrNull(item.index)
-                group != null && group.id == item.key && group.members.first().id in camera.catalogIds
+                val entry = items.getOrNull(item.index)
+                entry?.group != null && entry.key == item.key && entry.group.members.first().id in camera.catalogIds
             }
-            if (last != null && groups.lastIndex - last.index <= layout.maxSpan * 6) {
+            if (last != null && groups.lastIndex - items[last.index].groupIndex <= layout.maxSpan * 6) {
                 camera.catalogReadId to last.key
             } else null
         }.collectLatest { edge ->
@@ -343,14 +362,17 @@ private fun BrowserEmptyState(
 @Composable
 internal fun PhotoCard(
     asset: PhotoAsset, selected: Boolean, onToggle: () -> Unit, onOpen: () -> Unit = onToggle, selecting: Boolean = false,
-    badge: String? = null, showFormat: Boolean = false, groupSize: Int = 1, onExpand: () -> Unit = {}, showSelection: Boolean = false
+    badge: String? = null, showFormat: Boolean = false, groupSize: Int = 1, onExpand: () -> Unit = {}, showSelection: Boolean = false,
+    isAnchor: Boolean = false, onLongSelect: () -> Unit = onToggle
 ) {
     val inset by animateDpAsState(if (selected) 8.dp else 0.dp, label = "photo selection")
     val shape = MaterialTheme.shapes.extraSmall
     Box(Modifier.fillMaxWidth().aspectRatio(1f)
         .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, shape)
+        .then(if (isAnchor && selected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), shape) else Modifier)
         .semantics { if (selecting) this.selected = selected }
-        .combinedClickable(onClick = if (selecting) onToggle else onOpen, onLongClickLabel = "选择照片", onLongClick = onToggle)) {
+        .combinedClickable(onClick = if (selecting) onToggle else onOpen, onLongClickLabel = "选择照片或范围",
+            hapticFeedbackEnabled = true, onLongClick = onLongSelect)) {
         PhotoImage(asset, Modifier.fillMaxSize().padding(inset).clip(shape).alpha(if (asset.pickState == PickState.REJECTED) 0.45f else 1f))
         val picked = asset.pickState == PickState.PICKED
         val mark = when (asset.pickState) { PickState.PICKED -> "入选"; PickState.REJECTED -> "排除"; PickState.UNMARKED -> null }

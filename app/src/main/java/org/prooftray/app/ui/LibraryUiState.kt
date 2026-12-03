@@ -90,6 +90,7 @@ data class LibraryActions(
     val onSaveFilter: (String) -> Unit,
     val onDeleteSavedFilter: (String) -> Unit,
     val onToggleSelection: (String) -> Unit,
+    val onSelectRange: (String, String) -> Int,
     val onSelectVisible: () -> Unit,
     val onClearSelection: () -> Unit,
     val onGroupSelection: () -> Unit,
