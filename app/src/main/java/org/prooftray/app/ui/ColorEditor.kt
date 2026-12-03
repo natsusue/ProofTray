@@ -9,6 +9,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -54,7 +56,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -102,7 +103,6 @@ internal fun ColorEditor(
     header: PhotoEditHeaderContent, status: @Composable () -> Unit, pager: @Composable BoxScope.() -> Unit
 ) {
     val context = LocalContext.current
-    val controlsHeight = (LocalConfiguration.current.screenHeightDp * 0.5f).dp
     val repository = remember(context) { LutRepository.get(context) }
     val options = remember(state.colorPresets, state.luts) {
         listOf(LookOption(ORIGINAL_KEY, "无 LUT", ColorLookSettings())) +
@@ -198,11 +198,8 @@ internal fun ColorEditor(
     val savable = look.copy(name = "", strength = 1f) != ColorLookSettings(name = "") &&
         state.colorPresets.none { it.look.copy(name = look.name) == look }
     SideEffect { onReady(ready) }
-    CompositionLocalProvider(LocalColorGesture provides onGesture) {
-    Column(Modifier.fillMaxSize()) {
-        header { _ -> }
-        status()
-        Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { previewSize = it }.background(Color(0xFF1F1F1F))
+    val preview: @Composable (Modifier) -> Unit = { modifier ->
+        Box(modifier.onSizeChanged { previewSize = it }.background(Color(0xFF1F1F1F))
             .pointerInput(Unit) { detectTapGestures(onPress = { holding = true; tryAwaitRelease(); holding = false }) },
             contentAlignment = Alignment.Center) {
             when {
@@ -229,7 +226,9 @@ internal fun ColorEditor(
                 modifier = Modifier.align(Alignment.TopEnd).padding(8.dp))
             pager()
         }
-        Column(Modifier.heightIn(max = controlsHeight).verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
+    }
+    val controls: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             state.errorMessage?.let { message ->
                 ErrorNotice(message, Modifier.padding(horizontal = 20.dp)) {
@@ -310,6 +309,24 @@ internal fun ColorEditor(
             }
         }
     }
+    CompositionLocalProvider(LocalColorGesture provides onGesture) {
+        Column(Modifier.fillMaxSize()) {
+            header { _ -> }
+            status()
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val panelWidth = (maxWidth * 0.43f).coerceIn(240.dp, 400.dp)
+                val panelHeight = maxHeight * 0.5f
+                if (maxWidth >= 700.dp || (maxWidth > maxHeight && maxWidth >= 480.dp)) {
+                    Row(Modifier.fillMaxSize()) {
+                        preview(Modifier.weight(1f).fillMaxHeight())
+                        controls(Modifier.width(panelWidth).fillMaxHeight())
+                    }
+                } else Column(Modifier.fillMaxSize()) {
+                    preview(Modifier.weight(1f).fillMaxWidth())
+                    controls(Modifier.fillMaxWidth().heightIn(max = panelHeight))
+                }
+            }
+        }
     }
     if (library) ColorLibrarySheet(state, actions, allowLog = allowLog, onPick = { picked ->
         val key = options.firstOrNull { it.look == picked }?.key ?: picked.lutKey ?: ORIGINAL_KEY

@@ -42,6 +42,7 @@ class AppSettingsRepository private constructor(context: Context) {
             .putString("bluetoothRole", value.bluetoothRole.name).also { editor ->
                 if (previous.cameras != value.cameras) editor.putString("savedCameras", encodeCameras(value.cameras))
                 if (previous.selectedCameraId != value.selectedCameraId) editor.putString("selectedCameraId", value.selectedCameraId)
+                if (previous.viewerAutoAdvance != value.viewerAutoAdvance) editor.putBoolean("viewer.autoAdvance", value.viewerAutoAdvance)
                 if (previous.lastExportDirectory != value.lastExportDirectory) editor.putString("export.lastDirectory", value.lastExportDirectory)
                 if (value.exportPreferences != previous.exportPreferences) value.exportPreferences.toPreferences().forEach { (key, item) ->
                     when (item) {
@@ -156,7 +157,8 @@ class AppSettingsRepository private constructor(context: Context) {
             requestedTimeSync = preferences.getBoolean("requestedTimeSync", true),
             bluetoothRole = enumValue("bluetoothRole", BluetoothRole.AUTOMATIC),
             exportPreferences = ExportPreferences.fromPreferences(preferences.all),
-            lastExportDirectory = preferences.getString("export.lastDirectory", null))
+            lastExportDirectory = preferences.getString("export.lastDirectory", null),
+            viewerAutoAdvance = preferences.getBoolean("viewer.autoAdvance", false))
         val saved = preferences.getString("savedCameras", null)
         if (saved != null) return settings.copy(cameras = decodeCameras(saved), selectedCameraId = preferences.getString("selectedCameraId", null))
         val values = preferences.all

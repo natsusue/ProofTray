@@ -30,7 +30,8 @@ data class AppSettings(
     val powerProfile: PowerProfile = PowerProfile.BALANCED, val locationSync: Boolean = false, val pairingTimeSync: Boolean = false,
     val requestedTimeSync: Boolean = true,
     val bluetoothRole: BluetoothRole = BluetoothRole.AUTOMATIC, val exportPreferences: ExportPreferences = ExportPreferences(),
-    val cameras: List<SavedCamera> = emptyList(), val selectedCameraId: String? = null, val lastExportDirectory: String? = null
+    val cameras: List<SavedCamera> = emptyList(), val selectedCameraId: String? = null, val lastExportDirectory: String? = null,
+    val viewerAutoAdvance: Boolean = false
 ) {
     val selectedCamera: SavedCamera? get() = cameras.firstOrNull { it.id == selectedCameraId }
     private val nikon: SavedCamera? get() = selectedCamera?.takeIf { it.make == CameraMake.NIKON }

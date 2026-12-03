@@ -151,7 +151,7 @@ class MainActivity : ComponentActivity() {
                     onSetRating = model::setRating,
                     onSetPickState = model::setPickState,
                     onResolveImportedPhoto = model::resolveImportedPhoto,
-                    onViewerOrder = model::setViewerOrder,
+                    onViewerOrder = model::setViewerOrder, onViewerAutoAdvance = model::setViewerAutoAdvance,
                     onRatePhoto = { id, rating, applied -> model.setRating(rating, setOf(id), applied) },
                     onPickPhoto = { id, pick, applied -> model.setPickState(pick, setOf(id), applied) },
                     onEditTags = model::editTags,

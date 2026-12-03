@@ -16,6 +16,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -41,7 +42,7 @@ private data class Preview(val image: LoadedPhotoPreview? = null, val loading: B
 @Composable
 fun PhotoImage(
     asset: PhotoAsset, modifier: Modifier = Modifier, maxEdge: Int = 768, contentScale: ContentScale = ContentScale.Crop,
-    requestCamera: Boolean = true, showSource: Boolean = false
+    requestCamera: Boolean = true, showSource: Boolean = false, backgroundColor: Color = MaterialTheme.colorScheme.surfaceVariant
 ) {
     val context = LocalContext.current.applicationContext
     val edge = maxEdge.coerceIn(128, 3072)
@@ -67,7 +68,7 @@ fun PhotoImage(
         val release = if (requestCamera && needsCamera) request(asset.id, edge > 768) else ({})
         onDispose { release() }
     }
-    Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+    Box(modifier.background(backgroundColor), contentAlignment = Alignment.Center) {
         val image = preview.image
         when {
             image != null -> {
