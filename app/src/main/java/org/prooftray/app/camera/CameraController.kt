@@ -80,6 +80,7 @@ class CameraController private constructor(private val context: Context) {
     private val downloads = CameraDownloadQueue(context, scope, mutableState, requests, object : DownloadSource {
         override val identity: String get() = this@CameraController.identity
         override fun photo(id: String) = remote[id]
+        override fun remember(photo: RemotePhoto) { remote[photo.asset.id] = photo }
         override fun active() = this@CameraController.active()
         override fun isLive(link: PtpLink) = this@CameraController.link === link && link.connected
     }) { changed.emit(Unit) }
@@ -107,7 +108,6 @@ class CameraController private constructor(private val context: Context) {
             cameraPhoto(session.link.objectInfo(handle), handle, session) { null }
         }
         override suspend fun enqueueOriginals(photos: List<RemotePhoto>) {
-            photos.forEach { remote[it.asset.id] = it }
             downloads.enqueue(photos, DownloadVariant.ORIGINAL, automatic = true)
         }
         override suspend fun receiveBluetooth(photo: RemotePhoto, bytes: () -> ByteArray) = downloads.receiveBluetooth(photo, bytes)
@@ -813,10 +813,12 @@ class CameraController private constructor(private val context: Context) {
     }
 
     suspend fun clearImportList(selectedIds: Set<String>? = null): Unit = withContext(Dispatchers.IO) {
-        val source = state.value.sourceId.takeIf { state.value.connected }
-        check(!downloads.hasPending(source, selectedIds)) { "请先完成或取消待传输任务，再清空选片列表" }
-        browser.clearImportList(source, selectedIds)
+        val camera = state.value
+        val source = camera.sourceId.takeIf { camera.connected }
+        downloads.clearImportListWhenIdle(source, selectedIds) { browser.clearImportList(source, selectedIds) }
     }
+
+    internal suspend fun hideImportSelection(sourceId: String?, ids: Set<String>) = downloads.hideImportSelection(sourceId, ids)
 
     private fun browseSession(): CameraBrowseSession? {
         val camera = state.value
@@ -829,7 +831,7 @@ class CameraController private constructor(private val context: Context) {
         if (!progress.busy && state.value.connected && progress.generation == state.value.generation) downloads.wake()
     }
 
-    suspend fun enqueue(ids: Set<String>): Unit = withContext(Dispatchers.IO) {
+    suspend fun enqueue(ids: Set<String>): Int = withContext(Dispatchers.IO) {
         check(state.value.connected) { "请先连接相机" }
         val photos = ids.mapNotNull { remote[it] }
         check(photos.size == ids.size) { "请连接原相机并刷新目录后再添加导入" }

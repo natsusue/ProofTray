@@ -30,6 +30,11 @@ import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.domain.DownloadVariant
 
+enum class UiNoticeAction { VIEW_IMPORTS, VIEW_EXPORTS, VIEW_PHOTOS, UNDO_EDIT }
+data class UiNotice(
+    val id: String, val message: String, val actionLabel: String? = null, val action: UiNoticeAction? = null, val photoId: String? = null
+)
+
 data class LibraryUiState(
     val assets: List<PhotoAsset> = emptyList(),
     val catalog: CatalogResult = CatalogResult(emptyList(), 0, 0),
@@ -39,6 +44,7 @@ data class LibraryUiState(
     val collapseStacks: Boolean = true,
     val tasks: List<ExportTask> = emptyList(),
     val isLoading: Boolean = false,
+    val notices: List<UiNotice> = emptyList(),
     val errorMessage: String? = null,
     val errorNeedsSettings: Boolean = false,
     val importHistoryCount: Long = 0, val clearingImportHistory: Boolean = false,
@@ -50,6 +56,7 @@ data class LibraryUiState(
     val frame: FrameTemplate? = null,
     val editor: PhotoEditorState? = null,
     val exportIds: List<String>? = null,
+    val tagEditIds: Set<String>? = null, val deleteIds: Set<String>? = null,
     val deletedFrameTemplateIds: Set<String> = emptySet(),
     val luts: List<LutAsset> = emptyList(),
     val removedLuts: List<LutAsset> = emptyList(),
@@ -83,9 +90,12 @@ data class LibraryActions(
     val onSetPickState: (PickState) -> Unit,
     val onRatePhoto: (String, Int) -> Unit,
     val onPickPhoto: (String, PickState) -> Unit,
-    val onSetTags: (Set<String>) -> Unit,
+    val onEditTags: (ids: Set<String>, add: Set<String>, remove: Set<String>) -> Unit,
     val onExportPhotos: (Set<String>, ExportOptions) -> Unit,
     val transfers: TransferScreenActions,
+    val onShowNotice: (String) -> Unit,
+    val onConsumeNotice: (String) -> Unit,
+    val onUndoEdit: (String) -> Unit,
     val onDismissError: () -> Unit,
     val onConnectCamera: (CameraConnection) -> Unit,
     val onDisconnectCamera: () -> Unit,
@@ -135,6 +145,8 @@ data class LibraryActions(
     val onSetLook: (ColorLookSettings) -> Unit,
     val onSetFrame: (FrameTemplate?) -> Unit,
     val onSetEditor: (PhotoEditorState?) -> Unit,
+    val onSetTagEditIds: (Set<String>?) -> Unit,
+    val onSetDeleteIds: (Set<String>?) -> Unit,
     val onSetExportSelection: (List<String>?) -> Unit,
     val onDeleteFrameTemplate: (String) -> Unit,
     val onSaveColorPreset: (String, ColorLookSettings) -> Unit,

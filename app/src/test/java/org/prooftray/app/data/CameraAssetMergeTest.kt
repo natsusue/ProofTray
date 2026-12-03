@@ -18,6 +18,16 @@ class CameraAssetMergeTest {
         assertSame(remote, mergeCameraAsset(null, remote, true))
     }
 
+    @Test fun latePreviewKeepsHiddenCandidatesHiddenAndCannotRecreateClearedPhotos() {
+        val hidden = marked.copy(inImportList = false)
+        val preview = remote.copy(previewUri = "cache:new")
+        val merged = checkNotNull(mergeCameraPreview(hidden, preview))
+        assertFalse(merged.inImportList)
+        assertEquals("cache:new", merged.previewUri)
+        assertEquals(marked.tags, merged.tags)
+        assertNull(mergeCameraPreview(null, preview))
+    }
+
     @Test fun cameraRefreshCannotDowngradeALocalFileOrItsUserMetadata() {
         val local = marked.copy(uri = "content:original", downloadState = DownloadState.DOWNLOADED, importedAtMillis = 100L,
             jpegCopyImportedAtMillis = 200L, derivedFromId = "parent", hiddenFromLibrary = true, inImportList = false)

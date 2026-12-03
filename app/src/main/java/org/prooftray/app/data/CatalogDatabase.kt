@@ -83,7 +83,7 @@ internal class CatalogDatabase private constructor(context: Context) : SQLiteOpe
 
     fun updateAssetPayload(asset: PhotoAsset, db: SQLiteDatabase) {
         val values = ContentValues().apply { put("payload", RecordCodec.encodeAsset(asset).toString()) }
-        check(db.update("photos", values, "id = ?", arrayOf(asset.id)) == 1) { "无法更新照片导入标记" }
+        check(db.update("photos", values, "id = ?", arrayOf(asset.id)) == 1) { "无法更新照片记录" }
     }
 
     fun rememberImport(key: String, timestamp: Long, db: SQLiteDatabase = writableDatabase) {
@@ -109,6 +109,15 @@ internal class CatalogDatabase private constructor(context: Context) : SQLiteOpe
     fun assetForId(id: String): PhotoAsset? = readableDatabase.query(
         "photos", arrayOf("payload"), "id = ?", arrayOf(id), null, null, null
     ).use { cursor -> if (cursor.moveToFirst()) RecordCodec.decodeAsset(JSONObject(cursor.getString(0))) else null }
+
+    fun assetsForIds(ids: Set<String>): List<PhotoAsset> = buildList {
+        for (batch in ids.chunked(500)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            readableDatabase.query("photos", arrayOf("payload"), "id IN ($placeholders)", batch.toTypedArray(), null, null, null).use { cursor ->
+                while (cursor.moveToNext()) add(RecordCodec.decodeAsset(JSONObject(cursor.getString(0))))
+            }
+        }
+    }
 
     fun putAsset(asset: PhotoAsset, db: SQLiteDatabase = writableDatabase) {
         val values = ContentValues().apply {

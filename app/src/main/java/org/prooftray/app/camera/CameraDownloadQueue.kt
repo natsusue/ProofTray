@@ -35,6 +35,7 @@ import org.prooftray.app.domain.photoMimeType
 internal interface DownloadSource {
     val identity: String
     fun photo(id: String): RemotePhoto?
+    fun remember(photo: RemotePhoto)
     fun active(): PtpLink
     fun isLive(link: PtpLink): Boolean
 }
@@ -87,8 +88,10 @@ internal class CameraDownloadQueue(
         }
     }
 
-    suspend fun enqueue(photos: List<RemotePhoto>, variant: DownloadVariant, automatic: Boolean) {
+    suspend fun enqueue(photos: List<RemotePhoto>, variant: DownloadVariant, automatic: Boolean): Int {
         val added = withTasks { tasks ->
+            if (automatic) photos.forEach(source::remember)
+            else check(photos.all { source.photo(it.asset.id)?.cameraIdentity == it.cameraIdentity }) { "选片列表已更新，请重新选择照片" }
             val open = tasks.filter { it.pending }.mapTo(hashSetOf()) { it.photo.asset.id to it.variant }
             val fresh = photos.filter { open.add(it.asset.id to variant) }
                 .map { CameraDownload(UUID.randomUUID().toString(), it, variant = variant, automatic = automatic) }
@@ -99,6 +102,7 @@ internal class CameraDownloadQueue(
             val queued = if (variant == DownloadVariant.ORIGINAL) DownloadState.QUEUED else DownloadState.REMOTE
             if (added.isNotEmpty()) publish(added.map { it.photo.asset.copy(downloadState = queued) })
         } finally { wake() }
+        return added.size
     }
 
     suspend fun clearHistory() {
@@ -117,11 +121,18 @@ internal class CameraDownloadQueue(
         published()
     }
 
-    suspend fun hasPending(sourceId: String?, selectedIds: Set<String>?): Boolean = withTasks { tasks ->
-        tasks.any { task ->
-            task.pending && (sourceId == null || task.photo.cameraIdentity == sourceId) &&
-                (selectedIds == null || task.photo.asset.id in selectedIds)
-        }
+    private fun List<CameraDownload>.containsPending(sourceId: String?, ids: Set<String>?) = any { task ->
+        task.pending && (sourceId == null || task.photo.cameraIdentity == sourceId) && (ids == null || task.photo.asset.id in ids)
+    }
+
+    suspend fun clearImportListWhenIdle(sourceId: String?, ids: Set<String>?, clear: suspend () -> Unit) = withTasks { tasks ->
+        check(!tasks.containsPending(sourceId, ids)) { "请先完成或取消待传输任务，再清空选片列表" }
+        clear()
+    }
+
+    suspend fun hideImportSelection(sourceId: String?, ids: Set<String>) = withTasks { tasks ->
+        check(!tasks.containsPending(sourceId, ids)) { "请先完成或取消待传输任务，再移出列表" }
+        repository.hideImportSelection(sourceId, ids)
     }
 
     fun cancel(id: String, cancelBluetooth: () -> Unit) {
@@ -323,7 +334,7 @@ internal class CameraDownloadQueue(
         catch (_: Exception) { false }
     }
 
-    private suspend fun updateTask(id: String, change: (CameraDownload) -> CameraDownload) = withTasks { tasks ->
+    private suspend fun updateTask(id: String, change: (CameraDownload) -> CameraDownload): Unit = withTasks { tasks ->
         saveTasks(tasks.map { if (it.id == id) change(it) else it })
     }
 

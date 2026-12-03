@@ -100,12 +100,13 @@ class MainActivity : ComponentActivity() {
                     onSetPickState = model::setPickState,
                     onRatePhoto = { id, rating -> model.setRating(rating, setOf(id)) },
                     onPickPhoto = { id, pick -> model.setPickState(pick, setOf(id)) },
-                    onSetTags = model::setTags,
+                    onEditTags = model::editTags,
                     onExportPhotos = { ids, options -> if (model.prepareExport(options, ids)) startExport(options) },
                     transfers = TransferScreenActions(
                         downloads = TaskQueueActions(model.camera::pause, model.camera::retry, model.camera::cancel, model::clearDownloadHistory),
                         exports = TaskQueueActions(model::pauseExports, model::retryTask, model::cancelTask, model::clearExportHistory),
                         onOpenOutput = { openOutput(Uri.parse(it), model) }),
+                    onShowNotice = { model.showNotice(it) }, onConsumeNotice = model::consumeNotice, onUndoEdit = model::undoPhotoEdit,
                     onDismissError = model::dismissError,
                     onConnectCamera = { config ->
                         access.withPermissions(state.settings.sonySelected && !config.sonyCamera, wifi = true) {
@@ -197,6 +198,7 @@ class MainActivity : ComponentActivity() {
                     onSetEditor = model::setEditor,
                     onSetPairingTimeSync = model::setPairingTimeSync,
                     onSetRequestedTimeSync = model::setRequestedTimeSync,
+                    onSetTagEditIds = model::setTagEditIds, onSetDeleteIds = model::setDeleteIds,
                     onSetExportSelection = model::setExportSelection,
                     onDeleteFrameTemplate = model::deleteFrameTemplate,
                     onSaveColorPreset = model::saveColorPreset,
@@ -207,7 +209,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onSystemEdit = {
                         val selected = state.assets.filter { it.id in state.selectedIds }
-                        if (selected.size == 1) editInSystem(selected.single()) else model.showError("系统编辑目前一次处理一张照片。")
+                        if (selected.size == 1) editInSystem(selected.single()) else model.showNotice("系统编辑目前一次处理一张照片。")
                     }
                 ), showAboutOnStart = intent.getBooleanExtra("open_about", false)
             )

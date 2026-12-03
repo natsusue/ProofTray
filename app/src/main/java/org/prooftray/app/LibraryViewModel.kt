@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.net.Uri
 import android.util.Log
+import androidx.annotation.MainThread
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.util.UUID
@@ -28,9 +29,12 @@ import org.prooftray.app.domain.ExportPreferences
 import org.prooftray.app.domain.validateLogExport
 import org.prooftray.app.domain.ExportStatus
 import org.prooftray.app.domain.PhotoAsset
+import org.prooftray.app.domain.PhotoListChange
 import org.prooftray.app.domain.PickState
 import org.prooftray.app.domain.SavedFilter
 import org.prooftray.app.ui.LibraryUiState
+import org.prooftray.app.ui.UiNotice
+import org.prooftray.app.ui.UiNoticeAction
 import org.prooftray.app.ui.PhotoEditorState
 import org.prooftray.app.camera.CameraController
 import org.prooftray.app.camera.CameraMake
@@ -64,6 +68,7 @@ import org.prooftray.app.data.withGeometryFrom
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     private data class PendingExport(val assets: List<PhotoAsset>, val options: ExportOptions)
 
+    private data class PendingUndo(val noticeId: String, val changes: Map<String, PhotoListChange>, val total: Int = changes.size)
     private val repository = PhotoRepository.get(application)
     private val exporter = BatchExportManager(application)
     private val colors = LutRepository.get(application)
@@ -73,9 +78,11 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val mutableState = MutableStateFlow(LibraryUiState())
     val state: StateFlow<LibraryUiState> = mutableState.asStateFlow()
     private val operations = Mutex()
+    private val assetReloads = Mutex()
     private var operationCount = 0
     private var queryRunning = false
     private var pendingExport: PendingExport? = null
+    private var pendingUndo: PendingUndo? = null
     internal val browser = LibraryBrowser(viewModelScope, mutableState, camera::setCatalogSort,
         onQueryRunning = { queryRunning = it; updateLoading() }, onError = { showError(it) })
 
@@ -120,9 +127,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (uris.isEmpty()) return
         browser.setLibrarySection(LibrarySection.ORIGINALS, null)
         runOperation {
-            val messages = permissionWarnings.toMutableList()
+            val warnings = permissionWarnings.toMutableSet()
+            val errors = mutableSetOf<String>()
             var imported = 0
-            var skipped = 0
             for (uriBatch in uris.distinct().chunked(20)) {
                 val grantWarnings = withContext(Dispatchers.IO) {
                     val resolver = getApplication<Application>().contentResolver
@@ -146,18 +153,22 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 imported += report.importedCount
-                skipped += report.skippedCount
-                messages.addAll(grantWarnings + report.errors)
+                warnings.addAll(grantWarnings)
+                errors.addAll(report.errors)
             }
             reloadAssets()
-            if (messages.isNotEmpty()) {
-                showError("导入/更新 $imported 张，跳过 $skipped 张。${messages.distinct().take(4).joinToString("；")}")
+            val feedback = buildList {
+                if (imported > 0) add("已添加 $imported 张手机照片")
+                addAll(warnings.take(4))
             }
+            if (feedback.isNotEmpty()) showNotice(feedback.joinToString("。"))
+            if (errors.isNotEmpty()) showError("未能添加以下手机照片：" + errors.take(4).joinToString("；"))
         }
     }
 
     fun clearImportList() = runOperation {
         camera.clearImportList()
+        pendingUndo?.let { consumeNotice(it.noticeId) }
         browser.clearSelection()
         reloadAssets()
     }
@@ -172,10 +183,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun removeFromImport() {
-        val ids = state.value.selectedIds
-        if (ids.isEmpty()) return
+        val current = state.value
+        val ids = current.selectedIds
+        val source = current.camera.sourceId.takeIf { current.camera.connected }
+        if (current.browser.collection != PhotoCollection.CAMERA_IMPORT || ids.isEmpty()) return
         runOperation {
-            camera.clearImportList(ids)
+            offerUndo(camera.hideImportSelection(source, ids), "已移出列表")
             browser.deselect(ids)
             reloadAssets()
         }
@@ -225,7 +238,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val ids = collectionAssets(current.assets, current.browser, null)
             .filter { all || it.id in current.selectedIds }.mapTo(hashSetOf()) { it.id }
         runOperation {
-            repository.setLibraryVisibility(ids, false)
+            offerUndo(repository.setLibraryVisibility(ids, false), "已移出列表")
             browser.deselect(ids)
             reloadAssets()
         }
@@ -268,22 +281,36 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun setRating(rating: Int, ids: Set<String>) {
         if (rating !in 0..5) return
         browser.retainViewerSelection(ids)
-        updateMarks(ids, rating = rating)
+        updateMarks(ids, rating = rating, fromViewer = true)
     }
 
     fun setPickState(pickState: PickState) = updateMarks(pickState = pickState)
     fun setPickState(pickState: PickState, ids: Set<String>) {
         browser.retainViewerSelection(ids)
-        updateMarks(ids, pickState = pickState)
+        updateMarks(ids, pickState = pickState, fromViewer = true)
     }
-    fun setTags(tags: Set<String>) = updateMarks(tags = tags.map(String::trim).filter(String::isNotEmpty).toSet())
+    fun editTags(ids: Set<String>, add: Set<String>, remove: Set<String>) {
+        if (ids.isEmpty()) return
+        runOperation {
+            offerUndo(repository.editTags(ids, add, remove), "已更新标签")
+            reloadAssets()
+        }
+    }
 
     private fun updateMarks(
-        ids: Set<String> = state.value.selectedIds, rating: Int? = null, pickState: PickState? = null, tags: Set<String>? = null
+        ids: Set<String> = state.value.selectedIds, rating: Int? = null, pickState: PickState? = null, fromViewer: Boolean = false
     ) {
         if (ids.isEmpty()) return
         runOperation {
-            repository.updateMarks(ids, rating, pickState, tags)
+            val message = when {
+                rating == 0 -> "已清除评分"
+                rating != null -> "已评为 $rating 星"
+                pickState == PickState.PICKED -> "已标为入选"
+                pickState == PickState.REJECTED -> "已标为排除"
+                else -> "已清除标记"
+            }
+            val changes = repository.updateMarks(ids, rating, pickState)
+            if (fromViewer) protectViewerMarks(changes) else offerUndo(changes, message)
             reloadAssets()
         }
     }
@@ -413,6 +440,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setEditor(editor: PhotoEditorState?) = mutableState.update { it.copy(editor = editor) }
+    fun setTagEditIds(ids: Set<String>?) = mutableState.update { it.copy(tagEditIds = ids?.toSet()) }
+    fun setDeleteIds(ids: Set<String>?) = mutableState.update { it.copy(deleteIds = ids?.toSet()) }
     fun setExportSelection(ids: List<String>?) = mutableState.update { it.copy(exportIds = ids?.toList()) }
 
     fun setLook(look: ColorLookSettings) {
@@ -450,6 +479,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             var firstId: String? = null
             try {
                 val notices = mutableListOf<Pair<String, String>>()
+                val errors = mutableListOf<Pair<String, String>>()
                 for (uri in uris.distinct()) {
                     var name = uri.lastPathSegment?.substringAfterLast('/').orEmpty().ifBlank { "LUT" }
                     try {
@@ -457,18 +487,20 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                         name = choice.name
                         val result = colors.import(choice)
                         if (firstId == null) firstId = result.selectableId
-                        result.notice?.let { notices += name to it }
+                        result.notice?.let { message ->
+                            if (result.selectableId != null) notices += name to message else errors += name to message
+                        }
                     } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (error: Exception) { notices += name to (error.message ?: "导入失败") }
+                    catch (error: Exception) { errors += name to (error.message ?: "导入失败") }
                 }
                 reloadColorLibrary()
-                if (notices.isNotEmpty()) {
-                    val reasons = notices.groupBy({ it.second }, { it.first })
-                    showError(reasons.entries.joinToString("\n") { (reason, names) ->
+                fun summarize(messages: List<Pair<String, String>>): String =
+                    messages.groupBy({ it.second }, { it.first }).entries.joinToString("\n") { (reason, names) ->
                         val files = if (names.size == 1) names.first() else "${names.first()} 等 ${names.size} 个文件"
                         "$files：$reason"
-                    })
-                }
+                    }
+                if (errors.isNotEmpty()) showError(summarize(errors))
+                if (notices.isNotEmpty()) showNotice(summarize(notices))
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { showError(error.message ?: "无法读取预设库") }
             finally {
@@ -548,7 +580,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun downloadPhotos(current: LibraryUiState, selected: List<PhotoAsset>, clearSelection: Boolean) {
-        if (selected.isEmpty()) { showError("请先选择要导入的照片"); return }
+        if (selected.isEmpty()) { showNotice("请先选择要导入的照片"); return }
         runOperation {
             val portable = current.settings.effectiveManualVariant == DownloadVariant.CAMERA_JPEG
             val local = selected.filter { !portable && it.downloadState == DownloadState.DOWNLOADED }.mapTo(hashSetOf()) { it.id }
@@ -568,12 +600,58 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
     fun retryTask(id: String) = exporter.retry(id)
     fun pauseExports(paused: Boolean) = exporter.setPaused(paused)
+    fun showNotice(message: String, actionLabel: String? = null, action: UiNoticeAction? = null, photoId: String? = null) {
+        val notice = UiNotice(UUID.randomUUID().toString(), message, actionLabel, action, photoId)
+        mutableState.update { it.copy(notices = it.notices + notice) }
+    }
+
+    private fun offerUndo(changes: Map<String, PhotoListChange>, description: String) {
+        if (changes.isEmpty()) return
+        val notice = UiNotice(UUID.randomUUID().toString(), "${changes.size} 张照片$description", "撤销", UiNoticeAction.UNDO_EDIT)
+        pendingUndo = PendingUndo(notice.id, changes)
+        mutableState.update { state -> state.copy(notices = state.notices.filterNot { it.action == UiNoticeAction.UNDO_EDIT } + notice) }
+    }
+
+    private fun protectViewerMarks(changes: Map<String, PhotoListChange>) {
+        val undo = pendingUndo ?: return
+        val overwritten = changes.filter { (id, change) -> undo.changes[id]?.overlapsViewerMark(change) == true }.keys
+        if (overwritten.isEmpty()) return
+        val remaining = undo.changes - overwritten
+        if (remaining.isEmpty()) consumeNotice(undo.noticeId) else pendingUndo = undo.copy(changes = remaining)
+    }
+
+    @MainThread
+    fun undoPhotoEdit(id: String) {
+        val undo = pendingUndo?.takeIf { it.noticeId == id } ?: return
+        consumeNotice(id)
+        runOperation {
+            val restored = try { repository.undoPhotoChanges(undo.changes) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                offerUndo(undo.changes, "的修改未能撤销")
+                throw error
+            }
+            val message = when (restored) {
+                0 -> "照片已变更或移除，没有可撤销的项目"
+                undo.total -> "已撤销 $restored 张照片的修改"
+                else -> "已撤销 $restored 张照片的修改，其余照片已变更或移除"
+            }
+            showNotice(message)
+            reloadAssets()
+        }
+    }
+
+    fun consumeNotice(id: String) {
+        if (pendingUndo?.noticeId == id) pendingUndo = null
+        mutableState.update { state -> state.copy(notices = state.notices.filterNot { it.id == id }) }
+    }
+
     fun showError(message: String, needsSettings: Boolean = false) = mutableState.update {
         it.copy(errorMessage = message, errorNeedsSettings = needsSettings)
     }
     fun dismissError() = mutableState.update { it.copy(errorMessage = null, errorNeedsSettings = false) }
 
-    private suspend fun reloadAssets() {
+    private suspend fun reloadAssets() = assetReloads.withLock {
         val assets = repository.loadAssets()
         val historyCount = repository.importHistoryCount()
         mutableState.update { it.copy(assets = assets, importHistoryCount = historyCount) }

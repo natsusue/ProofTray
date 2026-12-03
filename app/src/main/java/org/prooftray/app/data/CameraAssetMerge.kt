@@ -3,6 +3,10 @@ package org.prooftray.app.data
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.PhotoAsset
 
+/** A preview can finish after a candidate was hidden or its list was cleared. */
+internal fun mergeCameraPreview(previous: PhotoAsset?, preview: PhotoAsset): PhotoAsset? =
+    previous?.let { mergeCameraAsset(it, preview.copy(inImportList = it.inImportList), resetQueued = false) }
+
 /** Camera refreshes keep local files and user marks; only an explicit queue reset drops a queued marker. */
 internal fun mergeCameraAsset(previous: PhotoAsset?, incoming: PhotoAsset, resetQueued: Boolean): PhotoAsset {
     if (previous == null) return incoming

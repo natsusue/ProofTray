@@ -15,6 +15,7 @@ import org.prooftray.app.domain.OrientationFilter
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PickState
 import org.prooftray.app.domain.SortOrder
+import org.prooftray.app.domain.isCameraSource
 import org.prooftray.app.domain.cameraFileKey
 import org.prooftray.app.domain.cameraCaptureKey
 import org.prooftray.app.color.LookCodec
@@ -89,8 +90,6 @@ internal object RecordCodec {
         json.optString("sourceId", "local"), json.optString("folder").substringBefore("/parent:"),
         json.optString("name"), json.optLong("sizeBytes"), json.longOrNull("capturedAtMillis")
     )
-
-    private fun isCameraSource(source: String): Boolean = source.isNotBlank() && source != "local" && !source.startsWith("document:")
 
     fun encodeFilter(filter: FilterSpec): JSONObject = JSONObject().apply {
         put("text", filter.text)

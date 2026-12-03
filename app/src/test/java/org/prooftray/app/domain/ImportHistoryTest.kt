@@ -9,6 +9,20 @@ class ImportHistoryTest {
         inImportList = true, importedAtMillis = 100L, jpegCopyImportedAtMillis = 200L, previewUri = "cache:raw",
         rating = 4, pickState = PickState.PICKED, tags = setOf("保留"))
 
+    @Test fun clearingAListReclaimsHiddenRemoteRowsWithinItsScope() {
+        val hidden = remote.copy(inImportList = false)
+        assertTrue(hidden.matchesImportCleanup("camera", null))
+        assertTrue(hidden.matchesImportCleanup(null, setOf(hidden.id)))
+        assertFalse(hidden.matchesImportCleanup("other", null))
+        assertFalse(hidden.matchesImportCleanup("camera", setOf("other")))
+        assertFalse(hidden.copy(downloadState = DownloadState.DOWNLOADED).matchesImportCleanup(null, null))
+        // The queue lock excludes live transfers; a stale queued marker can be reclaimed.
+        assertTrue(hidden.copy(downloadState = DownloadState.QUEUED).matchesImportCleanup(null, null))
+        assertFalse(hidden.copy(companionOfId = "raw").matchesImportCleanup(null, null))
+        assertFalse(hidden.copy(sourceId = "local").matchesImportCleanup(null, null))
+        assertFalse(hidden.copy(sourceId = "document:provider").matchesImportCleanup(null, null))
+    }
+
     @Test fun remoteCandidateForgetsBothVariantsButKeepsPhotoIdentityAndMarks() {
         val reset = resetImportHistory(listOf(remote), false).single()
         assertFalse(reset.importedAs(DownloadVariant.ORIGINAL))

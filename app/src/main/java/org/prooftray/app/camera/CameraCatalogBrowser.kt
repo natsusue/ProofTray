@@ -19,7 +19,7 @@ internal class CameraCatalogBrowser(
     private val writes = Mutex()
     private val previews = CameraPreviewCache(context, repository, scope, operations, session) { photo ->
         writes.withLock {
-            repository.mergeCameraAssets(listOf(photo.asset))
+            repository.mergeCameraAssets(listOf(photo.asset), previewOnly = true)
             photos[photo.asset.id] = photo
         }
         changed()
@@ -42,7 +42,10 @@ internal class CameraCatalogBrowser(
     }
 
     fun stopReading() { reader.pause() }
-    fun requestPreview(id: String, detailed: Boolean): () -> Unit = photos[id]?.let { previews.request(it, detailed) } ?: {}
+    fun requestPreview(id: String, detailed: Boolean): () -> Unit {
+        if (clearing) return {}
+        return photos[id]?.let { previews.request(it, detailed) } ?: {}
+    }
 
     private fun source(): CatalogReadSource? {
         if (clearing) return null

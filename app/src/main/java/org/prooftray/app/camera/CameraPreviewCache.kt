@@ -147,9 +147,9 @@ internal class CameraPreviewCache(
 
     suspend fun clear(ids: Set<String>) {
         stopAndJoin(ids)
-        ids.forEach { id ->
-            require(id.matches(Regex("[a-f0-9]{64}"))) { "预览缓存标识无效" }
-            files(id).forEach { AtomicFile(it).delete() }
+        val cacheId = Regex("[a-fA-F0-9-]{1,128}")
+        for (id in ids) {
+            if (cacheId.matches(id)) files(id).forEach { AtomicFile(it).delete() }
         }
     }
 

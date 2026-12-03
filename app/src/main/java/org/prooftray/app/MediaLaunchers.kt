@@ -79,7 +79,7 @@ internal fun rememberSystemEditor(model: LibraryViewModel): (PhotoAsset) -> Unit
     val editor = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val copy = finishEditorCopy()
         val saved = result.data?.data
-        if (copy != null && saved != null && saved != copy) model.showError("编辑器另存的结果可从手机添加。编辑副本可在「导出」中查看。")
+        if (copy != null && saved != null && saved != copy) model.showNotice("编辑器另存的结果可从手机添加。编辑副本可在「导出」中查看。")
     }
     return { photo ->
         if (!preparing) scope.launch {

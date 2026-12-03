@@ -24,11 +24,14 @@ import kotlinx.coroutines.withContext
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.PhotoAsset
+import org.prooftray.app.domain.PhotoListChange
 import org.prooftray.app.domain.PickState
 import org.prooftray.app.domain.SavedFilter
 import org.prooftray.app.domain.isMediaItemUri
 import org.prooftray.app.domain.photoMediaFormat
+import org.prooftray.app.domain.matchesImportCleanup
 import org.prooftray.app.domain.resetImportHistory
+import org.prooftray.app.domain.updatedTagRecords
 
 data class ImportReport(val importedCount: Int, val skippedCount: Int, val errors: List<String>, val refreshedCount: Int = 0)
 data class ImportListCleanup(val removedIds: Set<String>, val unusedPreviewIds: Set<String>)
@@ -105,7 +108,9 @@ class PhotoRepository private constructor(context: Context) {
             derivedFromId = asset.derivedFromId, companionOfId = asset.companionOfId))
     }
 
-    suspend fun mergeCameraAssets(assets: List<PhotoAsset>, resetQueued: Boolean = false): Unit = withContext(Dispatchers.IO) {
+    suspend fun mergeCameraAssets(
+        assets: List<PhotoAsset>, resetQueued: Boolean = false, previewOnly: Boolean = false
+    ): Unit = withContext(Dispatchers.IO) {
         mutex.withLock {
             val history = database.importHistory()
             val db = database.writableDatabase
@@ -113,11 +118,12 @@ class PhotoRepository private constructor(context: Context) {
             try {
                 assets.forEach { incoming ->
                     val previous = database.assetForId(incoming.id)
-                    val merged = mergeCameraAsset(previous, incoming, resetQueued).let { asset ->
-                        asset.copy(importedAtMillis = asset.importedAtMillis ?: asset.cameraFileKey?.let(history::get))
-                    }
+                    val asset = if (previewOnly) {
+                        mergeCameraPreview(previous, incoming) ?: return@forEach
+                    } else mergeCameraAsset(previous, incoming, resetQueued)
+                    val merged = asset.copy(importedAtMillis = asset.importedAtMillis ?: asset.cameraFileKey?.let(history::get))
                     // Only a newly received file records an import; browsing existing local rows must not recreate a cleared ledger.
-                    if (incoming.downloadState == DownloadState.DOWNLOADED) {
+                    if (!previewOnly && incoming.downloadState == DownloadState.DOWNLOADED) {
                         merged.cameraFileKey?.let { database.rememberImport(it, merged.importedAtMillis ?: System.currentTimeMillis(), db) }
                     }
                     database.putAsset(merged, db)
@@ -127,16 +133,14 @@ class PhotoRepository private constructor(context: Context) {
         }
     }
 
-    suspend fun setLibraryVisibility(ids: Set<String>, visible: Boolean) = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            val db = database.writableDatabase
-            db.beginTransaction()
-            try {
-                database.loadAssets().filter { it.id in ids && it.downloadState == DownloadState.DOWNLOADED }.forEach {
-                    database.putAsset(it.copy(hiddenFromLibrary = !visible), db)
-                }
-                db.setTransactionSuccessful()
-            } finally { db.endTransaction() }
+    internal suspend fun setLibraryVisibility(ids: Set<String>, visible: Boolean) = updateSelectedPhotos(ids) { photos ->
+        val hidden = !visible
+        photos.filter { it.downloadState == DownloadState.DOWNLOADED && it.hiddenFromLibrary != hidden }.map { it.copy(hiddenFromLibrary = hidden) }
+    }
+
+    internal suspend fun hideImportSelection(source: String?, ids: Set<String>) = updateSelectedPhotos(ids) { photos ->
+        photos.mapNotNull { photo ->
+            if (photo.inImportList && (source == null || photo.sourceId == source)) photo.copy(inImportList = false) else null
         }
     }
 
@@ -186,15 +190,13 @@ class PhotoRepository private constructor(context: Context) {
     /** Removes import candidates only. The MediaStore files and independent import ledger remain intact. */
     suspend fun clearImportList(source: String?, selectedIds: Set<String>? = null): ImportListCleanup = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val affected = database.loadAssets().filter {
-                it.inImportList && (source == null || it.sourceId == source) && (selectedIds == null || it.id in selectedIds)
-            }
+            val affected = database.loadAssets().filter { it.matchesImportCleanup(source, selectedIds) }
             val db = database.writableDatabase
             db.beginTransaction()
             try {
                 affected.forEach { asset ->
                     if (asset.downloadState == DownloadState.DOWNLOADED) {
-                        database.putAsset(asset.copy(inImportList = false), db)
+                        database.updateAssetPayload(asset.copy(inImportList = false), db)
                     } else database.deleteAsset(asset.id, db)
                 }
                 db.setTransactionSuccessful()
@@ -292,26 +294,48 @@ class PhotoRepository private constructor(context: Context) {
         return null
     }
 
-    suspend fun updateMarks(ids: Set<String>, rating: Int? = null, pickState: PickState? = null, tags: Set<String>? = null) {
+    internal suspend fun updateMarks(ids: Set<String>, rating: Int? = null, pickState: PickState? = null): Map<String, PhotoListChange> {
         require(rating == null || rating in 0..5) { "评分必须在 0 到 5 之间" }
-        withContext(Dispatchers.IO) {
-            mutex.withLock {
-                val replacements = database.loadAssets().filter { it.id in ids }.map { asset ->
-                    asset.copy(
-                        rating = rating ?: asset.rating, pickState = pickState ?: asset.pickState,
-                        tags = tags?.map(String::trim)?.filter(String::isNotEmpty)?.toSet() ?: asset.tags
-                    )
-                }
-                val db = database.writableDatabase
-                db.beginTransaction()
-                try {
-                    replacements.forEach { database.putAsset(it, db) }
-                    db.setTransactionSuccessful()
-                } finally {
-                    db.endTransaction()
-                }
+        return updateSelectedPhotos(ids) { photos ->
+            photos.mapNotNull { photo ->
+                photo.copy(rating = rating ?: photo.rating, pickState = pickState ?: photo.pickState).takeIf { it != photo }
             }
         }
+    }
+
+    internal suspend fun editTags(ids: Set<String>, add: Set<String>, remove: Set<String>) =
+        updateSelectedPhotos(ids) { updatedTagRecords(it, add, remove) }
+
+    internal suspend fun undoPhotoChanges(changes: Map<String, PhotoListChange>): Int = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val restored = database.assetsForIds(changes.keys).mapNotNull { photo -> changes.getValue(photo.id).restore(photo) }
+            writePhotoUpdates(restored)
+            restored.size
+        }
+    }
+
+    private suspend fun updateSelectedPhotos(
+        ids: Set<String>, changes: (List<PhotoAsset>) -> List<PhotoAsset>
+    ): Map<String, PhotoListChange> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val photos = database.assetsForIds(ids)
+            val replacements = changes(photos)
+            if (replacements.isEmpty()) return@withLock emptyMap()
+            val originals = photos.associateBy { it.id }
+            val undo = replacements.associate { updated -> updated.id to PhotoListChange(originals.getValue(updated.id), updated) }
+            writePhotoUpdates(replacements)
+            undo
+        }
+    }
+
+    private fun writePhotoUpdates(photos: List<PhotoAsset>) {
+        if (photos.isEmpty()) return
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            photos.forEach { database.updateAssetPayload(it, db) }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     suspend fun loadSavedFilters(): List<SavedFilter> = withContext(Dispatchers.IO) { mutex.withLock { database.loadFilters() } }

@@ -6,7 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Badge
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.DropdownMenu
@@ -20,7 +20,6 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
@@ -97,7 +96,6 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
         view.keepScreenOn = previous || connectionBusy
         onDispose { view.keepScreenOn = previous }
     }
-    var deleting by remember { mutableStateOf<List<PhotoAsset>?>(null) }
     var cleanup by remember { mutableStateOf<CatalogCleanup?>(null) }
     var previewId by rememberSaveable { mutableStateOf<String?>(null) }
     val importing = state.browser.collection == PhotoCollection.CAMERA_IMPORT
@@ -105,7 +103,6 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
     val editing = state.editor
     val snackbar = remember { SnackbarHostState() }
     val noticeScope = rememberCoroutineScope()
-    var showingTags by remember { mutableStateOf(false) }
     var comparing by remember { mutableStateOf<List<String>>(emptyList()) }
     var expandedGroupId by remember { mutableStateOf<String?>(null) }
     var menu by remember { mutableStateOf(false) }
@@ -180,7 +177,19 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
     }
     if (!showingAbout) Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = {
+            val visible = editing == null && previewId == null && comparing.isEmpty() && !showingCamera && !showingColorLibrary
+            NoticeHost(state, actions, visible, { notice ->
+                when (notice.action) {
+                    UiNoticeAction.VIEW_IMPORTS, UiNoticeAction.VIEW_EXPORTS -> {
+                        taskExports = notice.action == UiNoticeAction.VIEW_EXPORTS
+                        navigate(MainTab.TASKS)
+                    }
+                    UiNoticeAction.VIEW_PHOTOS -> browseLibrary(LibrarySection.ORIGINALS)
+                    else -> Unit
+                }
+            }, snackbar = snackbar)
+        },
         topBar = {
             if (page.collection != null) TopAppBar(
                 navigationIcon = { if (selecting) IconButton(onClick = exitSelection) { AppIcon(AppGlyph.CLOSE, "清除选择") } },
@@ -200,10 +209,8 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 actions = {
                     if (selecting) {
-                        TextButton(onClick = { cleanup = if (importing) CatalogCleanup.IMPORT_SELECTED else CatalogCleanup.LIBRARY_SELECTED },
+                        TextButton(onClick = { if (importing) actions.onRemoveFromImport() else actions.onRemoveFromLibrary(false) },
                             enabled = selected.isNotEmpty()) { Text("移出列表") }
-                        if (!importing || selected.any { it.deletable() }) TextButton(onClick = { deleting = selected.toList() }, enabled = canDelete,
-                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("删除文件") }
                     } else {
                         if (hasPhotos) TextButton(onClick = { selectMode = true }) { Text("选择") }
                         if (hasPhotos || filtering) IconButton(onClick = { showingFilters = true }) {
@@ -244,6 +251,13 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
                                 menu = false
                                 cleanup = if (importing) CatalogCleanup.IMPORT_LIST else CatalogCleanup.LIBRARY_ALL
                             })
+                            if (selecting && (!importing || selected.any { it.deletable() })) {
+                                DropdownMenuItem(text = { Text("删除文件") }, enabled = canDelete,
+                                    colors = MenuDefaults.itemColors(textColor = MaterialTheme.colorScheme.error), onClick = {
+                                        menu = false
+                                        actions.onSetDeleteIds(selected.mapTo(hashSetOf()) { it.id })
+                                    })
+                            }
                         }
                     }
                 }
@@ -259,7 +273,7 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
                     onPromote = if (exports) ({ actions.onPromoteExports(state.selectedIds) }) else null,
                     onCompare = { if (selected.size == 1) previewId = selected.single().id else comparing = selected.map { it.id } },
                     onExport = { actions.onSetExportSelection(selected.map { it.id }) },
-                    onTags = { showingTags = true }, onGrade = { openEditor(PhotoEditTab.COLOR) },
+                    onTags = { actions.onSetTagEditIds(selected.mapTo(hashSetOf()) { it.id }) }, onGrade = { openEditor(PhotoEditTab.COLOR) },
                     onFrame = { openEditor(PhotoEditTab.FRAME) },
                     onCamera = { openCamera() })
                 }
@@ -295,8 +309,12 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
     if (showingFilters) FilterDialog(state.filter, actions.onFilterChange) { showingFilters = false }
     if (showingSaveFilter) TextEntryDialog("保存筛选", "名称", onConfirm = actions.onSaveFilter) { showingSaveFilter = false }
     if (showingSavedFilters) SavedFiltersDialog(state, actions) { showingSavedFilters = false }
-    if (showingTags) TextEntryDialog("编辑标签", "逗号分隔，将替换所选照片的标签", allowEmpty = true,
-        onConfirm = { actions.onSetTags(it.split(',', '，').map(String::trim).filter(String::isNotEmpty).toSet()) }) { showingTags = false }
+    state.tagEditIds?.let { ids ->
+        val photos = remember(ids, state.assets) { state.assets.filter { it.id in ids } }
+        if (photos.isNotEmpty()) key(ids) {
+            TagEditorDialog(photos, actions.onEditTags) { actions.onSetTagEditIds(null) }
+        } else if (!state.isLoading) LaunchedEffect(ids) { actions.onSetTagEditIds(null) }
+    }
     exportIds?.let { ids ->
         val photos = ids.mapNotNull { id -> state.assets.find { it.id == id } }
         ExportDialog(photos, state.look, state.frame, state.settings.exportPreferences,
@@ -335,14 +353,20 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
     }
     cleanup?.let { action ->
         CatalogCleanupDialog(action, listName, onConfirm = {
-            if (action == CatalogCleanup.IMPORT_LIST) actions.onClearImportList()
-            else if (action == CatalogCleanup.IMPORT_SELECTED) actions.onRemoveFromImport()
-            else actions.onRemoveFromLibrary(action == CatalogCleanup.LIBRARY_ALL)
+            when (action) {
+                CatalogCleanup.IMPORT_LIST -> actions.onClearImportList()
+                CatalogCleanup.LIBRARY_ALL -> actions.onRemoveFromLibrary(true)
+            }
             cleanup = null
         }) { cleanup = null }
     }
-    deleting?.let { assets ->
-        DeletePhotosDialog(assets, onConfirm = { actions.onDeletePhotos(assets); deleting = null }) { deleting = null }
+    state.deleteIds?.let { ids ->
+        val photos = remember(ids, state.assets) { state.assets.filter { it.id in ids } }
+        if (photos.isNotEmpty()) DeletePhotosDialog(photos, onConfirm = {
+            actions.onDeletePhotos(photos)
+            actions.onSetDeleteIds(null)
+        }) { actions.onSetDeleteIds(null) }
+        else if (!state.isLoading) LaunchedEffect(ids) { actions.onSetDeleteIds(null) }
     }
     if (previewId == null && editing == null && exportIds == null && comparing.isEmpty()) {
         state.catalog.groups.find { it.id == expandedGroupId }?.let { group ->
