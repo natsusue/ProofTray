@@ -30,6 +30,8 @@
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/frame_share_paths" />
         </provider>
+        <service android:name="org.prooftray.app.data.ShareCacheCleanupService" android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <service android:name="org.prooftray.app.camera.CameraService" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <service android:name="org.prooftray.app.camera.CameraLocationService" android:exported="false" android:foregroundServiceType="location" />
         <activity android:name="org.prooftray.app.MainActivity" android:exported="true">

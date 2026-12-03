@@ -10,6 +10,16 @@ import org.prooftray.app.domain.PhotoEditTab
 import org.prooftray.app.frame.FrameTemplates
 
 class PhotoEditorStateTest {
+    @Test fun removingOneSessionEffectKeepsItsPhotoIdsUntilBothEffectsAreCleared() {
+        val look = ColorLookSettings(exposure = 1f)
+        val frame = FrameTemplates.blank()
+        val ids = setOf("a", "b")
+        val edited = LibraryUiState().withEditSession(look, frame, ids)
+        assertEquals(ids, edited.withEditSession(look, null).sessionPhotoIds)
+        assertEquals(ids, edited.withEditSession(ColorLookSettings(), frame).sessionPhotoIds)
+        assertTrue(edited.withEditSession(ColorLookSettings(), null).sessionPhotoIds.isEmpty())
+    }
+
     @Test fun browsingAnUnchangedDraftClosesWithoutConfirmation() {
         val session = PhotoEditorState(listOf("a", "b"), "a", PhotoEditTab.COLOR, ColorLookSettings(exposure = 1f), FrameTemplates.blank())
         session.tab.value = PhotoEditTab.FRAME

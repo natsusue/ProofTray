@@ -7,6 +7,10 @@ import android.util.Log
 import androidx.annotation.MainThread
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.File
+import kotlinx.coroutines.Job
+import org.prooftray.app.data.PhotoShareCache
+import org.prooftray.app.ui.ExportDirectoryInfo
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -75,12 +79,14 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val preferences = AppSettingsRepository.get(application)
     private val mediaDeletion = MediaDeletion(application)
     val camera = CameraController.get(application)
-    private val mutableState = MutableStateFlow(LibraryUiState())
+    private val mutableState = MutableStateFlow(LibraryUiState(settings = preferences.state.value))
     val state: StateFlow<LibraryUiState> = mutableState.asStateFlow()
     private val operations = Mutex()
     private val assetReloads = Mutex()
     private var operationCount = 0
     private var queryRunning = false
+    private var preparedShare: File? = null
+    private var shareJob: Job? = null
     private var pendingExport: PendingExport? = null
     private var pendingUndo: PendingUndo? = null
     internal val browser = LibraryBrowser(viewModelScope, mutableState, camera::setCatalogSort,
@@ -330,11 +336,29 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         reloadSavedFilters()
     }
 
+    suspend fun refreshExportDirectory() {
+        mutableState.update { it.copy(exportDirectory = null) }
+        val address = preferences.state.value.lastExportDirectory ?: return
+        val name = preferences.exportDirectoryName(address)
+        val saved = preferences.state.value.lastExportDirectory
+        if (saved == address || (saved == null && name == null)) {
+            mutableState.update { it.copy(exportDirectory = ExportDirectoryInfo(address, name)) }
+        }
+    }
+
+    fun checkExportDirectory(address: String): Boolean {
+        if (address != preferences.state.value.lastExportDirectory) return false
+        if (preferences.hasDirectoryWritePermission(Uri.parse(address))) return true
+        viewModelScope.launch(Dispatchers.IO) { preferences.forgetExportDirectory(address, onlyIfUnwritable = true) }
+        mutableState.update { it.copy(exportDirectory = ExportDirectoryInfo(address, null)) }
+        return false
+    }
+
     fun prepareExport(options: ExportOptions, ids: Set<String> = state.value.selectedIds): Boolean {
         val current = state.value
         val assets = current.assets.filter { it.id in ids }
         if (assets.isEmpty()) {
-            showError("请先选择需要导出的照片。")
+            showNotice("请先选择需要导出的照片。")
             return false
         }
         if (assets.any { it.downloadState != DownloadState.DOWNLOADED }) {
@@ -353,21 +377,68 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         return true
     }
 
-    fun exportTo(destination: Uri?) {
+    fun exportTo(destination: Uri?, fromPicker: Boolean = false) {
         val request = pendingExport
         pendingExport = null
         if (destination == null || request == null) return
         runOperation {
-            withContext(Dispatchers.IO) {
-                try {
-                    val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    getApplication<Application>().contentResolver.takePersistableUriPermission(destination, flags)
-                } catch (_: SecurityException) {
-                    showError("目标文件夹无法保存长期授权，中断后重试可能需要重新选择。")
-                }
+            if (fromPicker && !withContext(Dispatchers.IO) { preferences.rememberExportDirectory(destination) }) {
+                showNotice("目标文件夹无法保存长期授权，中断后重试可能需要重新选择。")
             }
             enqueueExport(request, destination.toString())
         }
+    }
+
+    fun exportForSharing() {
+        val request = pendingExport ?: return
+        pendingExport = null
+        if (shareJob?.isActive == true || preparedShare != null) { showNotice("上一批分享仍在进行"); return }
+        shareJob = viewModelScope.launch {
+            val batch = PhotoShareCache.reserve(getApplication<Application>())
+            var ready = false
+            mutableState.update { it.copy(shareProgress = "正在准备分享") }
+            try {
+                val files = operations.withLock {
+                    exporter.prepareShare(batch, request.assets, request.options) { message ->
+                        mutableState.update { it.copy(shareProgress = message) }
+                    }
+                }
+                preparedShare = batch
+                ready = true
+                mutableState.update { it.copy(shareFiles = files.map(Uri::toString)) }
+            } catch (stop: CancellationException) { throw stop }
+            catch (_: OutOfMemoryError) { showError("内存不足，请减小导出尺寸再分享") }
+            catch (error: Exception) { showError(error.message ?: "无法生成分享副本") }
+            finally {
+                if (!ready) PhotoShareCache.release(getApplication<Application>(), batch, discard = true)
+                mutableState.update { it.copy(shareProgress = null) }
+            }
+        }
+    }
+
+    fun cancelShare() { shareJob?.cancel() }
+    fun finishShareHandoff(discard: Boolean = false) {
+        preparedShare?.let { PhotoShareCache.release(getApplication<Application>(), it, discard) }
+        preparedShare = null
+    }
+
+    suspend fun takeShareFiles(): List<String> {
+        val batch = preparedShare ?: return emptyList()
+        val files = state.value.shareFiles
+        if (files.isEmpty()) return emptyList()
+        // Renew the lease at handoff, including for process death while the chooser owns the screen.
+        val available = withContext(Dispatchers.IO) {
+            val present = files.all { File(batch, Uri.parse(it).lastPathSegment ?: return@all false).isFile }
+            if (present) PhotoShareCache.touch(batch)
+            present
+        }
+        mutableState.update { it.copy(shareFiles = emptyList()) }
+        if (!available) {
+            finishShareHandoff(discard = true)
+            showError("分享缓存已不可用，请重新导出")
+            return emptyList()
+        }
+        return files
     }
 
     fun exportToGallery() {
@@ -377,7 +448,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private suspend fun enqueueExport(request: PendingExport, destination: String) {
-        exporter.enqueue(request.assets, request.options, destination)
+        val (queued, failed) = exporter.enqueue(request.assets, request.options, destination)
+        val message = when {
+            failed == 0 -> "已加入任务：导出 $queued 张"
+            queued == 0 -> "$failed 张未能加入导出"
+            else -> "已加入导出 $queued 张，$failed 张未能加入导出"
+        }
+        showNotice(message, "查看", UiNoticeAction.VIEW_EXPORTS)
         preferences.update { it.copy(exportPreferences = ExportPreferences.fromOptions(request.options, it.exportPreferences)) }
     }
 
@@ -444,10 +521,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun setDeleteIds(ids: Set<String>?) = mutableState.update { it.copy(deleteIds = ids?.toSet()) }
     fun setExportSelection(ids: List<String>?) = mutableState.update { it.copy(exportIds = ids?.toList()) }
 
-    fun setLook(look: ColorLookSettings) {
-        runCatching { look.validate(); mutableState.update { it.copy(look = look) } }.onFailure { showError(it.message ?: "预设无效") }
-    }
-
     fun updatePreviewGeometry(source: PhotoAsset) {
         viewModelScope.launch {
             try {
@@ -459,12 +532,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /** Like the current look, the current frame belongs to the library session, not to an export dialog. */
-    fun setFrame(frame: FrameTemplate?) {
+    fun commitEdit(look: ColorLookSettings, frame: FrameTemplate?, ids: Set<String>) {
         try {
+            look.validate()
             withFrameInitialization { frame?.let(FrameCodec::validate) }
-            mutableState.update { it.copy(frame = frame) }
-        } catch (error: Exception) { showError(error.message ?: "边框模板无效") }
+            mutableState.update { it.withEditSession(look, frame, ids) }
+        } catch (error: Exception) { showError(error.message ?: "编辑设置无效") }
     }
 
     /** Filenames are display names, not color-space declarations. Explicit .ptlook metadata remains authoritative. */
@@ -521,8 +594,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     fun deleteFrameTemplate(id: String) = runOperation {
         withContext(Dispatchers.IO) { FrameRepository(getApplication()).delete(id) }
-        mutableState.update {
-            it.copy(frame = it.frame?.takeUnless { template -> template.id == id }, deletedFrameTemplateIds = it.deletedFrameTemplateIds + id)
+        mutableState.update { current ->
+            val next = if (current.frame?.id == id) current.withEditSession(current.look, null) else current
+            next.copy(deletedFrameTemplateIds = current.deletedFrameTemplateIds + id)
         }
     }
 
@@ -540,7 +614,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             reloadColorLibrary()
             mutableState.update { current ->
                 if (current.look.lutId == id && (current.luts + current.removedLuts).none { it.id == id }) {
-                    current.copy(look = ColorLookSettings())
+                    current.withEditSession(ColorLookSettings(), current.frame)
                 } else current
             }
         }
@@ -683,6 +757,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
+        finishShareHandoff(discard = state.value.shareFiles.isNotEmpty())
         exporter.close()
         super.onCleared()
     }

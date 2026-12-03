@@ -69,7 +69,7 @@ internal class ExportOutputStore(context: Context) {
         }
     }
 
-    private fun outputName(task: ExportTask): String {
+    fun outputName(task: ExportTask): String {
         val stem = task.asset.name.substringBeforeLast('.', task.asset.name).replace(Regex("[\\\\/:*?\"<>|]"), "_").take(96)
         val extension = when (task.options.format) {
             ExportFormat.ORIGINAL -> task.asset.name.substringAfterLast('.', "bin").filter(Char::isLetterOrDigit).take(12).ifBlank { "bin" }

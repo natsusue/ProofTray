@@ -26,6 +26,37 @@ class PhotoEditSessionTest {
         assertEquals(false, draft.copy(frame = false).color)
     }
 
+    @Test fun directoryDefaultHonorsGalleryAndExplicitPickerChoices() {
+        val directory = ExportPreferences(destination = ExportDestination.DIRECTORY)
+        val gallery = directory.copy(destination = ExportDestination.GALLERY)
+        val last = "content://provider/tree/photos"
+        assertEquals(last, initialExportDirectory(null, directory, last))
+        assertNull(initialExportDirectory(null, gallery, last))
+        assertNull(initialExportDirectory(null, directory, null))
+        assertNull(initialExportDirectory(ExportDialogDraft(directory), directory, last))
+        assertEquals(last, initialExportDirectory(ExportDialogDraft(directory, directory = last), gallery, last))
+    }
+
+    @Test fun previousEditWarningNamesOnlyEnabledEffectsAndCountsUneditedPhotos() {
+        val photos = listOf(raw, jpeg)
+        val edited = setOf(raw.id)
+        assertEquals("调色「测试调色」/边框「测试」来自之前的编辑，将应用到这 1 张；不需要时可关闭开关",
+            previousEditWarning(look, frame, ExportEffects(true, true), photos, edited))
+        assertEquals("边框「测试」来自之前的编辑，将应用到这 2 张；不需要时可关闭开关",
+            previousEditWarning(look, frame, ExportEffects(false, true), photos, emptySet()))
+        assertEquals("调色「测试调色」来自之前的编辑，将应用到这 1 张；不需要时可关闭开关",
+            previousEditWarning(look, frame, ExportEffects(true, false), photos, edited))
+    }
+
+    @Test fun editorAndSelectionsWithoutInheritedEffectsShowNoWarning() {
+        val photos = listOf(jpeg)
+        val both = ExportEffects(true, true)
+        assertNull(previousEditWarning(look, frame, both, photos, null))
+        assertNull(previousEditWarning(look, frame, both, photos, setOf(jpeg.id)))
+        assertNull(previousEditWarning(look, frame, ExportEffects(false, false), photos, emptySet()))
+        assertNull(previousEditWarning(ColorLookSettings(), null, both, photos, emptySet()))
+    }
+
     @Test fun originalCopySuppressesBothEffectsWithoutChangingConversionChoices() {
         for (color in listOf(false, true)) {
             for (border in listOf(false, true)) {

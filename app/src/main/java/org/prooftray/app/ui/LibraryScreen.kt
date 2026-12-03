@@ -1,5 +1,7 @@
 package org.prooftray.app.ui
 
+import androidx.compose.material3.AlertDialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,7 +68,6 @@ fun LibraryScreen(state: LibraryUiState, actions: LibraryActions, showAboutOnSta
     // Only tasks the user just asked for are announced; restored journals and automatic downloads stay silent.
     val requested = remember { mutableStateOf(false) }
     val tracked = actions.copy(
-        onExportPhotos = { ids, options -> requested.value = true; actions.onExportPhotos(ids, options) },
         onDownloadSelection = { requested.value = true; actions.onDownloadSelection() },
         onDownloadPhoto = { id -> requested.value = true; actions.onDownloadPhoto(id) })
     CompositionLocalProvider(LocalCameraPreviewRequest provides actions.onRequestPreview,
@@ -317,9 +318,10 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
     }
     exportIds?.let { ids ->
         val photos = ids.mapNotNull { id -> state.assets.find { it.id == id } }
-        ExportDialog(photos, state.look, state.frame, state.settings.exportPreferences,
+        ExportDialog(photos, state.look, state.frame, state, actions, state.sessionPhotoIds,
             onChange = { target, choices -> actions.onSetExportSelection(null); openEditor(target, export = choices, targets = photos) },
-            onExport = { actions.onExportPhotos(ids.toSet(), it) }, onDismiss = { actions.onSetExportSelection(null) })
+            onExport = { options, directory -> actions.onExportPhotos(ids.toSet(), options, directory) },
+            onDismiss = { actions.onSetExportSelection(null) })
     }
     if (showingColorLibrary) ColorManagementScreen(state, actions) { showingColorLibrary = false }
     state.assets.find { it.id == previewId }?.let { photo ->
@@ -377,6 +379,11 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
         onBrowse = { showingCamera = false; navigate(MainTab.IMPORT) }, onRegister = { registering = true },
         onDismiss = { showingCamera = false; actions.onStopBleScan() })
     CameraRegistrationDialogs(state, actions, registering) { registering = false }
+    state.shareProgress?.let { progress ->
+        AlertDialog(onDismissRequest = {}, properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+            title = { Text("导出分享副本") }, text = { Text(progress) },
+            confirmButton = { TextButton(onClick = actions.onCancelShare) { Text("取消分享") } })
+    }
 
 }
 
@@ -385,29 +392,24 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, showA
 private fun QueuedTaskNotice(
     state: LibraryUiState, requested: MutableState<Boolean>, snackbar: SnackbarHostState, announce: Boolean, onOpen: (Boolean) -> Unit
 ) {
-    val exports = remember(state.tasks) {
-        state.tasks.filter { it.status.taskView() == TaskView.ACTIVE }.mapTo(hashSetOf()) { it.id }
-    }
     val imports = remember(state.camera.tasks) {
         state.camera.tasks.filter { !it.automatic && it.status.taskView() == TaskView.ACTIVE }
             .mapTo(hashSetOf()) { it.id }
     }
-    var seen by remember { mutableStateOf(exports + imports) }
+    var seen by remember { mutableStateOf(imports) }
     val visible by rememberUpdatedState(announce)
     val open by rememberUpdatedState(onOpen)
     // Shown outside the effect: a quick task finishing must not cancel its own confirmation.
     val scope = rememberCoroutineScope()
-    LaunchedEffect(exports, imports) {
+    LaunchedEffect(imports) {
         val addedImports = (imports - seen).size
-        val addedExports = (exports - seen).size
-        seen = seen + exports + imports
-        if (addedImports + addedExports == 0 || !requested.value) return@LaunchedEffect
+        seen = seen + imports
+        if (addedImports == 0 || !requested.value) return@LaunchedEffect
         requested.value = false
         if (!visible) return@LaunchedEffect
-        val added = listOfNotNull("导入 $addedImports 张".takeIf { addedImports > 0 }, "导出 $addedExports 张".takeIf { addedExports > 0 })
         scope.launch {
-            if (snackbar.showSnackbar("已加入任务：${added.joinToString("，")}", "查看") == SnackbarResult.ActionPerformed) {
-                open(addedImports == 0)
+            if (snackbar.showSnackbar("已加入任务：导入 $addedImports 张", "查看") == SnackbarResult.ActionPerformed) {
+                open(false)
             }
         }
     }

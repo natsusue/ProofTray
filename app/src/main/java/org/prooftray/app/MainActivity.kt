@@ -18,7 +18,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.activity.viewModels
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import org.prooftray.app.domain.photoMimeType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -36,6 +40,8 @@ import org.prooftray.app.camera.CameraService
 import org.prooftray.app.data.AppSettingsRepository
 
 class MainActivity : ComponentActivity() {
+    private val model: LibraryViewModel by viewModels()
+
     override fun onResume() {
         super.onResume()
         if (!AppSettingsRepository.get(this).state.value.automaticEnabled) return
@@ -54,8 +60,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val model: LibraryViewModel = viewModel()
             val state by model.state.collectAsStateWithLifecycle()
+            val sharePicker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { model.finishShareHandoff() }
+            LaunchedEffect(state.shareFiles) {
+                if (state.shareFiles.isNotEmpty()) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    val files = model.takeShareFiles()
+                    if (files.isNotEmpty()) openShareSheet(files) { sharePicker.launch(it) }
+                }
+            }
             val access = rememberCameraAccess(model)
             val deletePhotos = rememberPhotoDeletion(model)
             val editInSystem = rememberSystemEditor(model)
@@ -78,10 +90,13 @@ class MainActivity : ComponentActivity() {
                 model.importPhotos(uris)
             }
             val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-                model.exportTo(uri)
+                model.exportTo(uri, fromPicker = true)
             }
-            fun startExport(options: ExportOptions) {
-                if (options.destination == ExportDestination.GALLERY) model.exportToGallery() else exportPicker.launch(null)
+            fun startExport(options: ExportOptions, directory: String?) {
+                if (options.destination == ExportDestination.SHARE) model.exportForSharing()
+                else if (options.destination == ExportDestination.GALLERY) model.exportToGallery()
+                else if (directory != null) model.exportTo(Uri.parse(directory))
+                else exportPicker.launch(null)
             }
             LibraryScreen(
                 state,
@@ -101,7 +116,10 @@ class MainActivity : ComponentActivity() {
                     onRatePhoto = { id, rating -> model.setRating(rating, setOf(id)) },
                     onPickPhoto = { id, pick -> model.setPickState(pick, setOf(id)) },
                     onEditTags = model::editTags,
-                    onExportPhotos = { ids, options -> if (model.prepareExport(options, ids)) startExport(options) },
+                    onRefreshExportDirectory = model::refreshExportDirectory,
+                    onCheckExportDirectory = model::checkExportDirectory,
+                    onCancelShare = model::cancelShare,
+                    onExportPhotos = { ids, options, directory -> if (model.prepareExport(options, ids)) startExport(options, directory) },
                     transfers = TransferScreenActions(
                         downloads = TaskQueueActions(model.camera::pause, model.camera::retry, model.camera::cancel, model::clearDownloadHistory),
                         exports = TaskQueueActions(model::pauseExports, model::retryTask, model::cancelTask, model::clearExportHistory),
@@ -193,8 +211,7 @@ class MainActivity : ComponentActivity() {
                     onSetLutRemoved = model::setLutRemoved,
                     onDeleteLut = model::deleteLut,
                     onDeleteColorPreset = model::deleteColorPreset,
-                    onSetLook = model::setLook,
-                    onSetFrame = model::setFrame,
+                    onCommitEdit = model::commitEdit,
                     onSetEditor = model::setEditor,
                     onSetPairingTimeSync = model::setPairingTimeSync,
                     onSetRequestedTimeSync = model::setRequestedTimeSync,
@@ -213,6 +230,26 @@ class MainActivity : ComponentActivity() {
                     }
                 ), showAboutOnStart = intent.getBooleanExtra("open_about", false)
             )
+        }
+    }
+
+    private fun openShareSheet(files: List<String>, launch: (Intent) -> Unit) {
+        try {
+            val uris = files.mapTo(ArrayList()) { Uri.parse(it) }
+            val types = uris.map { uri ->
+                photoMimeType(uri.lastPathSegment.orEmpty()) ?: contentResolver.getType(uri) ?: "application/octet-stream"
+            }.distinct()
+            val mime = types.singleOrNull() ?: if (types.all { it.startsWith("image/") }) "image/*" else "*/*"
+            val send = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                if (uris.size == 1) putExtra(Intent.EXTRA_STREAM, uris.first()) else putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                clipData = ClipData.newRawUri("导出照片", uris.first()).also { clip -> uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) } }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            launch(Intent.createChooser(send, "分享 ${uris.size} 张照片"))
+        } catch (error: Exception) {
+            model.finishShareHandoff(discard = true)
+            model.showError("无法打开分享面板：${error.message ?: "没有可用的接收应用"}")
         }
     }
 

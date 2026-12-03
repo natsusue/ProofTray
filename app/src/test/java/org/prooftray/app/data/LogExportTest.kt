@@ -36,7 +36,8 @@ class LogExportTest {
     @Test fun logOutputRejectsIncompatibleInputsAndEffects() {
         val jpeg = raw.copy(format = MediaFormat.JPEG)
         val invalid = listOf(options.copy(format = ExportFormat.PNG), options.copy(log = null),
-            options.copy(destination = ExportDestination.GALLERY), options.copy(look = ColorLookSettings(exposure = 1f)))
+            options.copy(destination = ExportDestination.GALLERY), options.copy(destination = ExportDestination.SHARE),
+            options.copy(look = ColorLookSettings(exposure = 1f)))
         invalid.forEach { assertThrows(IllegalArgumentException::class.java) { it.validateLogExport(listOf(raw)) } }
         assertThrows(IllegalArgumentException::class.java) { options.validateLogExport(listOf(raw, jpeg)) }
         assertThrows(IllegalArgumentException::class.java) { options.validateLogExport(emptyList()) }

@@ -6,11 +6,20 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import org.json.JSONObject
+import org.prooftray.app.domain.ExportStatus
 import org.prooftray.app.domain.ExportTask
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.SavedFilter
 import org.prooftray.app.domain.jpegRepresentationKey
+
+internal fun protectsExportDirectory(task: JSONObject, address: String): Boolean {
+    if (task.optString("destinationUri") != address) return false
+    return when (ExportStatus.valueOf(task.getString("status"))) {
+        ExportStatus.QUEUED, ExportStatus.RUNNING, ExportStatus.FAILED -> true
+        ExportStatus.COMPLETED, ExportStatus.CANCELLED -> false
+    }
+}
 
 internal class CatalogDatabase private constructor(context: Context) : SQLiteOpenHelper(context.applicationContext, "prooftray.db", null, 3) {
     override fun onCreate(db: SQLiteDatabase) {
@@ -167,6 +176,22 @@ internal class CatalogDatabase private constructor(context: Context) : SQLiteOpe
     ).use { cursor ->
         // Rows written by earlier development builds may not decode; they are skipped, not deleted.
         buildList { while (cursor.moveToNext()) runCatching { RecordCodec.decodeTask(JSONObject(cursor.getString(0))) }.onSuccess(::add) }
+    }
+
+    /** Inspect the durable journal, including before restore. Task transitions cannot race the permission release. */
+    fun withUnusedExportDirectory(address: String, release: () -> Unit) {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val needed = db.query("export_tasks", arrayOf("payload"), null, null, null, null, null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (protectsExportDirectory(JSONObject(cursor.getString(0)), address)) return@use true
+                }
+                false
+            }
+            if (!needed) release()
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     fun putTasks(tasks: List<ExportTask>, removedIds: List<String> = emptyList()) {

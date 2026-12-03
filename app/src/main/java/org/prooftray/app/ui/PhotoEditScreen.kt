@@ -102,8 +102,7 @@ internal fun PhotoEditScreen(
         session.endColorGesture()
         editor?.endGesture()
         val committed = photoEditSession(draftLook, draftFrame)
-        actions.onSetLook(committed.look ?: ColorLookSettings())
-        actions.onSetFrame(committed.frame)
+        actions.onCommitEdit(committed.look ?: ColorLookSettings(), committed.frame, assets.mapTo(linkedSetOf()) { it.id })
     }
     fun close() { if (session.requestClose()) onDismiss() }
     fun switchTo(value: PhotoEditTab) { session.endColorGesture(); editor?.endGesture(); tab = value; ready = false }
@@ -160,9 +159,9 @@ internal fun PhotoEditScreen(
                 SnackbarHost(frameSnackbar, Modifier.align(Alignment.BottomCenter))
             }
         }
-        if (exporting) ExportDialog(assets, draftLook, draftFrame, state.settings.exportPreferences,
-            onChange = { target, choices -> exportDraft = choices; exporting = false; switchTo(target) }, onExport = {
-                commit(); actions.onExportPhotos(assets.mapTo(linkedSetOf()) { photo -> photo.id }, it); onDismiss()
+        if (exporting) ExportDialog(assets, draftLook, draftFrame, state, actions, sessionPhotoIds = null,
+            onChange = { target, choices -> exportDraft = choices; exporting = false; switchTo(target) }, onExport = { options, directory ->
+                commit(); actions.onExportPhotos(assets.mapTo(linkedSetOf()) { it.id }, options, directory); onDismiss()
             }, onDismiss = { exporting = false; exportDraft = null }, initial = exportDraft)
         if (confirmingClose) AlertDialog(onDismissRequest = { confirmingClose = false }, title = { Text("保留修改？") },
             text = { Text("可以保留本次编辑，或放弃修改并关闭。") }, confirmButton = {

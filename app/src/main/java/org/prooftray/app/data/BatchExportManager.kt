@@ -6,6 +6,8 @@ import android.provider.DocumentsContract
 import android.system.ErrnoException
 import android.system.OsConstants
 import android.util.Log
+import androidx.core.content.FileProvider
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -39,10 +41,13 @@ import org.prooftray.app.frame.FrameMetadataReader
 import org.prooftray.app.frame.FrameRepository
 import org.prooftray.app.frame.prepareFrameExport
 
+internal data class ExportEnqueueResult(val queued: Int, val failed: Int)
+
 /** Process-local executor. Durable records make interrupted jobs explicit; this is not a foreground service. */
 class BatchExportManager(context: Context) {
     private val appContext = context.applicationContext
     private val outputs = ExportOutputStore(context)
+    private val renderMutex = Mutex()
     private val writer = PhotoExportWriter(context)
     private val database = CatalogDatabase.get(appContext)
     private val repository = PhotoRepository.get(appContext)
@@ -68,6 +73,7 @@ class BatchExportManager(context: Context) {
     val failure: StateFlow<String?> = mutableFailure.asStateFlow()
 
     init {
+        scope.launch { PhotoShareCache.sweep(appContext) }
         scope.launch {
             for (signal in wake) {
                 while (!mutablePaused.value) {
@@ -105,7 +111,10 @@ class BatchExportManager(context: Context) {
         completedOutputs.forEach { rememberOutput(it.asset, Uri.parse(checkNotNull(it.outputUri))) }
     }
 
-    suspend fun enqueue(assets: List<PhotoAsset>, options: ExportOptions, destinationUri: String): Unit = withContext(Dispatchers.IO) {
+    internal suspend fun enqueue(
+        assets: List<PhotoAsset>, options: ExportOptions, destinationUri: String
+    ): ExportEnqueueResult = withContext(Dispatchers.IO) {
+        require(options.destination != ExportDestination.SHARE) { "分享副本应写入缓存" }
         require(options.jpegQuality in 1..100 && options.maxEdge >= 0) { "导出参数无效" }
         options.validateLogExport(assets)
         options.look?.validateForExport(assets)
@@ -117,9 +126,7 @@ class BatchExportManager(context: Context) {
         val frames = if (options.frame == null) null else FrameRepository(appContext)
         val added = assets.distinctBy { it.id }.map { asset ->
             currentCoroutineContext().ensureActive()
-            prepareFrameExport(ExportTask(UUID.randomUUID().toString(), asset, options, destinationUri)) { frame ->
-                checkNotNull(frames).snapshot(frame.template, FrameMetadataReader.read(appContext, asset))
-            }.also { task ->
+            prepareTask(asset, options, destinationUri, frames).also { task ->
                 if (task.status == ExportStatus.FAILED) Log.w("ProofTray.Export", task.message.orEmpty())
             }
         }
@@ -129,7 +136,50 @@ class BatchExportManager(context: Context) {
             mutableTasks.value = combined
         }
         wake.trySend(Unit)
-        Unit
+        val failed = added.count { it.status == ExportStatus.FAILED }
+        ExportEnqueueResult(added.size - failed, failed)
+    }
+
+    private fun prepareTask(asset: PhotoAsset, options: ExportOptions, destination: String, frames: FrameRepository?): ExportTask =
+        prepareFrameExport(ExportTask(UUID.randomUUID().toString(), asset, options, destination)) { frame ->
+            checkNotNull(frames).snapshot(frame.template, FrameMetadataReader.read(appContext, asset))
+        }
+
+    internal suspend fun prepareShare(
+        batch: File, assets: List<PhotoAsset>, options: ExportOptions, progress: (String) -> Unit
+    ): List<Uri> = withContext(Dispatchers.IO) {
+        require(options.destination == ExportDestination.SHARE && assets.isNotEmpty())
+        options.validateLogExport(assets)
+        PhotoShareCache.create(appContext, batch)
+        val frames = options.frame?.let { FrameRepository(appContext) }
+        assets.mapIndexed { index, asset ->
+            currentCoroutineContext().ensureActive()
+            val position = "准备分享 ${index + 1}/${assets.size}"
+            progress(position)
+            val task = prepareTask(asset, options, "", frames)
+            check(task.status != ExportStatus.FAILED) { task.message ?: "无法准备边框" }
+            writer.validate(task)
+            val file = File(batch, outputs.outputName(task))
+            val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.frames", file)
+            val work = ExportProgress(currentCoroutineContext(), { false }) { _, phase -> progress("$position · $phase") }
+            writePhoto(task, uri, work)
+            uri
+        }
+    }
+
+    private suspend fun writePhoto(task: ExportTask, destination: Uri, work: ExportProgress): String {
+        if (renderMutex.isLocked) work.report(null, "等待当前导出完成")
+        return renderMutex.withLock {
+            work.ensureActive()
+            when {
+                task.options.format == ExportFormat.ORIGINAL -> {
+                    writer.copyOriginal(task, destination, work)
+                    "原始文件已复制，未重新编码"
+                }
+                task.options.log != null -> writer.convertLog(task, destination, work)
+                else -> writer.convertRaster(task, destination, work)
+            }
+        }
     }
 
     fun setPaused(value: Boolean) {
@@ -219,14 +269,7 @@ class BatchExportManager(context: Context) {
             // Record ownership before writing so a process restart can find and clean the incomplete file.
             updateTask(task.id) { it.copy(outputUri = destination.toString()) }
             checkCancelled(task.id)
-            val message = if (task.options.format == ExportFormat.ORIGINAL) {
-                writer.copyOriginal(task, destination, work)
-                "原始文件已复制，未重新编码"
-            } else if (task.options.log != null) {
-                writer.convertLog(task, destination, work)
-            } else {
-                writer.convertRaster(task, destination, work)
-            }
+            val message = writePhoto(task, destination, work)
             checkCancelled(task.id)
             withContext(NonCancellable) {
                 work.phase = "完成相册保存"

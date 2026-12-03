@@ -26,10 +26,12 @@ internal fun EditSessionBar(state: LibraryUiState, actions: LibraryActions, canE
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!state.look.isIdentity) EditSessionItem("调色 · ${state.look.name}", canEdit, { onEdit(PhotoEditTab.COLOR) }) {
-            actions.onSetLook(ColorLookSettings())
+            actions.onCommitEdit(ColorLookSettings(), state.frame, state.sessionPhotoIds)
         }
         state.frame?.let { frame ->
-            EditSessionItem("边框 · ${frame.name}", canEdit, { onEdit(PhotoEditTab.FRAME) }) { actions.onSetFrame(null) }
+            EditSessionItem("边框 · ${frame.name}", canEdit, { onEdit(PhotoEditTab.FRAME) }) {
+                actions.onCommitEdit(state.look, null, state.sessionPhotoIds)
+            }
         }
     }
 }

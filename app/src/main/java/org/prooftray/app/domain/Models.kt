@@ -76,7 +76,7 @@ data class CatalogResult(val groups: List<PhotoGroup>, val matchedCount: Int, va
 data class SavedFilter(val id: String, val name: String, val spec: FilterSpec)
 
 enum class ExportFormat { ORIGINAL, JPEG, PNG, TIFF }
-enum class ExportDestination { GALLERY, DIRECTORY }
+enum class ExportDestination { GALLERY, DIRECTORY, SHARE }
 enum class ExportStatus { QUEUED, RUNNING, COMPLETED, FAILED, CANCELLED }
 
 data class ExportOptions(

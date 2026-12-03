@@ -35,6 +35,8 @@ data class UiNotice(
     val id: String, val message: String, val actionLabel: String? = null, val action: UiNoticeAction? = null, val photoId: String? = null
 )
 
+data class ExportDirectoryInfo(val address: String, val displayName: String?)
+
 data class LibraryUiState(
     val assets: List<PhotoAsset> = emptyList(),
     val catalog: CatalogResult = CatalogResult(emptyList(), 0, 0),
@@ -54,8 +56,11 @@ data class LibraryUiState(
     val cameraEndpoints: List<CameraEndpoint> = emptyList(),
     val look: ColorLookSettings = ColorLookSettings(),
     val frame: FrameTemplate? = null,
+    val sessionPhotoIds: Set<String> = emptySet(),
     val editor: PhotoEditorState? = null,
+    val shareProgress: String? = null, val shareFiles: List<String> = emptyList(),
     val exportIds: List<String>? = null,
+    val exportDirectory: ExportDirectoryInfo? = null,
     val tagEditIds: Set<String>? = null, val deleteIds: Set<String>? = null,
     val deletedFrameTemplateIds: Set<String> = emptySet(),
     val luts: List<LutAsset> = emptyList(),
@@ -67,6 +72,9 @@ data class LibraryUiState(
     val location: LocationSyncState = LocationSyncState(), val pairedDevices: List<BleCamera> = emptyList()
 ) {
     val filter: FilterSpec get() = browser.filter
+
+    internal fun withEditSession(look: ColorLookSettings, frame: FrameTemplate?, ids: Set<String> = sessionPhotoIds) =
+        copy(look = look, frame = frame, sessionPhotoIds = if (look.isIdentity && frame == null) emptySet() else ids)
 
     fun finishColorImport(firstImportedId: String?): LibraryUiState {
         val key = luts.firstOrNull { it.id == firstImportedId && it.defaultUsage.unavailableReason == null }?.look()?.lutKey
@@ -91,7 +99,10 @@ data class LibraryActions(
     val onRatePhoto: (String, Int) -> Unit,
     val onPickPhoto: (String, PickState) -> Unit,
     val onEditTags: (ids: Set<String>, add: Set<String>, remove: Set<String>) -> Unit,
-    val onExportPhotos: (Set<String>, ExportOptions) -> Unit,
+    val onCancelShare: () -> Unit,
+    val onExportPhotos: (Set<String>, ExportOptions, String?) -> Unit,
+    val onRefreshExportDirectory: suspend () -> Unit,
+    val onCheckExportDirectory: (String) -> Boolean,
     val transfers: TransferScreenActions,
     val onShowNotice: (String) -> Unit,
     val onConsumeNotice: (String) -> Unit,
@@ -142,8 +153,7 @@ data class LibraryActions(
     val onSetLutRemoved: (String, Boolean) -> Unit,
     val onDeleteLut: (String, Set<String>) -> Unit,
     val onDeleteColorPreset: (String) -> Unit,
-    val onSetLook: (ColorLookSettings) -> Unit,
-    val onSetFrame: (FrameTemplate?) -> Unit,
+    val onCommitEdit: (ColorLookSettings, FrameTemplate?, Set<String>) -> Unit,
     val onSetEditor: (PhotoEditorState?) -> Unit,
     val onSetTagEditIds: (Set<String>?) -> Unit,
     val onSetDeleteIds: (Set<String>?) -> Unit,

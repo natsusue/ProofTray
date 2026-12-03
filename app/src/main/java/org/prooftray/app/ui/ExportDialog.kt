@@ -5,9 +5,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -16,12 +20,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.prooftray.app.domain.ColorLookSettings
@@ -38,18 +44,20 @@ import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PhotoEditTab
 import org.prooftray.app.domain.defaultExportEffects
+import org.prooftray.app.domain.initialExportDirectory
+import org.prooftray.app.domain.previousEditWarning
 import org.prooftray.app.domain.supportsRendering
 import org.prooftray.app.domain.canEdit
 
 @Composable
 fun ExportDialog(
-    assets: List<PhotoAsset>, look: ColorLookSettings, frame: FrameTemplate?, preferences: ExportPreferences,
-    onChange: (PhotoEditTab, ExportDialogDraft) -> Unit, onExport: (ExportOptions) -> Unit, onDismiss: () -> Unit,
-    initial: ExportDialogDraft? = null
+    assets: List<PhotoAsset>, look: ColorLookSettings, frame: FrameTemplate?, state: LibraryUiState, actions: LibraryActions,
+    sessionPhotoIds: Set<String>?, onChange: (PhotoEditTab, ExportDialogDraft) -> Unit,
+    onExport: (ExportOptions, String?) -> Unit, onDismiss: () -> Unit, initial: ExportDialogDraft? = null
 ) {
     val defaults = defaultExportEffects(look, frame, assets)
     val editable = assets.isNotEmpty() && assets.all { it.canEdit }
-    val output = initial?.preferences ?: preferences
+    val output = initial?.preferences ?: state.settings.exportPreferences
     var colorOverride by rememberSaveable { mutableStateOf(initial?.color) }
     var frameOverride by rememberSaveable { mutableStateOf(initial?.frame) }
     var format by rememberSaveable { mutableStateOf(output.format) }
@@ -66,11 +74,18 @@ fun ExportDialog(
     val applyFrame = effects.frame
     var destination by rememberSaveable { mutableStateOf(output.destination) }
     val target = if (log) ExportDestination.DIRECTORY else destination
+    val lastDirectory = state.settings.lastExportDirectory
+    val directoryName = state.exportDirectory?.takeIf { it.address == lastDirectory }?.displayName
+    LaunchedEffect(lastDirectory) { actions.onRefreshExportDirectory() }
+    var chosenDirectory by rememberSaveable { mutableStateOf(initialExportDirectory(initial, output, lastDirectory)) }
+    val directory = chosenDirectory?.takeIf { it == lastDirectory && directoryName != null && target == ExportDestination.DIRECTORY }
+    val checkingDirectory = target == ExportDestination.DIRECTORY && chosenDirectory != null &&
+        chosenDirectory == lastDirectory && state.exportDirectory?.address != chosenDirectory
     var quality by rememberSaveable { mutableStateOf(output.jpegQuality.toFloat()) }
     var maxEdge by rememberSaveable { mutableStateOf(output.maxEdge) }
     fun change(tab: PhotoEditTab) {
         onChange(tab, ExportDialogDraft(ExportPreferences(format, quality.toInt(), maxEdge, target, logEncoding),
-            colorOverride, frameOverride, logGain))
+            colorOverride, frameOverride, logGain, chosenDirectory.takeIf { target == ExportDestination.DIRECTORY }))
     }
     val unavailable = look.usage.unavailableReason
     val compatible = !look.usesLog || assets.all { it.format == MediaFormat.RAW }
@@ -81,13 +96,21 @@ fun ExportDialog(
         actions = {
             TextButton(onClick = onDismiss) { Text("取消") }
             Spacer(Modifier.weight(1f))
-            PrimaryAction(if (target == ExportDestination.GALLERY) "导出到相册" else "选择文件夹",
-                enabled = assets.isNotEmpty() && (original || unsupported == 0) && (!log || logCompatible) &&
+            val label = when {
+                checkingDirectory -> "正在检查文件夹"
+                target == ExportDestination.SHARE -> "导出并分享"
+                target == ExportDestination.GALLERY -> "导出到相册"
+                directory != null -> "导出到文件夹"
+                else -> "选择文件夹"
+            }
+            PrimaryAction(label,
+                enabled = !checkingDirectory && assets.isNotEmpty() && (original || unsupported == 0) && (!log || logCompatible) &&
                     !requiresRaw && (!applyLook || unavailable == null),
                 onClick = {
+                    if (directory != null && !actions.onCheckExportDirectory(directory)) return@PrimaryAction
                     onExport(ExportOptions(format, quality.toInt(), maxEdge, look.takeIf { applyLook && !it.isIdentity },
                         target, frame?.takeIf { applyFrame }?.let(::FrameSnapshot),
-                        if (log) LogExportSettings(logEncoding, look.exposure, look.warmth, logGain, look.tint) else null))
+                        if (log) LogExportSettings(logEncoding, look.exposure, look.warmth, logGain, look.tint) else null), directory)
                     onDismiss()
                 }, glyph = AppGlyph.SHARE)
         }) {
@@ -120,6 +143,7 @@ fun ExportDialog(
                     Switch(checked = applyFrame && frame != null, enabled = !original && frame != null, onCheckedChange = { frameOverride = it })
                     TextButton(onClick = { change(PhotoEditTab.FRAME) }, enabled = editable) { Text("更改") }
                 }
+                previousEditWarning(look, frame, effects, assets, sessionPhotoIds)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
             if (!original && !log) OptionRow("格式", photoFormats, format, { it.label() }) { format = it; photoFormat = it }
             if (log) Text("16 位 TIFF · 全范围", style = MaterialTheme.typography.bodySmall)
@@ -130,9 +154,26 @@ fun ExportDialog(
                 Slider(value = quality, onValueChange = { quality = it }, valueRange = 1f..100f, modifier = Modifier.weight(1f))
             }
             if (log) Text("保存到文件夹，供支持 Log 的软件继续调色。", style = MaterialTheme.typography.bodySmall)
-            else OptionRow("保存到", ExportDestination.entries, destination, {
-                if (it == ExportDestination.GALLERY) "系统相册" else "文件夹"
-            }) { destination = it }
+            Column(Modifier.selectableGroup()) {
+                Text("保存到", style = MaterialTheme.typography.labelLarge)
+                if (!log) DestinationRow("系统相册", target == ExportDestination.GALLERY) {
+                    destination = ExportDestination.GALLERY; chosenDirectory = null
+                }
+                directoryName?.let { name ->
+                    DestinationRow("上次的文件夹 · $name", directory != null) {
+                        destination = ExportDestination.DIRECTORY; chosenDirectory = lastDirectory
+                    }
+                }
+                DestinationRow("选择文件夹", target == ExportDestination.DIRECTORY && directory == null && !checkingDirectory) {
+                    destination = ExportDestination.DIRECTORY; chosenDirectory = null
+                }
+                if (!log) DestinationRow("分享", target == ExportDestination.SHARE) {
+                    destination = ExportDestination.SHARE; chosenDirectory = null
+                }
+                if (target == ExportDestination.DIRECTORY && chosenDirectory != null && directory == null && !checkingDirectory) {
+                    Text("上次的文件夹已无法访问，请重新选择", style = MaterialTheme.typography.bodySmall)
+                }
+            }
             if (!original && unsupported > 0) Text("$unsupported 张照片暂不支持转换，请选择原件复制。", color = MaterialTheme.colorScheme.error)
             if (requiresRaw) Text("Log 输入需要 RAW 原片", color = MaterialTheme.colorScheme.error)
             if (log && !logCompatible) Text("Log 直出需要 RAW 原片，请只选择 RAW 照片。", color = MaterialTheme.colorScheme.error)
@@ -143,6 +184,15 @@ fun ExportDialog(
 
 private enum class ExportKind(val label: String) { PHOTO("成片"), LOG("Log"), ORIGINAL("原件复制") }
 private val photoFormats = listOf(ExportFormat.JPEG, ExportFormat.PNG)
+
+@Composable
+private fun DestinationRow(label: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onSelect).heightIn(min = 48.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        RadioButton(selected, onClick = null)
+        Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

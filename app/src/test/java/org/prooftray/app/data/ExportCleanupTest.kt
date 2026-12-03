@@ -1,9 +1,22 @@
 package org.prooftray.app.data
 
+import org.json.JSONObject
+import org.prooftray.app.domain.ExportStatus
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ExportCleanupTest {
+    @Test fun onlyUnfinishedOrFailedTasksProtectTheirOwnDirectoryGrant() {
+        val address = "content://documents/tree/old"
+        val task = JSONObject().put("destinationUri", address)
+        val protected = setOf(ExportStatus.QUEUED, ExportStatus.RUNNING, ExportStatus.FAILED)
+        for (status in ExportStatus.entries) {
+            task.put("status", status.name)
+            assertEquals(status in protected, protectsExportDirectory(task, address))
+            assertEquals(false, protectsExportDirectory(task, "content://documents/tree/other"))
+        }
+    }
+
     @Test fun lostAccessDuringRecoveryLeavesOutputUntouched() {
         val result = cleanPendingMedia({ throw SecurityException("temporarily unavailable") }) {
             throw AssertionError("must not delete without a readable pending flag")
