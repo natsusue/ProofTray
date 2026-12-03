@@ -129,8 +129,9 @@ private fun AboutAction(title: String, glyph: AppGlyph, onClick: () -> Unit) {
 private fun QuickStartSheet(onDismiss: () -> Unit) {
     AppSheet("快速上手", onDismiss, actions = { TextButton(onClick = onDismiss) { Text("知道了") } }, compact = true) {
         AboutDetail(AppGlyph.CAMERA, "连接", "在“导入”页添加相机；首次连接需在机身上核对配对码。")
-        AboutDetail(AppGlyph.DOWNLOAD, "导入", "点“选择”或长按照片开始多选，再导入所选原片；在大图中可直接评分和标记入选。")
-        AboutDetail(AppGlyph.PHOTOS, "图库", "整理、比较、调色与导出。")
+        AboutDetail(AppGlyph.DOWNLOAD, "导入", "长按首张，再长按同屏末张可选中这段照片。首张滑出屏幕后，长按只切换当前照片。导入完成后，点通知可在图库查看。")
+        AboutDetail(AppGlyph.PHOTOS, "图库", "双指缩放调整网格密度，拖动右侧滚动条可跳到其他日期。大图中单击切换控件，下滑关闭。")
+        AboutDetail(AppGlyph.STAR, "选片", "在大图的照片操作菜单中可查看 EXIF 和标签，也可开启评分或标记后自动下一张。")
         AboutDetail(AppGlyph.TASKS, "任务", "导入与导出在后台排队，可在“任务”页暂停、取消或重试。")
     }
 }
