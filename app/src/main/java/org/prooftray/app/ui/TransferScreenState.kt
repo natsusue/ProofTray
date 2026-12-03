@@ -20,18 +20,18 @@ data class TransferScreenActions(val downloads: TaskQueueActions, val exports: T
 /** Adapt at the screen boundary; rows cannot reach camera pairing, library deletion or editor actions. */
 internal fun LibraryUiState.transferState() = TransferScreenState(camera.tasks, tasks, assets, camera.paused, exportPaused)
 
-internal enum class TaskView(val label: String) { ALL("全部"), ACTIVE("进行中"), FAILED("需重试"), COMPLETED("已完成") }
+internal enum class TaskView(val label: String) { ALL("全部"), ACTIVE("进行中"), FAILED("需重试"), COMPLETED("已完成"), CANCELLED("已取消") }
 
 internal fun DownloadStatus.taskView(): TaskView = when (this) {
     DownloadStatus.QUEUED, DownloadStatus.RUNNING -> TaskView.ACTIVE
     DownloadStatus.WAITING -> TaskView.FAILED
     DownloadStatus.COMPLETED -> TaskView.COMPLETED
-    DownloadStatus.CANCELLED -> TaskView.ALL
+    DownloadStatus.CANCELLED -> TaskView.CANCELLED
 }
 
 internal fun ExportStatus.taskView(): TaskView = when (this) {
     ExportStatus.QUEUED, ExportStatus.RUNNING -> TaskView.ACTIVE
     ExportStatus.FAILED -> TaskView.FAILED
     ExportStatus.COMPLETED -> TaskView.COMPLETED
-    ExportStatus.CANCELLED -> TaskView.ALL
+    ExportStatus.CANCELLED -> TaskView.CANCELLED
 }

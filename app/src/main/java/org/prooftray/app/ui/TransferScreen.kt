@@ -1,6 +1,8 @@
 package org.prooftray.app.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,12 +80,13 @@ internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenA
             listOf("相机导入", "照片导出").forEachIndexed { index, label ->
                 SegmentedButton(selected = source == index, onClick = { onShowExports(index == 1) },
                     shape = SegmentedButtonDefaults.itemShape(index, 2)) {
-                    Text(if (activeCounts[index] > 0) "$label · ${activeCounts[index]}" else label, maxLines = 1)
+                    Text(if (activeCounts[index] > 0) "$label · ${activeCounts[index]}" else label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
-        if (count > 0 || paused) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) {
+        if (count > 0 || paused) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box {
                 TextButton(onClick = { filterMenu = true }) {
                     AppIcon(AppGlyph.FILTER)
                     Text("${view.label} · $visibleCount")
@@ -180,7 +183,7 @@ private fun DownloadRow(task: CameraDownload, thumbnail: PhotoAsset, actions: Ta
     val status = when (task.status) {
         DownloadStatus.QUEUED -> "排队"
         DownloadStatus.RUNNING -> "导入中"
-        DownloadStatus.WAITING -> "中断"
+        DownloadStatus.WAITING -> "需重试"
         DownloadStatus.COMPLETED -> "成功"
         DownloadStatus.CANCELLED -> "已取消"
     }
