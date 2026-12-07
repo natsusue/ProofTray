@@ -5,7 +5,6 @@
 <h1 align="center">ProofTray</h1>
 
 <p align="center">
-  <a href="https://github.com/natsusue/ProofTray/actions/workflows/build.yml"><img src="https://github.com/natsusue/ProofTray/actions/workflows/build.yml/badge.svg" alt="Build"></a>
   <a href="https://github.com/natsusue/ProofTray/actions/workflows/release.yml"><img src="https://github.com/natsusue/ProofTray/actions/workflows/release.yml/badge.svg" alt="Release"></a>
   <a href="https://github.com/natsusue/ProofTray/releases/latest"><img src="https://img.shields.io/github/v/release/natsusue/ProofTray" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/natsusue/ProofTray" alt="License"></a>
