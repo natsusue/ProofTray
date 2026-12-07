@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'README.md'
+      - 'README.en.md'
+      - '.github/assets/**'
+      - '**/README.md'
   workflow_dispatch:
 
 permissions:

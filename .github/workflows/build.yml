@@ -2,6 +2,11 @@ name: Build
 
 on:
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'README.en.md'
+      - '.github/assets/**'
+      - '**/README.md'
   workflow_dispatch:
 
 permissions:
