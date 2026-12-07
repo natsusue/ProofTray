@@ -3,6 +3,7 @@ package org.prooftray.app.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
@@ -24,7 +25,7 @@ import org.prooftray.app.frame.FrameFont
 
 @Composable
 internal fun FrameCanvasProperties(editor: FrameEditorState, width: Int, height: Int, fonts: List<FrameFont>,
-    onImage: () -> Unit, onFont: () -> Unit, onGps: (Boolean) -> Unit) {
+    onImage: () -> Unit, onFont: () -> Unit, onGps: (Boolean) -> Unit, modifier: Modifier = Modifier) {
     val template = editor.template
     val design = template.forPhoto(width, height)
     val canvas = design.canvas
@@ -33,7 +34,7 @@ internal fun FrameCanvasProperties(editor: FrameEditorState, width: Int, height:
     fun photo(change: (FramePhoto) -> FramePhoto) = editor.updateDesign(width, height) { it.copy(photo = change(it.photo)) }
     val begin = editor::beginGesture
     val end = editor::endGesture
-    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(modifier.verticalScroll(rememberScrollState()).padding(top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         FrameChoice("画幅", canvas.aspect, FrameAspect.entries, {
             when (it) {
                 FrameAspect.AUTO -> "随边框"; FrameAspect.PHOTO -> "照片比例"; FrameAspect.SQUARE -> "1:1"

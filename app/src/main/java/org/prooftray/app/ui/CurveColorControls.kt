@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,7 +32,7 @@ import kotlin.math.roundToInt
 import org.prooftray.app.domain.ToneCurve
 
 @Composable
-internal fun CurveColorControls(curves: List<ToneCurve>, inputHistogram: @Composable (Boolean) -> RgbHistogram?,
+internal fun CurveColorControls(curves: List<ToneCurve>, inputHistogram: @Composable (Boolean) -> RgbHistogram?, modifier: Modifier,
     onChange: (List<ToneCurve>) -> Unit) {
     var channel by rememberSaveable { mutableStateOf(0) }
     var selected by rememberSaveable(channel) { mutableStateOf(0) }
@@ -52,11 +51,12 @@ internal fun CurveColorControls(curves: List<ToneCurve>, inputHistogram: @Compos
     val histogram = inputHistogram(channel != 0)
     val backdrop = remember(histogram, channel) { Modifier.drawHistogram(histogram, channel) }
     DisposableEffect(Unit) { onDispose { gesture(false) } }
-    Column {
-        ChoiceChips(labels, channel, listOf(MaterialTheme.colorScheme.onSurface) + histogramColors) { channel = it }
+    val swatches = listOf(MaterialTheme.colorScheme.onSurface) + histogramColors
+    EditToolPane(modifier, pinned = { ChoiceChips(labels, channel, swatches) { channel = it } }) { viewport ->
         val guide = if (histogram != null) "输入直方图 · " else ""
         Text("${guide}点击加点，拖动调整 · ${curve.points.size}/16 点", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
-        Canvas(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 12.dp).height(200.dp).background(background).then(backdrop)
+        val canvasHeight = (viewport.height - 168.dp).coerceIn(150.dp, 260.dp).coerceAtMost(viewport.width - 64.dp)
+        Canvas(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 8.dp).height(canvasHeight).background(background).then(backdrop)
             .semantics { contentDescription = "${labels[channel]} 曲线" + if (histogram != null) "，背景为输入直方图" else "" }
             .pointerInput(channel) {
                 var draggingCurve = current
@@ -117,8 +117,8 @@ internal fun CurveColorControls(curves: List<ToneCurve>, inputHistogram: @Compos
             }
         }
         val point = curve.points[active]
-        if (active > 0 && active < curve.points.lastIndex) EditorSlider("输入", point.x, 0f..1f,
-            "${(point.x * 100).roundToInt()}", onReset = null) { change(curve.move(active, it, point.y)) }
+        EditorSlider("输入", point.x, 0f..1f, "${(point.x * 100).roundToInt()}", onReset = null,
+            enabled = active > 0 && active < curve.points.lastIndex) { change(curve.move(active, it, point.y)) }
         EditorSlider("输出", point.y, 0f..1f, "${(point.y * 100).roundToInt()}", onReset = { change(curve.move(active, point.x, point.x)) }) {
             change(curve.move(active, point.x, it))
         }

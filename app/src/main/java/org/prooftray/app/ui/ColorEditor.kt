@@ -23,12 +23,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -89,6 +89,7 @@ private data class LookOption(val key: String, val name: String, val look: Color
 
 private const val ORIGINAL_KEY = "original"
 private const val THUMBNAIL_EDGE = 192f
+private val COLOR_TOOLS = listOf("LUT", "基础", "曲线", "HSL", "颜色分级")
 
 /**
  * Grading panel inside PhotoEditScreen. The parent owns the draft, decode cache and export flow.
@@ -99,8 +100,7 @@ internal fun ColorEditor(
     asset: PhotoAsset, state: LibraryUiState, actions: LibraryActions, look: ColorLookSettings, onLookChange: (ColorLookSettings) -> Unit,
     selectedLookKey: String?, onLookKeyChange: (String) -> Unit, onImport: () -> Unit,
     photos: PhotoEditSource, graded: ColorPreviewSource, allowLog: Boolean, onReady: (Boolean) -> Unit, onRetry: () -> Unit,
-    canUndo: Boolean, canRedo: Boolean, onUndo: () -> Unit, onRedo: () -> Unit, onGesture: (Boolean) -> Unit,
-    header: PhotoEditHeaderContent, status: @Composable () -> Unit, pager: @Composable BoxScope.() -> Unit
+    onGesture: (Boolean) -> Unit, header: PhotoEditHeaderContent, pager: @Composable BoxScope.() -> Unit
 ) {
     val context = LocalContext.current
     val repository = remember(context) { LutRepository.get(context) }
@@ -198,6 +198,11 @@ internal fun ColorEditor(
     val savable = look.copy(name = "", strength = 1f) != ColorLookSettings(name = "") &&
         state.colorPresets.none { it.look.copy(name = look.name) == look }
     SideEffect { onReady(ready) }
+    val sourceLabel = when {
+        !raw -> null
+        look.usesLog -> "RAW · Log"
+        else -> "RAW · 标准"
+    }
     val preview: @Composable (Modifier) -> Unit = { modifier ->
         Box(modifier.onSizeChanged { previewSize = it }.background(Color(0xFF1F1F1F))
             .pointerInput(Unit) { detectTapGestures(onPress = { holding = true; tryAwaitRelease(); holding = false }) },
@@ -221,39 +226,33 @@ internal fun ColorEditor(
                 )
             }
             if (lut.loading) LoadingIndicator(Modifier.size(48.dp))
-            if (histogram != null) PreviewHistogram(histogram, Modifier.align(Alignment.TopStart).padding(8.dp))
-            FilterChip(selected = original, onClick = { original = !original }, label = { Text("原图") },
-                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp))
+            Column(Modifier.align(Alignment.TopStart).padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                EditPhotoLabel(asset.name, sourceLabel)
+                if (histogram != null) PreviewHistogram(histogram)
+            }
+            Column(Modifier.align(Alignment.TopEnd).padding(end = 8.dp), horizontalAlignment = Alignment.End) {
+                PreviewToggle("原图", original) { original = !original }
+                PreviewToggle("直方图", showHistogram) { showHistogram = !showHistogram }
+            }
             pager()
         }
     }
-    val controls: @Composable (Modifier) -> Unit = { modifier ->
-        Column(modifier.verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val controls: @Composable (Modifier, Boolean) -> Unit = { modifier, fill ->
+        Column(modifier.padding(top = 8.dp)) {
             state.errorMessage?.let { message ->
-                ErrorNotice(message, Modifier.padding(horizontal = 20.dp)) {
+                ErrorNotice(message, Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp)) {
                     IconButton(onClick = actions.onDismissError) { AppIcon(AppGlyph.CLOSE, "关闭提示") }
                 }
             }
             (lut.error ?: cpu.error)?.let { message ->
-                ErrorNotice(message, Modifier.padding(horizontal = 20.dp)) { TextButton(onClick = onRetry) { Text("重试") } }
-            }
-            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                val sourceLabel = when {
-                    !raw -> "照片调色"
-                    look.usesLog -> "RAW · Log"
-                    else -> "RAW · 标准"
+                ErrorNotice(message, Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp)) {
+                    TextButton(onClick = onRetry) { Text("重试") }
                 }
-                Text(sourceLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FilterChip(selected = showHistogram, onClick = { showHistogram = !showHistogram }, label = { Text("预览直方图") })
-                IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(40.dp)) { AppIcon(AppGlyph.UNDO, "撤销调色") }
-                IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(40.dp)) { AppIcon(AppGlyph.REDO, "重做调色") }
             }
-            ColorToolTabs(tab) { onGesture(false); tab = it }
-            if (!allowLog && options.any { it.look.usesLog }) Text("所选照片含非 RAW，Log LUT 不可用",
-                Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
-            if (tab == 0) {
+            val pane = Modifier.weight(1f, fill)
+            if (tab == 0) EditToolPane(pane) {
+                if (!allowLog && options.any { it.look.usesLog }) Text("所选照片含非 RAW，Log LUT 不可用",
+                    Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
                 @Composable
                 fun OptionTile(option: LookOption) = LookTile(option.name, lookKey == option.key, onClick = {
                     val selected = when {
@@ -271,6 +270,9 @@ internal fun ColorEditor(
                             onClick = { onImport() }, enabled = !state.colorBusy) {
                             if (state.colorBusy) LoadingIndicator(Modifier.size(32.dp)) else AppIcon(AppGlyph.ADD)
                         }
+                    }
+                    if (savable) item(key = "save") {
+                        LookTile("存为预设", false, onClick = { saving = true }, enabled = ready) { AppIcon(AppGlyph.DOWNLOAD) }
                     }
                     items(options.drop(1), key = { it.key }) { OptionTile(it) }
                     item(key = "manage") { LookTile("管理", false, onClick = { library = true }) { AppIcon(AppGlyph.MORE) } }
@@ -299,31 +301,30 @@ internal fun ColorEditor(
                     }
                 }
             } else {
-                AdvancedColorControls(tab, look, onLookChange) { singleChannel ->
+                AdvancedColorControls(tab, look, onLookChange, pane) { singleChannel ->
                     // The GPU samples the fitted texture before the curve. CPU and RAW develop at bitmap resolution.
                     rememberCurveInputHistogram(photos, look, singleChannel, repository, if (raw || compatible) IntSize.Zero else previewSize)
                 }
             }
-            if (savable) TextButton(onClick = { saving = true }, enabled = ready, modifier = Modifier.padding(horizontal = 8.dp)) {
-                Text("存为预设")
-            }
+            EditToolTabs(COLOR_TOOLS, tab) { onGesture(false); tab = it }
         }
     }
     CompositionLocalProvider(LocalColorGesture provides onGesture) {
         Column(Modifier.fillMaxSize()) {
-            header { _ -> }
-            status()
+            header { closeMenu ->
+                DropdownMenuItem(text = { Text("存为调色预设") }, enabled = savable && ready, onClick = { closeMenu(); saving = true })
+            }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val panelWidth = (maxWidth * 0.43f).coerceIn(240.dp, 400.dp)
-                val panelHeight = maxHeight * 0.5f
+                val panelHeight = editPanelMaxHeight(maxWidth, maxHeight, bitmap?.let { it.height.toFloat() / it.width })
                 if (maxWidth >= 700.dp || (maxWidth > maxHeight && maxWidth >= 480.dp)) {
                     Row(Modifier.fillMaxSize()) {
                         preview(Modifier.weight(1f).fillMaxHeight())
-                        controls(Modifier.width(panelWidth).fillMaxHeight())
+                        controls(Modifier.width(panelWidth).fillMaxHeight(), true)
                     }
                 } else Column(Modifier.fillMaxSize()) {
                     preview(Modifier.weight(1f).fillMaxWidth())
-                    controls(Modifier.fillMaxWidth().heightIn(max = panelHeight))
+                    controls(Modifier.fillMaxWidth().heightIn(max = panelHeight), false)
                 }
             }
         }
@@ -338,6 +339,12 @@ internal fun ColorEditor(
         confirmButton = { TextButton(enabled = presetName.isNotBlank(), onClick = {
             actions.onSaveColorPreset(presetName, look); saving = false
         }) { Text("保存") } }, dismissButton = { TextButton(onClick = { saving = false }) { Text("取消") } })
+}
+
+@Composable
+private fun PreviewToggle(label: String, selected: Boolean, onClick: () -> Unit) {
+    FilterChip(selected = selected, onClick = onClick, label = { Text(label) },
+        colors = FilterChipDefaults.filterChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = .85f)))
 }
 
 @Composable

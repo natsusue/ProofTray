@@ -24,7 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -32,13 +32,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -88,6 +92,11 @@ import org.prooftray.app.frame.FrameRenderSession
 import org.prooftray.app.frame.FrameRepository
 import org.prooftray.app.frame.FrameTemplates
 
+private const val FRAME_TEMPLATES = 0
+private const val FRAME_CANVAS = 1
+private const val FRAME_LAYERS = 2
+private val FRAME_TOOLS = listOf("模板", "画布", "图层")
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun FrameEditorScreen(
@@ -95,12 +104,12 @@ internal fun FrameEditorScreen(
     state: LibraryUiState, actions: LibraryActions, operationScope: CoroutineScope, snackbar: SnackbarHostState,
     onMetadataChanged: (Map<String, String>) -> Unit,
     onReady: (Boolean) -> Unit, onRetry: () -> Unit,
-    header: PhotoEditHeaderContent, status: @Composable () -> Unit, pager: @Composable BoxScope.() -> Unit
+    header: PhotoEditHeaderContent, pager: @Composable BoxScope.() -> Unit
 ) {
     val context = LocalContext.current
     val repository = remember(context) { FrameRepository(context) }
     val scope = operationScope
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(FRAME_TEMPLATES) }
     val revision = editor.resourcesRevision
     var properties by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
@@ -159,7 +168,7 @@ internal fun FrameEditorScreen(
     val importTemplate = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) operation {
             val template = withContext(Dispatchers.IO) { repository.importTemplate(uri) }
-            editor.replace(template); editor.resourcesChanged(); tab = 0
+            editor.replace(template); editor.resourcesChanged(); tab = FRAME_CANVAS
             repository.problem(template)?.let { snackbar.showSnackbar(it) }
         }
     }
@@ -203,7 +212,7 @@ internal fun FrameEditorScreen(
         }
     }
     SideEffect { onReady(!busy && sourceBitmap != null && (!editor.enabled || preview.request == request) && error == null) }
-    BackHandler(enabled = tab == 1 && properties && selected != null) { editor.endGesture(); properties = false }
+    BackHandler(enabled = tab == FRAME_LAYERS && properties && selected != null) { editor.endGesture(); properties = false }
     Box(Modifier.fillMaxSize().imePadding()) {
         Column(Modifier.fillMaxSize()) {
             header { closeMenu ->
@@ -230,15 +239,11 @@ internal fun FrameEditorScreen(
                     }
                 })
             }
-            status()
             state.errorMessage?.let { message ->
                 ErrorNotice(message) { TextButton(onClick = actions.onDismissError) { Text("关闭") } }
             }
             BoxWithConstraints(Modifier.weight(1f)) {
                 val wide = maxWidth >= 700.dp
-                val thumbnailsHeight = 128.dp
-                val controlsHeight = (maxHeight * 0.38f).coerceIn(176.dp, 300.dp)
-                    .coerceAtMost((maxHeight - thumbnailsHeight - 72.dp).coerceAtLeast(96.dp))
                 val previewContent: @Composable (Modifier) -> Unit = { modifier ->
                     Box(modifier.padding(12.dp), contentAlignment = Alignment.Center) {
                         when {
@@ -262,7 +267,7 @@ internal fun FrameEditorScreen(
                             Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(selected.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.labelLarge)
-                                IconButton(onClick = { tab = 1; properties = true }) { AppIcon(AppGlyph.EDIT, "编辑图层") }
+                                IconButton(onClick = { tab = FRAME_LAYERS; properties = true }) { AppIcon(AppGlyph.EDIT, "编辑图层") }
                                 IconButton(onClick = {
                                     runCatching { editor.duplicate(width, height, selected.id) }.onFailure(::report)
                                 }) { AppIcon(AppGlyph.COPY, "复制图层") }
@@ -270,91 +275,90 @@ internal fun FrameEditorScreen(
                                     AppIcon(AppGlyph.DELETE, "删除图层")
                                 }
                             }
+                        } else EditPhotoLabel(asset.name, null, Modifier.align(Alignment.TopStart))
+                    }
+                }
+                val panel: @Composable (Modifier, Boolean) -> Unit = { modifier, fill ->
+                    val shape = if (fill) MaterialTheme.shapes.extraLarge else RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                    Surface(modifier, shape = shape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                        Column {
+                            val body = Modifier.weight(1f, fill)
+                            when (tab) {
+                                FRAME_TEMPLATES -> FrameTemplatePane(presets, if (editor.enabled) current.id else "", source.image, values,
+                                    repository, revision, onSelect = { editor.replace(it); properties = false }, onDelete = { deleting = it },
+                                    onBlank = { editor.replace(FrameTemplates.blank()); tab = FRAME_LAYERS; properties = false },
+                                    grid = fill, modifier = body)
+                                FRAME_CANVAS -> FrameCanvasProperties(editor, width, height, fonts,
+                                    onImage = { imageTarget = "background"; importImage.launch(arrayOf("image/*")) },
+                                    onFont = { fontTarget = null; importFont.launch(arrayOf("*/*")) }, onGps = ::showGps,
+                                    modifier = body.padding(horizontal = 12.dp))
+                                else -> Column(body.padding(horizontal = 12.dp)) {
+                                    if (properties && selected != null) {
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                            TextButton(onClick = { editor.endGesture(); properties = false }) {
+                                                AppIcon(AppGlyph.BACK); Text("图层列表")
+                                            }
+                                            Text(selected.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                style = MaterialTheme.typography.labelMedium)
+                                        }
+                                        key(selected.id) {
+                                            FrameLayerProperties(selected, fonts, design.layers.none { it.id == selected.id },
+                                                sections = editor.expandedSections, onSection = editor::toggleSection,
+                                                change = { transform -> editor.updateLayer(width, height, selected.id, transform) },
+                                                begin = editor::beginGesture, end = editor::endGesture,
+                                                onImage = { imageTarget = selected.id; importImage.launch(arrayOf("image/*")) },
+                                                onFont = { fontTarget = selected.id; importFont.launch(arrayOf("*/*")) },
+                                                onDetach = {
+                                                    preview.rendered?.plan?.placements?.find { it.layer.id == selected.id }?.let {
+                                                        editor.detach(width, height, it)
+                                                    }
+                                                },
+                                                onField = {
+                                                    if (it == "gps") showGps(true)
+                                                    else if (it == "time") editor.change { template -> template.copy(showTime = true) }
+                                                }, modifier = Modifier.weight(1f, fill = false))
+                                        }
+                                    } else {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text("图层", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                                            Box {
+                                                TextButton(onClick = { adding = true }) {
+                                                    AppIcon(AppGlyph.ADD)
+                                                    Text(if (selected?.kind == FrameLayerKind.GROUP) "添加到分组" else "添加")
+                                                }
+                                                DropdownMenu(adding, { adding = false }) {
+                                                    FrameLayerKind.entries.forEach { kind ->
+                                                        DropdownMenuItem(text = { Text(layerKindName(kind)) }, onClick = {
+                                                            adding = false
+                                                            if (kind == FrameLayerKind.IMAGE) {
+                                                                imageTarget = null; importImage.launch(arrayOf("image/*"))
+                                                            } else runCatching {
+                                                                editor.add(width, height, FrameEditorState.newLayer(kind))
+                                                            }.onFailure(::report)
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        FrameLayerList(design.layers, editor.selectedId,
+                                            onSelect = { editor.endGesture(); editor.selectedId = it; properties = true },
+                                            onToggle = { id -> editor.updateLayer(width, height, id) { it.copy(visible = !it.visible) } },
+                                            onReorder = { id, delta -> editor.reorder(width, height, id, delta) },
+                                            modifier = Modifier.weight(1f, fill = false))
+                                    }
+                                }
+                            }
+                            EditToolTabs(FRAME_TOOLS, tab) { editor.endGesture(); tab = it }
                         }
                     }
                 }
-                val templates: @Composable (Modifier) -> Unit = { modifier ->
-                    FrameTemplatePane(presets, if (editor.enabled) current.id else "", source.image, values, repository, revision,
-                        onSelect = { editor.replace(it); properties = false }, onDelete = { deleting = it },
-                        onBlank = { editor.replace(FrameTemplates.blank()); tab = 1; properties = false }, modifier = modifier)
-                }
-                val controls: @Composable (Modifier) -> Unit = { modifier ->
-                    Surface(modifier, shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-                        Column(Modifier.padding(horizontal = 12.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                listOf("画布", "图层").forEachIndexed { index, label ->
-                                    FilterChip(selected = tab == index, onClick = { editor.endGesture(); tab = index },
-                                        label = { Text(label) }, modifier = Modifier.weight(1f))
-                                }
-                            }
-                            if (tab == 0) FrameCanvasProperties(editor, width, height, fonts,
-                                onImage = { imageTarget = "background"; importImage.launch(arrayOf("image/*")) },
-                                onFont = { fontTarget = null; importFont.launch(arrayOf("*/*")) }, onGps = ::showGps)
-                            else if (properties && selected != null) {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    TextButton(onClick = { editor.endGesture(); properties = false }) {
-                                        AppIcon(AppGlyph.BACK); Text("图层列表")
-                                    }
-                                    Text(selected.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.labelMedium)
-                                }
-                                key(selected.id) {
-                                    FrameLayerProperties(selected, fonts, design.layers.none { it.id == selected.id },
-                                        sections = editor.expandedSections, onSection = editor::toggleSection,
-                                        change = { transform -> editor.updateLayer(width, height, selected.id, transform) },
-                                        begin = editor::beginGesture, end = editor::endGesture,
-                                        onImage = { imageTarget = selected.id; importImage.launch(arrayOf("image/*")) },
-                                        onFont = { fontTarget = selected.id; importFont.launch(arrayOf("*/*")) },
-                                        onDetach = {
-                                            preview.rendered?.plan?.placements?.find { it.layer.id == selected.id }?.let {
-                                                editor.detach(width, height, it)
-                                            }
-                                        },
-                                        onField = {
-                                            if (it == "gps") showGps(true)
-                                            else if (it == "time") editor.change { template -> template.copy(showTime = true) }
-                                        }, modifier = Modifier.weight(1f))
-                                }
-                            } else {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text("图层", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                                    Box {
-                                        TextButton(onClick = { adding = true }) {
-                                            AppIcon(AppGlyph.ADD)
-                                            Text(if (selected?.kind == FrameLayerKind.GROUP) "添加到分组" else "添加")
-                                        }
-                                        DropdownMenu(adding, { adding = false }) {
-                                            FrameLayerKind.entries.forEach { kind ->
-                                                DropdownMenuItem(text = { Text(layerKindName(kind)) }, onClick = {
-                                                    adding = false
-                                                    if (kind == FrameLayerKind.IMAGE) {
-                                                        imageTarget = null; importImage.launch(arrayOf("image/*"))
-                                                    } else runCatching {
-                                                        editor.add(width, height, FrameEditorState.newLayer(kind))
-                                                    }.onFailure(::report)
-                                                })
-                                            }
-                                        }
-                                    }
-                                }
-                                FrameLayerList(design.layers, editor.selectedId,
-                                    onSelect = { editor.endGesture(); editor.selectedId = it; properties = true },
-                                    onToggle = { id -> editor.updateLayer(width, height, id) { it.copy(visible = !it.visible) } },
-                                    onReorder = { id, delta -> editor.reorder(width, height, id, delta) })
-                            }
-                        }
-                    }
-                }
+                val panelHeight = editPanelMaxHeight(maxWidth, maxHeight)
                 if (wide) Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     previewContent(Modifier.weight(1f).fillMaxHeight())
-                    Column(Modifier.width(320.dp).fillMaxHeight()) {
-                        templates(Modifier.fillMaxWidth().height(thumbnailsHeight))
-                        controls(Modifier.fillMaxWidth().weight(1f))
-                    }
+                    panel(Modifier.width(320.dp).fillMaxHeight(), true)
                 } else Column(Modifier.fillMaxSize()) {
                     previewContent(Modifier.fillMaxWidth().weight(1f))
-                    templates(Modifier.fillMaxWidth().height(thumbnailsHeight))
-                    controls(Modifier.fillMaxWidth().height(controlsHeight))
+                    panel(Modifier.fillMaxWidth().heightIn(max = panelHeight), false)
                 }
             }
         }
@@ -377,75 +381,95 @@ internal fun FrameEditorScreen(
         }) { Text("删除") } }, dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } }) }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FrameTemplatePane(presets: List<FramePreset>, selectedId: String, photo: EditBitmap?, values: Map<String, String>,
     repository: FrameRepository, revision: Int, onSelect: (FrameTemplate) -> Unit, onDelete: (FramePreset) -> Unit,
-    onBlank: () -> Unit, modifier: Modifier = Modifier) {
-    val listState = rememberLazyListState()
-    LaunchedEffect(selectedId, presets.map { it.id }) {
-        val index = if (selectedId == "user.blank") presets.size else presets.indexOfFirst { it.id == selectedId }
-        if (index >= 0) listState.animateScrollToItem(index)
+    onBlank: () -> Unit, grid: Boolean, modifier: Modifier = Modifier) {
+    val selectedIndex = if (selectedId == "user.blank") presets.size else presets.indexOfFirst { it.id == selectedId }
+    val tileModifier = if (grid) Modifier.fillMaxWidth() else Modifier.width(92.dp)
+    val tile: @Composable (FramePreset) -> Unit = { preset ->
+        FrameTemplateTile(preset, selectedId == preset.id, photo, values, repository, revision, onSelect, onDelete, tileModifier)
     }
-    LazyRow(state = listState, horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), modifier = modifier.fillMaxWidth()) {
-        items(presets, key = { it.id }) { preset ->
-            var menu by remember(preset.id) { mutableStateOf(false) }
-            val thumbnail = rememberEditResult(ColorPreviewSource(), preset.template, photo, revision, values) {
-                if (photo == null || preset.template == null || preset.error != null) return@rememberEditResult ColorPreviewSource()
-                try {
-                    withContext(editRenderDispatcher) {
-                        photo.retain().use { lease ->
-                            FrameRenderSession(lease.bitmap, repository).use { session ->
-                                val rendered = session.render(repository.snapshot(preset.template, values), 220,
-                                    cancelled = { coroutineContext.ensureActive() })
-                                ColorPreviewSource(own(rendered.bitmap))
-                            }
-                        }
-                    }
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { ColorPreviewSource() }
-                catch (_: OutOfMemoryError) { ColorPreviewSource() }
-            }
-            val preview = rememberEditBitmap(thumbnail.image)
-            Column(Modifier.width(92.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.size(80.dp).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .border(if (selectedId == preset.id) 3.dp else 0.dp,
-                        if (selectedId == preset.id) MaterialTheme.colorScheme.primary else Color.Transparent, MaterialTheme.shapes.medium)
-                    .combinedClickable(onClick = { preset.template?.let(onSelect) }, onLongClickLabel = "模板操作",
-                        onLongClick = if (preset.id.startsWith("user.")) ({ menu = true }) else null), contentAlignment = Alignment.Center) {
-                    preview?.let { Image(it.asImageBitmap(), preset.name, Modifier.fillMaxSize().padding(5.dp), contentScale = ContentScale.Fit) }
-                        ?: AppIcon(AppGlyph.FRAME, preset.error ?: preset.name)
-                    DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem(text = { Text("删除模板", color = MaterialTheme.colorScheme.error) },
-                            onClick = { menu = false; onDelete(preset) })
+    val blank: @Composable () -> Unit = { BlankFrameTile(selectedId == "user.blank", onBlank, tileModifier) }
+    if (grid) {
+        val gridState = rememberLazyGridState()
+        LaunchedEffect(selectedId, presets.map { it.id }) { if (selectedIndex >= 0) gridState.animateScrollToItem(selectedIndex) }
+        LazyVerticalGrid(GridCells.Adaptive(92.dp), modifier.fillMaxWidth(), state = gridState, contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(presets, key = { it.id }) { tile(it) }
+            item(key = "new-empty-frame") { blank() }
+        }
+    } else {
+        val listState = rememberLazyListState()
+        LaunchedEffect(selectedId, presets.map { it.id }) { if (selectedIndex >= 0) listState.animateScrollToItem(selectedIndex) }
+        LazyRow(state = listState, horizontalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp), modifier = modifier.fillMaxWidth()) {
+            items(presets, key = { it.id }) { tile(it) }
+            item(key = "new-empty-frame") { blank() }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FrameTemplateTile(preset: FramePreset, selected: Boolean, photo: EditBitmap?, values: Map<String, String>,
+    repository: FrameRepository, revision: Int, onSelect: (FrameTemplate) -> Unit, onDelete: (FramePreset) -> Unit, modifier: Modifier) {
+    var menu by remember(preset.id) { mutableStateOf(false) }
+    val thumbnail = rememberEditResult(ColorPreviewSource(), preset.template, photo, revision, values) {
+        if (photo == null || preset.template == null || preset.error != null) return@rememberEditResult ColorPreviewSource()
+        try {
+            withContext(editRenderDispatcher) {
+                photo.retain().use { lease ->
+                    FrameRenderSession(lease.bitmap, repository).use { session ->
+                        val rendered = session.render(repository.snapshot(preset.template, values), 220,
+                            cancelled = { coroutineContext.ensureActive() })
+                        ColorPreviewSource(own(rendered.bitmap))
                     }
                 }
-                Text(preset.name, Modifier.padding(top = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.labelMedium)
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { ColorPreviewSource() }
+        catch (_: OutOfMemoryError) { ColorPreviewSource() }
+    }
+    val preview = rememberEditBitmap(thumbnail.image)
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(80.dp).clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .border(if (selected) 3.dp else 0.dp, if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                MaterialTheme.shapes.medium)
+            .combinedClickable(onClick = { preset.template?.let(onSelect) }, onLongClickLabel = "模板操作",
+                onLongClick = if (preset.id.startsWith("user.")) ({ menu = true }) else null), contentAlignment = Alignment.Center) {
+            preview?.let { Image(it.asImageBitmap(), preset.name, Modifier.fillMaxSize().padding(5.dp), contentScale = ContentScale.Fit) }
+                ?: AppIcon(AppGlyph.FRAME, preset.error ?: preset.name)
+            DropdownMenu(menu, { menu = false }) {
+                DropdownMenuItem(text = { Text("删除模板", color = MaterialTheme.colorScheme.error) },
+                    onClick = { menu = false; onDelete(preset) })
             }
         }
-        item(key = "new-empty-frame") {
-            Column(Modifier.width(92.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.size(80.dp).clip(MaterialTheme.shapes.medium)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                    .border(if (selectedId == "user.blank") 3.dp else 0.dp,
-                        if (selectedId == "user.blank") MaterialTheme.colorScheme.primary else Color.Transparent, MaterialTheme.shapes.medium)
-                    .clickable(onClick = onBlank), contentAlignment = Alignment.Center) {
-                    AppIcon(AppGlyph.ADD, "空白模板")
-                }
-                Text("空白模板", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelMedium)
-            }
+        Text(preset.name, Modifier.padding(top = 4.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun BlankFrameTile(selected: Boolean, onBlank: () -> Unit, modifier: Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(80.dp).clip(MaterialTheme.shapes.medium)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .border(if (selected) 3.dp else 0.dp, if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                MaterialTheme.shapes.medium)
+            .clickable(onClick = onBlank), contentAlignment = Alignment.Center) {
+            AppIcon(AppGlyph.ADD, "空白模板")
         }
+        Text("空白模板", Modifier.padding(top = 4.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
 
 @Composable
 private fun FrameLayerList(layers: List<FrameLayer>, selected: String?, onSelect: (String) -> Unit, onToggle: (String) -> Unit,
-    onReorder: (String, Int) -> Unit) {
+    onReorder: (String, Int) -> Unit, modifier: Modifier = Modifier) {
     fun flatten(nodes: List<FrameLayer>, depth: Int): List<Pair<FrameLayer, Int>> =
         nodes.sortedByDescending { it.z }.flatMap { listOf(it to depth) + flatten(it.children, depth + 1) }
-    LazyColumn {
+    LazyColumn(modifier) {
         items(flatten(layers, 0), key = { it.first.id }) { (layer, depth) ->
             Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
                 .background(if (selected == layer.id) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow)

@@ -1,15 +1,22 @@
 package org.prooftray.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -37,7 +44,12 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.prooftray.app.AppLaunch
 import org.prooftray.app.AppTarget
@@ -48,7 +60,7 @@ import org.prooftray.app.domain.PhotoEditTab
 import org.prooftray.app.domain.photoEditSession
 
 internal typealias PhotoEditMenuContent = @Composable (closeMenu: () -> Unit) -> Unit
-internal typealias PhotoEditHeaderContent = @Composable (PhotoEditMenuContent) -> Unit
+internal typealias PhotoEditHeaderContent = @Composable (PhotoEditMenuContent?) -> Unit
 
 /** The retained session owns drafts/history; this dialog owns preview buffers and views. Drafts are never written to disk. */
 @Composable
@@ -127,8 +139,18 @@ internal fun PhotoEditScreen(
     val graded = key(asset.uri, reload) { rememberGradedPhoto(sources, draftLook, tab == PhotoEditTab.FRAME || sources.raw) }
     val holder = rememberSaveableStateHolder()
     val header: PhotoEditHeaderContent = { extra ->
-        PhotoEditHeader(asset.name, tab, editor, ready && editor?.busy != true, draftFrame != null,
+        val color = tab == PhotoEditTab.COLOR
+        val frameEditor = editor?.takeIf { !color && !it.busy }
+        val edited = buildSet {
+            if (!draftLook.isIdentity) add(PhotoEditTab.COLOR)
+            if (draftFrame != null) add(PhotoEditTab.FRAME)
+        }
+        PhotoEditHeader(tab, edited, ready && editor?.busy != true, draftFrame != null && editor?.busy != true,
+            canUndo = if (color) session.canUndoColor else frameEditor?.canUndo == true,
+            canRedo = if (color) session.canRedoColor else frameEditor?.canRedo == true,
             onClose = ::close, onTab = ::switchTo,
+            onUndo = { if (color) session.undoColor() else frameEditor?.undo() },
+            onRedo = { if (color) session.redoColor() else frameEditor?.redo() },
             onExport = { session.endColorGesture(); editor?.endGesture(); exporting = true },
             onResetLook = { session.endColorGesture(); session.changeLook(ColorLookSettings()); draftLookKey = null },
             onClearFrame = { editor?.clear(); draftFrame = null }, extraMenu = extra)
@@ -150,22 +172,15 @@ internal fun PhotoEditScreen(
                             awaitingImport = state.colorImportRevision; actions.onImportColor()
                         },
                             photos = sources, graded = graded, allowLog = allowLog,
-                            canUndo = session.canUndoColor, canRedo = session.canRedoColor,
-                            onUndo = session::undoColor, onRedo = session::redoColor,
                             onGesture = { if (it) session.beginColorGesture() else session.endColorGesture() },
-                            onReady = { ready = it }, onRetry = { reload++; ready = false },
-                            header = header, status = {
-                                EditStatus("边框 · " + (draftFrame?.name ?: "无")) { switchTo(PhotoEditTab.FRAME) }
-                            }, pager = pager)
+                            onReady = { ready = it }, onRetry = { reload++; ready = false }, header = header, pager = pager)
                         else if (editor != null) FrameEditorScreen(asset, graded, metadataOverride ?: sources.values, editor, state, actions,
                             operationScope = frameScope, snackbar = frameSnackbar,
                             onMetadataChanged = { metadataOverride = it },
                             onReady = { ready = it && graded.renderedLook == draftLook }, onRetry = { reload++; ready = false },
-                            header = header, status = {
-                                EditStatus("调色 · " + if (draftLook.isIdentity) "原图" else draftLook.name) { switchTo(PhotoEditTab.COLOR) }
-                            }, pager = pager)
+                            header = header, pager = pager)
                         else {
-                            header { _ -> }
+                            header(null)
                             FrameEditorLoadError(frameState.exceptionOrNull()?.message ?: "无法读取边框模板",
                                 onRetry = session::retryFrame, onDismiss = { switchTo(PhotoEditTab.COLOR) })
                         }
@@ -197,47 +212,52 @@ internal fun PhotoEditScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PhotoEditHeader(
-    name: String, tab: PhotoEditTab, editor: FrameEditorState?, ready: Boolean, hasFrame: Boolean,
-    onClose: () -> Unit, onTab: (PhotoEditTab) -> Unit, onExport: () -> Unit, onResetLook: () -> Unit, onClearFrame: () -> Unit,
-    extraMenu: PhotoEditMenuContent
+    tab: PhotoEditTab, edited: Set<PhotoEditTab>, ready: Boolean, canClearFrame: Boolean, canUndo: Boolean, canRedo: Boolean,
+    onClose: () -> Unit, onTab: (PhotoEditTab) -> Unit, onUndo: () -> Unit, onRedo: () -> Unit, onExport: () -> Unit,
+    onResetLook: () -> Unit, onClearFrame: () -> Unit, extraMenu: PhotoEditMenuContent?
 ) {
     var menu by remember { mutableStateOf(false) }
-    Column {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { AppIcon(AppGlyph.CLOSE, "关闭编辑") }
-            Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-            Button(onClick = onExport, enabled = ready) { Text("导出") }
-            Box {
-                IconButton(onClick = { menu = true }) { AppIcon(AppGlyph.MORE, "编辑选项") }
-                DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("还原调色") }, onClick = { menu = false; onResetLook() })
-                    DropdownMenuItem(text = { Text("移除边框") }, enabled = hasFrame && editor?.busy != true,
-                        onClick = { menu = false; onClearFrame() })
-                    if (tab == PhotoEditTab.FRAME && editor != null) { HorizontalDivider(); extraMenu { menu = false } }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onClose) { AppIcon(AppGlyph.CLOSE, "关闭编辑") }
+        SingleChoiceSegmentedButtonRow(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+            PhotoEditTab.entries.forEachIndexed { index, item ->
+                SegmentedButton(selected = tab == item, onClick = { onTab(item) }, shape = SegmentedButtonDefaults.itemShape(index, 2),
+                    icon = {}) {
+                    Box {
+                        Text(item.label, maxLines = 1)
+                        if (item in edited) Box(Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-1).dp).size(6.dp)
+                            .background(MaterialTheme.colorScheme.primary, CircleShape).semantics { contentDescription = "已修改" })
+                    }
                 }
             }
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            SingleChoiceSegmentedButtonRow(Modifier.weight(1f)) {
-                PhotoEditTab.entries.forEachIndexed { index, item ->
-                    SegmentedButton(selected = tab == item, onClick = { onTab(item) },
-                        shape = SegmentedButtonDefaults.itemShape(index, 2)) { Text(item.label) }
-                }
-            }
-            if (tab == PhotoEditTab.FRAME && editor != null) {
-                IconButton(onClick = editor::undo, enabled = editor.canUndo && !editor.busy) { AppIcon(AppGlyph.UNDO, "撤销") }
-                IconButton(onClick = editor::redo, enabled = editor.canRedo && !editor.busy) { AppIcon(AppGlyph.REDO, "重做") }
+        IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(40.dp)) { AppIcon(AppGlyph.UNDO, "撤销") }
+        IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(40.dp)) { AppIcon(AppGlyph.REDO, "重做") }
+        Button(onClick = onExport, enabled = ready, contentPadding = PaddingValues(horizontal = 16.dp)) { Text("导出") }
+        Box {
+            IconButton(onClick = { menu = true }, modifier = Modifier.size(40.dp)) { AppIcon(AppGlyph.MORE, "编辑选项") }
+            DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("还原调色") }, onClick = { menu = false; onResetLook() })
+                DropdownMenuItem(text = { Text("移除边框") }, enabled = canClearFrame, onClick = { menu = false; onClearFrame() })
+                extraMenu?.let { HorizontalDivider(); it { menu = false } }
             }
         }
     }
 }
 
 @Composable
-private fun EditStatus(text: String, onClick: () -> Unit) {
-    TextButton(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
-        Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
-        AppIcon(AppGlyph.FORWARD)
+internal fun EditPhotoLabel(name: String, detail: String?, modifier: Modifier = Modifier) {
+    Row(modifier.widthIn(max = 240.dp).clip(MaterialTheme.shapes.small).background(Color.Black.copy(alpha = .55f))
+        .padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(name, Modifier.weight(1f, fill = false), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelSmall)
+        detail?.let { Text(" · $it", color = Color.White.copy(alpha = .75f), maxLines = 1, style = MaterialTheme.typography.labelSmall) }
     }
+}
+
+internal fun editPanelMaxHeight(width: Dp, height: Dp, photoAspect: Float? = null): Dp {
+    val preview = minOf(height * 0.45f, photoAspect?.let { width * it } ?: height).coerceAtLeast(height * 0.3f)
+    return height - preview
 }
 
 @Composable

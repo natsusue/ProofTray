@@ -4,7 +4,9 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -12,11 +14,14 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -29,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -43,6 +49,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 
@@ -55,18 +62,33 @@ internal val hslSwatches = listOf(ColorBandSwatch("红", 0f), ColorBandSwatch("�
     ColorBandSwatch("紫", 270f), ColorBandSwatch("洋红", 300f))
 
 @Composable
-internal fun ColorToolTabs(selected: Int, onSelect: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).selectableGroup()) {
-        listOf("LUT", "基础", "曲线", "HSL", "颜色分级").forEachIndexed { index, label ->
-            val active = index == selected
-            Column(Modifier.weight(1f).height(48.dp).selectable(active, role = Role.Tab, onClick = { onSelect(index) }),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
-                Text(label, Modifier.padding(top = 10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.labelLarge, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
-                Box(Modifier.size(24.dp, 3.dp).clip(CircleShape)
-                    .background(if (active) MaterialTheme.colorScheme.onSurface else Color.Transparent))
+internal fun EditToolTabs(labels: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    Column {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).selectableGroup()) {
+            labels.forEachIndexed { index, label ->
+                val active = index == selected
+                Column(Modifier.weight(1f).height(48.dp).selectable(active, role = Role.Tab, onClick = { onSelect(index) }),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceBetween) {
+                    Text(label, Modifier.padding(top = 10.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelLarge, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                    Box(Modifier.size(24.dp, 3.dp).clip(CircleShape)
+                        .background(if (active) MaterialTheme.colorScheme.onSurface else Color.Transparent))
+                }
             }
+        }
+    }
+}
+
+@Composable
+internal fun EditToolPane(modifier: Modifier, pinned: @Composable ColumnScope.() -> Unit = {}, content: @Composable ColumnScope.(DpSize) -> Unit) {
+    Column(modifier) {
+        pinned()
+        BoxWithConstraints(Modifier.weight(1f, fill = false)) {
+            val viewport = DpSize(maxWidth, maxHeight)
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) { content(viewport) }
         }
     }
 }
@@ -124,31 +146,34 @@ internal fun HslBandSelector(selected: Int, modified: List<Boolean>, onSelect: (
 @Composable
 internal fun EditorSlider(
     label: String, value: Float, range: ClosedFloatingPointRange<Float>, display: String,
-    onReset: (() -> Unit)?, onInfo: (() -> Unit)? = null, trackColors: List<Color>? = null, neutral: Float? = null, onChange: (Float) -> Unit
+    onReset: (() -> Unit)?, onInfo: (() -> Unit)? = null, trackColors: List<Color>? = null, neutral: Float? = null,
+    enabled: Boolean = true, onChange: (Float) -> Unit
 ) {
     val gesture = LocalColorGesture.current
     var dragging by remember { mutableStateOf(false) }
     DisposableEffect(Unit) { onDispose { if (dragging) gesture(false) } }
     val scheme = MaterialTheme.colorScheme
     val anchor = neutral ?: 0f.takeIf { range.start < 0 && range.endInclusive > 0 }
-    Column(Modifier.padding(horizontal = 20.dp)) {
-        Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+    Column(Modifier.padding(horizontal = 20.dp).alpha(if (enabled) 1f else .38f)) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 28.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
-            if (onInfo != null) IconButton(onClick = onInfo, modifier = Modifier.size(32.dp)) { AppIcon(AppGlyph.INFO, "曝光参考说明") }
+            if (onInfo != null) IconButton(onClick = onInfo, modifier = Modifier.size(28.dp)) {
+                AppIcon(AppGlyph.INFO, "曝光参考说明", Modifier.size(20.dp))
+            }
             Text(display, Modifier.widthIn(min = 48.dp).clip(RoundedCornerShape(6.dp)).background(scheme.surfaceContainerHigh)
-                .padding(horizontal = 8.dp, vertical = 3.dp), textAlign = TextAlign.Center,
+                .padding(horizontal = 8.dp, vertical = 2.dp), textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium)
-            IconButton(onClick = { onReset?.invoke() }, enabled = onReset != null, modifier = Modifier.size(32.dp)) {
-                AppIcon(AppGlyph.REFRESH, "$label 复位", Modifier.size(17.dp))
+            IconButton(onClick = { onReset?.invoke() }, enabled = enabled && onReset != null, modifier = Modifier.size(28.dp)) {
+                AppIcon(AppGlyph.REFRESH, "$label 复位", Modifier.size(16.dp))
             }
         }
         Slider(value = value, onValueChange = {
             dragging = true
             gesture(true)
             onChange(it)
-        }, onValueChangeFinished = { dragging = false; gesture(false) }, valueRange = range,
-            modifier = Modifier.fillMaxWidth().height(40.dp).semantics { contentDescription = label; stateDescription = display },
+        }, onValueChangeFinished = { dragging = false; gesture(false) }, valueRange = range, enabled = enabled,
+            modifier = Modifier.fillMaxWidth().height(32.dp).semantics { contentDescription = label; stateDescription = display },
             thumb = {
                 Canvas(Modifier.size(20.dp)) {
                     drawCircle(scheme.onSurface, size.minDimension / 2)
