@@ -5,7 +5,6 @@ import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
 import android.util.Log
-import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -20,12 +19,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.data.bestPreviewFile
 import org.prooftray.app.data.orientationTag
+import org.prooftray.app.data.readCaptureExif
+import org.prooftray.app.data.readImageExif
 import org.prooftray.app.data.sourceGeometry
+import org.prooftray.app.data.withCaptureExif
 import org.prooftray.app.domain.PreviewDimensions
+import org.prooftray.app.domain.photoMediaFormat
 
 /** Visible items own request leases. Scrolling away cancels queued work; an active PTP transaction is allowed to finish. */
 internal class CameraPreviewCache(
@@ -34,7 +36,8 @@ internal class CameraPreviewCache(
 ) {
     private class Request(val assetId: String, var observers: Int = 1, var started: Boolean = false, var job: Job? = null)
 
-    private val directory = File(context.cacheDir, "camera-previews-v2")
+    private val appContext = context.applicationContext
+    private val directory = File(appContext.cacheDir, "camera-previews-v2")
     private val lock = Any()
     private val requests = mutableMapOf<String, Request>()
     private val completed = linkedSetOf<String>()
@@ -99,19 +102,24 @@ internal class CameraPreviewCache(
         currentCoroutineContext().ensureActive()
         if (session()?.generation != connection.generation) return
         val best = cachedPreview(photo.asset.id) ?: return
-        val uri = Uri.fromFile(best.first).toString()
+        val source = Uri.fromFile(best.first)
+        val uri = source.toString()
         val revision = "${best.first.length()}:${best.first.lastModified()}"
         Log.i("ProofTray.Preview", "cache detail=$detailed size=${best.second.width}x${best.second.height}" +
             " sufficient=${best.second.sufficient(detailed)}")
-        val exif = runCatching { best.first.inputStream().use { ExifInterface(it) } }.getOrNull()
+        val exif = readImageExif(appContext, source)
+        val capture = readCaptureExif(appContext, source, photoMediaFormat(best.first.name)) { exif }
         var asset = if (connection.link.make == CameraMake.NIKON) repository.recoverSourceOrientation(photo.asset) else photo.asset
         val previewTag = exif?.orientationTag()
         if (connection.link.make == CameraMake.NIKON && asset.sourceOrientation == null && (previewTag ?: 0) !in 2..4) {
             val header = operations.withLock {
                 if (session()?.generation == connection.generation) connection.link.nikonPhotoHeader(photo) else null
             }
-            val original = header?.sourceGeometry(asset.format)
-            if (original != null) asset = original.applyTo(asset)
+            if (header != null) {
+                val originalExif = readImageExif(header)
+                asset = asset.withCaptureExif(originalExif)
+                header.sourceGeometry(asset.format, originalExif)?.let { asset = it.applyTo(asset) }
+            }
         }
         if (asset.sourceOrientation == null && previewTag != null && previewTag >= 5) {
             val width = asset.width
@@ -122,20 +130,8 @@ internal class CameraPreviewCache(
         }
         currentCoroutineContext().ensureActive()
         if (session()?.generation != connection.generation) return
-        val updated = withPreviewMetadata(asset, exif).copy(uri = uri, previewUri = uri, previewRevision = revision)
+        val updated = asset.withCaptureExif(capture).copy(uri = uri, previewUri = uri, previewRevision = revision)
         if (photo.asset != updated) publish(photo.copy(asset = updated))
-    }
-
-    private fun withPreviewMetadata(asset: PhotoAsset, exif: ExifInterface?): PhotoAsset {
-        if (exif == null) return asset
-        fun number(tag: String) = exif.getAttributeDouble(tag, Double.NaN).takeIf { it.isFinite() && it > 0 }
-        return asset.copy(
-            lens = asset.lens.ifBlank { exif.getAttribute(ExifInterface.TAG_LENS_MODEL)?.trim().orEmpty() },
-            iso = asset.iso ?: exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 0).takeIf { it > 0 },
-            aperture = asset.aperture ?: number(ExifInterface.TAG_F_NUMBER),
-            exposureSeconds = asset.exposureSeconds ?: number(ExifInterface.TAG_EXPOSURE_TIME),
-            focalLengthMm = asset.focalLengthMm ?: number(ExifInterface.TAG_FOCAL_LENGTH)
-        )
     }
 
     fun stop() { synchronized(lock) { requests.values.forEach { it.job?.cancel() } } }

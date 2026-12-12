@@ -111,6 +111,21 @@ extern "C" JNIEXPORT jintArray JNICALL Java_org_prooftray_app_data_NativeHeif_pr
   });
 }
 
+extern "C" JNIEXPORT jbyteArray JNICALL Java_org_prooftray_app_data_NativeHeif_readExif(JNIEnv* env, jobject, jint fd) {
+  try {
+    const MappedImage input(fd);
+    const auto exif = prooftray::ReadHeifExif(input.bytes());
+    return exif.empty() ? nullptr : prooftray::jni::ByteArray(env, exif);
+  } catch (const std::bad_alloc&) {
+    prooftray::jni::ThrowJava(env, "java/lang/OutOfMemoryError", "Not enough memory to read HEIF metadata");
+  } catch (const std::exception&) {
+    return nullptr;
+  } catch (...) {
+    prooftray::jni::ThrowJava(env, "java/lang/IllegalStateException", "Unexpected HEIF metadata failure");
+  }
+  return nullptr;
+}
+
 extern "C" JNIEXPORT void JNICALL Java_org_prooftray_app_data_NativeHeif_decodeFile(JNIEnv* env, jobject, jint fd, jobject bitmap,
                                                                                    jboolean allow_thumbnail) {
   try {

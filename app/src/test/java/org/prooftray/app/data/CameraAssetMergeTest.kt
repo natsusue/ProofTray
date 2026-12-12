@@ -44,6 +44,15 @@ class CameraAssetMergeTest {
         assertEquals(local.copy(sourceOrientation = 8), merged)
     }
 
+    @Test fun previewAndOriginalKeepComplementaryExifInEitherArrivalOrder() {
+        val heif = remote.copy(name = "DSC_0001.HIF", format = MediaFormat.HEIF)
+        val preview = heif.copy(iso = 400, lens = "24-70mm")
+        val original = heif.copy(uri = "content:original", downloadState = DownloadState.DOWNLOADED, iso = 800, aperture = 4.0)
+        val expected = original.copy(lens = preview.lens)
+        assertEquals(expected, mergeCameraAsset(preview, original, false))
+        assertEquals(expected, mergeCameraPreview(original, preview))
+    }
+
     @Test fun queuedMarkersSurviveBrowsingUnlessExplicitlyReset() {
         val queued = marked.copy(downloadState = DownloadState.QUEUED, hiddenFromLibrary = true)
         for (reset in listOf(false, true)) {

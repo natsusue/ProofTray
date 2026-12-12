@@ -68,8 +68,8 @@ internal fun ExifInterface.sourceGeometry(): SourceOrientation? {
         else SourceOrientation(tag, positive(ExifInterface.TAG_IMAGE_WIDTH), positive(ExifInterface.TAG_IMAGE_LENGTH))
 }
 
-internal fun ByteArray.sourceGeometry(format: MediaFormat): SourceOrientation? {
-    val geometry = runCatching { ExifInterface(inputStream()).sourceGeometry() }.getOrNull() ?: return null
+internal fun ByteArray.sourceGeometry(format: MediaFormat, exif: ExifInterface? = readImageExif(this)): SourceOrientation? {
+    val geometry = exif?.sourceGeometry() ?: return null
     if (format != MediaFormat.JPEG) return geometry
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(this, 0, size, bounds)

@@ -11,6 +11,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import org.prooftray.app.data.readCaptureExif
 import org.prooftray.app.domain.PhotoAsset
 
 internal object FrameMetadataReader {
@@ -20,9 +21,7 @@ internal object FrameMetadataReader {
             context.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             MediaStore.setRequireOriginal(uri)
         } else uri
-        fun exif(source: Uri): ExifInterface? = try { context.contentResolver.openInputStream(source)?.use { ExifInterface(it) } }
-            catch (_: Exception) { null }
-        val exif = exif(original) ?: if (original != uri) exif(uri) else null
+        val exif = readCaptureExif(context, original, asset.format) ?: if (original != uri) readCaptureExif(context, uri, asset.format) else null
         fun tag(key: String): String = exif?.getAttribute(key)?.trim().orEmpty()
         fun number(key: String, fallback: Double?): String {
             val value = exif?.getAttributeDouble(key, Double.NaN)?.takeIf { it.isFinite() && it > 0 } ?: fallback

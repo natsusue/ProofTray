@@ -14,6 +14,7 @@ import org.prooftray.app.domain.ExportFormat
 import org.prooftray.app.domain.ExportTask
 import org.prooftray.app.domain.ColorLookSettings
 import org.prooftray.app.domain.MediaFormat
+import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.supportsRendering
 import org.prooftray.app.domain.validateLogExport
 import org.prooftray.app.frame.FrameCodec
@@ -179,17 +180,22 @@ internal class PhotoExportWriter(context: Context) {
         work.ensureActive()
         work.phase = "保存基础 EXIF"
         work.report(0.99f, "正在保存 EXIF 并完成导出")
-        val preserved = preserveExif(Uri.parse(task.asset.uri), output, width, height)
+        val preserved = preserveExif(task.asset, output, width, height)
         return "已导出 $width × $height，sRGB" + (look?.let { " · ${it.name}" } ?: "") +
             (frame?.let { " · " + it.template.name } ?: "") + if (preserved) "；已保留基础 EXIF" else "；未能保留 EXIF"
     }
 
-    private fun preserveExif(source: Uri, output: Uri, width: Int, height: Int): Boolean {
-        val original = try { resolver.openInputStream(source)?.use { ExifInterface(it) } } catch (_: Exception) { null } ?: return false
+    private fun preserveExif(source: PhotoAsset, output: Uri, width: Int, height: Int): Boolean {
+        val original = readCaptureExif(appContext, Uri.parse(source.uri), source.format) ?: return false
         val descriptor = try { resolver.openFileDescriptor(output, "rw") } catch (_: Exception) { null } ?: return false
+        var preserved = false
         descriptor.use {
             val exif = ExifInterface(it.fileDescriptor)
-            for (tag in EXIF_TAGS) original.getAttribute(tag)?.let { value -> exif.setAttribute(tag, value) }
+            for (tag in basicExifTags) {
+                val value = original.getAttribute(tag)?.takeIf(String::isNotBlank) ?: continue
+                exif.setAttribute(tag, value)
+                preserved = true
+            }
             exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
             exif.setAttribute(ExifInterface.TAG_IMAGE_WIDTH, width.toString())
             exif.setAttribute(ExifInterface.TAG_IMAGE_LENGTH, height.toString())
@@ -200,17 +206,6 @@ internal class PhotoExportWriter(context: Context) {
             // Once rewriting begins, failures invalidate this new copy and must reach the task's cleanup path.
             exif.saveAttributes()
         }
-        return true
-    }
-
-    private companion object {
-        val EXIF_TAGS = listOf(
-            ExifInterface.TAG_MAKE, ExifInterface.TAG_MODEL, ExifInterface.TAG_LENS_MAKE, ExifInterface.TAG_LENS_MODEL,
-            ExifInterface.TAG_DATETIME, ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_DATETIME_DIGITIZED,
-            ExifInterface.TAG_OFFSET_TIME, ExifInterface.TAG_OFFSET_TIME_ORIGINAL, ExifInterface.TAG_OFFSET_TIME_DIGITIZED,
-            ExifInterface.TAG_SUBSEC_TIME, ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_SUBSEC_TIME_DIGITIZED,
-            ExifInterface.TAG_F_NUMBER, ExifInterface.TAG_EXPOSURE_TIME, ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
-            ExifInterface.TAG_FOCAL_LENGTH, ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, ExifInterface.TAG_ARTIST, ExifInterface.TAG_COPYRIGHT
-        )
+        return preserved
     }
 }

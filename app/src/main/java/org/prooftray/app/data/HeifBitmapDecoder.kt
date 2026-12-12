@@ -22,6 +22,7 @@ internal object NativeHeif {
 
     external fun probeBytes(bytes: ByteArray): IntArray?
     external fun probeFile(fd: Int): IntArray?
+    external fun readExif(fd: Int): ByteArray?
     external fun decodeFile(fd: Int, bitmap: Bitmap, allowThumbnail: Boolean)
 }
 

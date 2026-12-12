@@ -537,6 +537,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun setViewerOrder(ids: List<String>) = mutableState.update { it.copy(viewerIds = ids) }
     fun setViewerAutoAdvance(enabled: Boolean) = preferences.update { it.copy(viewerAutoAdvance = enabled) }
 
+    fun refreshCaptureMetadata(photo: PhotoAsset) {
+        viewModelScope.launch {
+            try {
+                if (repository.refreshCaptureMetadata(photo)) reloadAssets()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { Log.w("ProofTray.Catalog", "Unable to refresh photo metadata", error) }
+        }
+    }
+
     fun setEditor(editor: PhotoEditorState?) = mutableState.update { it.copy(editor = editor) }
     fun setTagEditIds(ids: Set<String>?) = mutableState.update { it.copy(tagEditIds = ids?.toSet()) }
     fun setDeleteIds(ids: Set<String>?) = mutableState.update { it.copy(deleteIds = ids?.toSet()) }

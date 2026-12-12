@@ -8,11 +8,6 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
-import java.time.LocalDateTime
-import java.time.ZoneId
-import java.time.ZoneOffset
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -87,6 +82,26 @@ class PhotoRepository private constructor(context: Context) {
         mutex.withLock { database.updateSourceGeometry(source) }
     }
 
+    internal suspend fun refreshCaptureMetadata(photo: PhotoAsset): Boolean = withContext(Dispatchers.IO) {
+        val uri = Uri.parse(photo.uri)
+        val cached = photo.uri == photo.previewUri && uri.scheme == "file"
+        if (!cached && (photo.downloadState != DownloadState.DOWNLOADED || uri.scheme != "content")) return@withContext false
+        // Older rows can have metadataComplete set even when the reader found only dimensions.
+        if (photo.camera.isNotBlank() && photo.lens.isNotBlank() && photo.capturedAtMillis != null && photo.iso != null &&
+            photo.aperture != null && photo.exposureSeconds != null && photo.focalLengthMm != null) return@withContext false
+        val format = if (cached) photoMediaFormat(uri.lastPathSegment.orEmpty()) else photo.format
+        val exif = readCaptureExif(appContext, uri, format) ?: return@withContext false
+        mutex.withLock {
+            val current = database.assetForId(photo.id) ?: return@withLock false
+            if (current.uri != photo.uri || current.format != photo.format || current.downloadState != photo.downloadState) return@withLock false
+            if (cached && (current.previewUri != photo.previewUri || current.previewRevision != photo.previewRevision)) return@withLock false
+            val updated = current.withCaptureExif(exif)
+            if (updated == current) return@withLock false
+            database.updateAssetPayload(updated, database.writableDatabase)
+            true
+        }
+    }
+
     suspend fun rememberExport(sourceId: String, uri: Uri, sourceSnapshot: PhotoAsset? = null) = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (database.assetForUri(uri.toString()) != null) return@withLock
@@ -99,8 +114,8 @@ class PhotoRepository private constructor(context: Context) {
     }
 
     suspend fun readCameraDownload(asset: PhotoAsset, uri: Uri): PhotoAsset = withContext(Dispatchers.IO) {
-        val parsed = readAsset(uri)
-        previews.recover(parsed.copy(id = asset.id, sourceId = asset.sourceId, folder = asset.folder, camera = parsed.camera.ifBlank { asset.camera },
+        val parsed = readAsset(uri).withMissingCaptureFrom(asset)
+        previews.recover(parsed.copy(id = asset.id, sourceId = asset.sourceId, folder = asset.folder,
             capturedAtMillis = asset.capturedAtMillis ?: parsed.capturedAtMillis, downloadState = DownloadState.DOWNLOADED,
             cameraFileKey = asset.cameraFileKey, inImportList = asset.inImportList, previewUri = asset.previewUri,
             previewRevision = asset.previewRevision,
@@ -364,11 +379,8 @@ class PhotoRepository private constructor(context: Context) {
         require(format != MediaFormat.OTHER) { "尚不支持此文件格式：$name" }
         // Verify access even when the metadata decoder does not recognize this RAW format.
         resolver.openInputStream(uri)?.use { check(it.read() != -1) { "文件为空" } } ?: error("无法打开文件")
-        val exif = try {
-            resolver.openInputStream(uri)?.use { ExifInterface(it) }
-        } catch (_: Exception) {
-            null
-        }
+        // HEIF can store display geometry in container properties independently of the camera's Exif item.
+        val exif = readImageExif(appContext, uri)
         var width = exif?.positiveInt(ExifInterface.TAG_PIXEL_X_DIMENSION) ?: exif?.positiveInt(ExifInterface.TAG_IMAGE_WIDTH)
         var height = exif?.positiveInt(ExifInterface.TAG_PIXEL_Y_DIMENSION) ?: exif?.positiveInt(ExifInterface.TAG_IMAGE_LENGTH)
         if ((width == null || height == null) && format != MediaFormat.RAW) {
@@ -388,23 +400,12 @@ class PhotoRepository private constructor(context: Context) {
             val display = try { HeifBitmapDecoder.probe(appContext, uri)?.dimensions } catch (_: Exception) { null }
             if (display != null) { width = display.width; height = display.height }
         }
-        val make = exif?.getAttribute(ExifInterface.TAG_MAKE)?.trim().orEmpty()
-        val model = exif?.getAttribute(ExifInterface.TAG_MODEL)?.trim().orEmpty()
-        val camera = when {
-            model.startsWith(make, ignoreCase = true) -> model
-            else -> listOf(make, model).filter(String::isNotBlank).joinToString(" ")
-        }
         val sourceId = "document:${uri.authority.orEmpty()}"
         val folder = documentFolder(uri)
         return PhotoAsset(
             id = UUID.randomUUID().toString(), uri = uri.toString(), name = name, format = format, sizeBytes = size,
-            capturedAtMillis = exif?.captureTime(), width = width, height = height, sourceOrientation = orientation, camera = camera,
-            lens = exif?.getAttribute(ExifInterface.TAG_LENS_MODEL)?.trim().orEmpty(),
-            iso = exif?.positiveInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY), aperture = exif?.positiveDouble(ExifInterface.TAG_F_NUMBER),
-            exposureSeconds = exif?.positiveDouble(ExifInterface.TAG_EXPOSURE_TIME),
-            focalLengthMm = exif?.positiveDouble(ExifInterface.TAG_FOCAL_LENGTH),
-            sourceId = sourceId, folder = folder, metadataComplete = exif != null
-        )
+            width = width, height = height, sourceOrientation = orientation, sourceId = sourceId, folder = folder
+        ).withCaptureExif(readCaptureExif(appContext, uri, format) { exif })
     }
 
     private fun documentFolder(uri: Uri): String {
@@ -413,21 +414,6 @@ class PhotoRepository private constructor(context: Context) {
         // Opaque IDs such as "image:123" cannot establish a common parent directory.
         val slash = documentId.lastIndexOf('/')
         return if (slash > 0) documentId.substring(0, slash) else ""
-    }
-
-    private fun ExifInterface.positiveInt(tag: String): Int? = getAttributeInt(tag, -1).takeIf { it > 0 }
-    private fun ExifInterface.positiveDouble(tag: String): Double? = getAttributeDouble(tag, Double.NaN).takeIf { it.isFinite() && it > 0 }
-
-    private fun ExifInterface.captureTime(): Long? {
-        val original = getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.trim() ?: return null
-        return runCatching {
-            var date = LocalDateTime.parse(original, DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss", Locale.ROOT))
-            val subseconds = getAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL)?.trim()?.takeWhile(Char::isDigit).orEmpty()
-            if (subseconds.isNotEmpty()) date = date.withNano(subseconds.take(9).padEnd(9, '0').toInt())
-            val offset = getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)?.trim()?.let { runCatching { ZoneOffset.of(it) }.getOrNull() }
-            // EXIF without an offset is a floating camera time; interpret it in the phone's current zone, never use file mtime.
-            if (offset != null) date.toInstant(offset).toEpochMilli() else date.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        }.getOrNull()
     }
 
     companion object {

@@ -100,6 +100,7 @@ data class LibraryActions(
     val onSetPickState: (PickState) -> Unit,
     val onResolveImportedPhoto: suspend (String) -> Boolean,
     val onViewerOrder: (List<String>) -> Unit,
+    val onReadPhotoMetadata: (PhotoAsset) -> Unit,
     val onViewerAutoAdvance: (Boolean) -> Unit,
     val onRatePhoto: (String, Int, () -> Unit) -> Unit,
     val onPickPhoto: (String, PickState, () -> Unit) -> Unit,

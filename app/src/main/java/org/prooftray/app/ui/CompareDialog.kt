@@ -186,7 +186,10 @@ fun PhotoViewer(
                     ZoomablePhoto(asset, page == pager.currentPage, controls, { controls = !controls }, onDismiss) { zoomed = it }
                 }
             }
-            if (info && current != null) PhotoInfoSheet(current) { info = false }
+            if (info && current != null) {
+                LaunchedEffect(current.id, current.uri, current.downloadState, current.previewRevision) { actions.onReadPhotoMetadata(current) }
+                PhotoInfoSheet(current) { info = false }
+            }
             if (controls && current != null) {
                 if (!importing) EditSessionBar(state, actions, canEdit(current)) { tab ->
                     when (tab) {

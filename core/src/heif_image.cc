@@ -20,6 +20,7 @@ namespace {
 
 constexpr uint64_t kMaxPixels = 64'000'000;  // Includes 61 MP camera originals.
 constexpr size_t kMiB = 1024 * 1024;
+constexpr size_t kMaxExifBytes = 8 * kMiB;
 
 template <typename T, auto Release>
 struct HeifDeleter {
@@ -48,7 +49,7 @@ HeifImageSize Size(const heif_image_handle* handle) {
   return {heif_image_handle_get_width(handle), heif_image_handle_get_height(handle)};
 }
 
-Handle OpenPrimary(std::span<const uint8_t> bytes) {
+Handle OpenPrimary(std::span<const uint8_t> bytes, bool metadata_only = false) {
   if (bytes.size() < 12 || bytes.size() > 512 * kMiB) throw std::invalid_argument("Invalid HEIF input size");
   const std::string_view mime = heif_get_file_mime_type(bytes.data(), static_cast<int>(bytes.size()));
   if (std::memcmp(bytes.data() + 4, "ftyp", 4) != 0 || (!mime.empty() && !mime.starts_with("image/hei"))) {
@@ -60,14 +61,15 @@ Handle OpenPrimary(std::span<const uint8_t> bytes) {
   HeifPtr<heif_context, heif_context_free> context(heif_context_alloc());
   if (!context) throw std::bad_alloc();
   auto* limits = heif_context_get_security_limits(context.get());
-  limits->max_image_size_pixels = kMaxPixels;
-  limits->max_memory_block_size = 256 * kMiB;
+  if (!metadata_only) limits->max_image_size_pixels = kMaxPixels;
+  limits->max_memory_block_size = metadata_only ? kMaxExifBytes : 256 * kMiB;
   limits->max_total_memory = 512 * kMiB;
   heif_context_set_max_decoding_threads(context.get(), 0);
   Check(heif_context_read_from_memory_without_copy(context.get(), bytes.data(), bytes.size(), nullptr));
   heif_image_handle* raw = nullptr;
   Check(heif_context_get_primary_image_handle(context.get(), &raw));
   Handle primary(raw);
+  if (metadata_only) return primary;
   if (!SupportedSize(Size(primary.get()))) throw std::invalid_argument("Invalid HEIF primary image size");
   auto item = heif_image_handle_get_item_id(primary.get());
   if (heif_item_get_item_type(context.get(), item) == heif_item_type_grid) {
@@ -416,6 +418,25 @@ void Render(const heif_image_handle* handle, HeifImageSize target, std::span<uin
 }  // namespace
 
 HeifImageSize ProbeHeifImage(std::span<const uint8_t> bytes) { return Size(OpenPrimary(bytes).get()); }
+
+std::vector<uint8_t> ReadHeifExif(std::span<const uint8_t> bytes) {
+  const auto primary = OpenPrimary(bytes, /*metadata_only=*/true);
+  heif_item_id id;
+  if (!heif_image_handle_get_list_of_metadata_block_IDs(primary.get(), "Exif", &id, 1)) return {};
+  const size_t size = heif_image_handle_get_metadata_size(primary.get(), id);
+  if (size < 12 || size > kMaxExifBytes) return {};
+  std::vector<uint8_t> item(size);
+  Check(heif_image_handle_get_metadata(primary.get(), id, item.data()));
+
+  // The big-endian offset counts from the end of the offset field, even for little-endian TIFF.
+  const uint32_t skip = uint32_t{item[0]} << 24 | uint32_t{item[1]} << 16 | uint32_t{item[2]} << 8 | item[3];
+  if (skip > size - 12) return {};
+  const auto tiff = std::span<const uint8_t>(item).subspan(4 + skip);
+  if (std::memcmp(tiff.data(), "II*\0", 4) != 0 && std::memcmp(tiff.data(), "MM\0*", 4) != 0) return {};
+  std::vector<uint8_t> exif{'E', 'x', 'i', 'f', 0, 0};
+  exif.insert(exif.end(), tiff.begin(), tiff.end());
+  return exif;
+}
 
 void DecodeHeifRgba(std::span<const uint8_t> bytes, HeifImageSize target, std::span<uint8_t> rgba, size_t stride, bool allow_thumbnail) {
   auto primary = OpenPrimary(bytes);
