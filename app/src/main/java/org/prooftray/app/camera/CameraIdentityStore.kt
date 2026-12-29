@@ -47,6 +47,14 @@ internal class CameraIdentityStore(context: Context) {
             .putString("station.serial.${endpoint.name}", serial).apply()
     }
 
+    fun sonyWifiRegistered(device: UUID): Boolean =
+        preferences.getString(sonyWifiKey(device), null) == ptpGuid().toString()
+
+    fun setSonyWifiRegistered(device: UUID, registered: Boolean) {
+        // A rejected initiator invalidates only this Wi-Fi registration. Preserve BLE, SSH and the initiator GUID.
+        preferences.edit().putString(sonyWifiKey(device), if (registered) ptpGuid().toString() else "").apply()
+    }
+
     /** The Nikon BLE client identity, or null before the first pairing. */
     fun bleIdentity(): ByteArray? = preferences.getString("bleIdentity", null)?.let { encoded ->
         Base64.decode(encoded, Base64.DEFAULT).also { check(it.size == 8) { "蓝牙身份记录无效" } }

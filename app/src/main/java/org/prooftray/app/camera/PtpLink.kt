@@ -5,32 +5,33 @@ import android.os.Build
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
-import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.UUID
 import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import org.json.JSONObject
-import org.prooftray.app.data.PreviewImageInfo
-import org.prooftray.app.domain.MediaFormat
-import org.prooftray.app.domain.DownloadVariant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import org.prooftray.app.data.PreviewImageInfo
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
 
 /** Android-bound sockets; wire request construction and datasets are handled by the C++ codec. */
 internal class PtpLink(
     network: Network?, private val host: String, private val port: Int, private val onDisconnected: (Throwable) -> Unit = {},
     private val sonyAccess: SonyAccess? = null, private val expectedMake: CameraMake = CameraMake.OTHER, private val mode: CameraMode = CameraMode.AP,
-    private val initialSonyInfo: SonyDescription? = null, private val ownsSonyHotspot: Boolean = false,
+    initialSonyInfo: SonyDescription? = null, private val ownsSonyHotspot: Boolean = false,
     private val initialSelection: Boolean = false, private val diagnostic: (String) -> Unit = {}
 ) : Closeable {
     private val lock = Any()
@@ -42,15 +43,18 @@ internal class PtpLink(
     @Volatile private var timeoutFailure: PtpTimeout? = null
     @Volatile private var openingSony = false
     @Volatile private var connectionLimit: IOException? = null
-    private val transport = PtpTransport(network, host, port, sonyAccess, expectedMake)
+    private val transport: PtpTransport = if (expectedMake == CameraMake.SONY || sonyAccess != null) {
+        SonyTransport(network, host, port, sonyAccess)
+    } else DirectPtpTransport(network, host, port, expectedMake)
     @Volatile var make = CameraMake.OTHER
         private set
     @Volatile var connected = false
         private set
+    @Volatile private var finishing = false
+    private val isSony get() = make == CameraMake.SONY || expectedMake == CameraMake.SONY
+    private val isNikon get() = make == CameraMake.NIKON || expectedMake == CameraMake.NIKON
     private var transaction = 0L
     private lateinit var command: PtpPipe
-    private val input get() = command.input
-    private val output get() = command.output
     @Volatile private var eventPipe: PtpPipe? = null
     private var eventConnection: Long? = null
     private val sonyProbe = SonyCommandProbe({ sendEventPacket(13) }, ::closeWithCause)
@@ -60,26 +64,21 @@ internal class PtpLink(
     @Volatile private var queryFailures = 0
     @Volatile var captureObjectEvents = false
     val catalogDegraded: Boolean get() = make == CameraMake.NIKON && eventSocketLost && (eventQuery == null || queryFailures >= 3)
-    private val nikonEvents = NikonSessionEvents(lock, { sendEventPacket(13) }, ::closeWithCause) { error ->
-        if (closed.count != 0L) {
-            eventSocketLost = true
-            trace.events = "已关闭，保留命令通道"
-            refreshCatalog()
-            Log.w("ProofTray.Camera", "Nikon event socket ended, data connection retained", error)
-            diagnostic("尼康事件通道已关闭，继续通过命令通道传图")
-            runCatching { eventPipe?.input?.close() }
-        }
-    }
+    private val nikonEvents = NikonSessionEvents(lock, { sendEventPacket(13) }, ::closeWithCause, ::retireNikonEvents)
     lateinit var device: JSONObject
         private set
     @Volatile private var operations = emptySet<Int>()
     private var sonyContents: SonyContentsCatalog? = null
     private var sonyMtp: SonyMtpCatalog? = null
     private var multipleStorages = false
-    private val sonySession = SonyImportSession(lock, closed, ::sonyRequest, ::readDevice, ::storageChanged, ::close, diagnostic)
+    private var sonyInfo = initialSonyInfo
+    private var sonyInitiator: UUID? = null
+    private var sonyResponder: UUID? = null
+    @Volatile private var retiringEvents: PtpPipe? = null
+    @Volatile private var sonySession = newSonySession()
     private val selection = SonySelectionSession(lock, ::sendSonyControl, { code, params -> sonyRequest(code, params).data },
-        refresh = sonySession::recheckProperties)
-    private val virtual = SonyVirtualMedia(lock, sonySession, selection) { NativePtp.handles(data(0x1004)) }
+        refresh = { sonySession.recheckProperties() })
+    @Volatile private var virtual = newVirtualMedia()
     val virtualSelection: Boolean get() = sonySession.legacyTransfer && sonyMtp != null
     val sonySignals get() = selection.events
     private var selectedOriginal: Long? = null
@@ -95,68 +94,112 @@ internal class PtpLink(
     val nikonStation: Boolean get() = make == CameraMake.NIKON && mode == CameraMode.STA
     val nikonWmu: Boolean get() = make == CameraMake.NIKON && mode == CameraMode.AP && supportsNikonWmu(operations)
 
-    fun connect(identity: UUID) = synchronized(lock) {
+    @Volatile private var awaitingRegistration = false
+
+    private fun newSonySession() = SonyImportSession(lock, closed, ::sonyRequest, ::readDevice, ::storageChanged,
+        { closeWithCause(PtpTimeout("索尼机身切换传输模式超时")) }, diagnostic)
+
+    private fun newVirtualMedia() = SonyVirtualMedia(lock, sonySession, selection) { NativePtp.handles(data(0x1004)) }
+
+    suspend fun connect(identity: UUID, authorizeSony: suspend (SonyDescription) -> Unit = {
+        check(it.pairingRequired != true) { "索尼机身要求 Wi-Fi 配对" }
+    }) {
         require(port in 1..65535 && host.isNotBlank()) { "相机地址或端口无效" }
         try {
-            command = transport.open()
-            val guid = ptpClientGuid(identity, expectedMake)
-            val clientName = when (expectedMake) {
-                CameraMake.SONY -> Build.MODEL.orEmpty().take(39).ifBlank { "Android Device" }
-                CameraMake.NIKON -> "Android Device"
-                CameraMake.OTHER -> "ProofTray"
-            }
-            val (type, body) = handshake(command, NativePtp.initialize(guid, clientName))
-            if (type == 5) {
-                val reason = body.uint(0)
-                diagnostic("PTP/IP InitFail 0x${reason.toString(16)}")
-                if (expectedMake == CameraMake.SONY && reason == 2L) throw sonyConnectionLimit()
-                throw IOException("机身拒绝了连接，请检查相机的连接模式和确认提示")
-            }
-            check(type == 2 && body.size >= 24) { "PTP/IP 初始化响应无效" }
-            val connection = body.uint(0)
-            eventConnection = connection
-            val events = transport.open(event = true)
-            val (eventType, eventBody) = handshake(events, packet(3, uintBytes(connection)))
-            if (eventType == 5) {
-                diagnostic("PTP/IP 事件通道 InitFail 0x${eventBody.uint(0).toString(16)}")
-                throw IOException("机身拒绝建立传图事件通道，请查看机身连接提示")
-            }
-            check(eventType == 4) { "PTP/IP 事件通道未被相机接受" }
-            events.setReadTimeoutMillis(0)
-            listenToEvents(events)
-            if (expectedMake == CameraMake.NIKON) nikonEvents.start()
-            if (expectedMake != CameraMake.SONY) {
-                try { readDevice() } catch (error: PtpResponseException) {
-                    if (error.response != 0x2003) throw error
+            if (transport is SonyTransport) {
+                sonyInfo?.let { known ->
+                    val info = transport.imagingViaSsh(known)
+                    authorizeSony(info)
+                    sonyInfo = info
                 }
             }
-            if (expectedMake == CameraMake.SONY || make == CameraMake.SONY) {
-                openSonyImport()
-            } else {
-                val nikon = make == CameraMake.NIKON || expectedMake == CameraMake.NIKON
-                val sessionId = if (nikon) 1L else SecureRandom().nextInt(Int.MAX_VALUE).toLong() + 1
-                transact(0x1002, longArrayOf(sessionId), false, null, 0)
-                transaction = 1
-                if (make != CameraMake.NIKON) readDevice()
-                check(make != CameraMake.SONY) { "请从相机页选择这台索尼机身，重新开启智能手机传输会话" }
-                if (make == CameraMake.NIKON && mode == CameraMode.AP) {
-                    operations = nikonOperations(operations) { op, params -> data(op, params) }
-                }
-                if (make == CameraMake.NIKON) nikonEventOperation(operations, device.optString("model"))?.let { op ->
-                    eventQuery = op
-                    nikonEvents.observe(::readNikonEvents)
+            currentCoroutineContext().ensureActive()
+            val prepared = initializeChannels(identity)
+            if (prepared != null) {
+                // No command, browser or download can start before the user authorizes a previously unknown DID.
+                awaitingRegistration = true
+                try {
+                    check(closed.count != 0L) { "传图会话已断开" }
+                    authorizeSony(prepared.info)
+                    currentCoroutineContext().ensureActive()
+                } finally { awaitingRegistration = false }
+                synchronized(lock) {
+                    check(closed.count != 0L) { "传图会话已断开" }
+                    sonyInitiator = identity
+                    openSonyImport(prepared, SonyFunction.TRANSFER)
                 }
             }
-            rejectedPreviewOperations.clear()
             synchronized(closed) {
                 check(closed.count != 0L) { "传图会话已断开" }
                 connected = true
             }
         } catch (error: Exception) {
             close()
+            if (error is CancellationException || error is SonyInitiatorRejected) throw error
             timeoutFailure?.let { throw it }
             connectionLimit?.let { throw it }
             throw IOException("连接相机失败：${error.message}", error)
+        }
+    }
+
+    private fun initializeChannels(identity: UUID): SonyImportSession.Preparation? = synchronized(lock) {
+        command = transport.open()
+        val guid = ptpClientGuid(identity, expectedMake)
+        val clientName = when (expectedMake) {
+            CameraMake.SONY -> Build.MODEL.orEmpty().take(39).ifBlank { "Android Device" }
+            CameraMake.NIKON -> "Android Device"
+            CameraMake.OTHER -> "ProofTray"
+        }
+        val (type, body) = handshake(command, NativePtp.initialize(guid, clientName))
+        if (type == 5) {
+            val reason = body.ptpUInt(0)
+            diagnostic("PTP/IP InitFail 0x${reason.toString(16)}")
+            if (expectedMake == CameraMake.SONY && reason == 1L) throw SonyInitiatorRejected()
+            if (expectedMake == CameraMake.SONY && reason == 2L) throw sonyConnectionLimit()
+            throw IOException("机身拒绝了连接，请检查相机的连接模式和确认提示")
+        }
+        check(type == 2 && body.size >= 24) { "PTP/IP 初始化响应无效" }
+        if (expectedMake == CameraMake.SONY) {
+            val responder = sonyResponderId(body, identity)
+            val previous = sonyResponder
+            check(previous == null || (responder != null && sonyNetworkMatches(previous, responder))) {
+                "索尼功能切换后机身标识已变化，请重新连接"
+            }
+            sonyResponder = responder
+        }
+        val connection = body.ptpUInt(0)
+        eventConnection = connection
+        val events = transport.open(event = true)
+        val (eventType, eventBody) = handshake(events, ptpEventRequest(connection))
+        if (eventType == 5) {
+            diagnostic("PTP/IP 事件通道 InitFail 0x${eventBody.ptpUInt(0).toString(16)}")
+            throw IOException("机身拒绝建立传图事件通道，请查看机身连接提示")
+        }
+        check(eventType == 4) { "PTP/IP 事件通道未被相机接受" }
+        events.setReadTimeoutMillis(0)
+        listenToEvents(events)
+        if (expectedMake == CameraMake.NIKON) nikonEvents.start()
+        if (expectedMake != CameraMake.SONY) {
+            try { readDevice() } catch (error: PtpResponseException) {
+                if (error.response != 0x2003) throw error
+            }
+        }
+        if (isSony) return@synchronized prepareSonyImport()
+        openStandardSession()
+        null
+    }
+
+    private fun openStandardSession() {
+        val sessionId = if (isNikon) 1L else SecureRandom().nextInt(Int.MAX_VALUE).toLong() + 1
+        transact(0x1002, longArrayOf(sessionId), false, null, 0)
+        transaction = 1
+        if (make != CameraMake.NIKON) readDevice()
+        check(make != CameraMake.SONY) { "请从相机页选择这台索尼机身，重新开启智能手机传输会话" }
+        if (make != CameraMake.NIKON) return
+        if (mode == CameraMode.AP) operations = nikonOperations(operations) { op, params -> data(op, params) }
+        nikonEventOperation(operations, device.optString("model"))?.let { op ->
+            eventQuery = op
+            nikonEvents.observe(::readNikonEvents)
         }
     }
 
@@ -165,7 +208,7 @@ internal class PtpLink(
         try {
             pipe.output.write(request)
             pipe.output.flush()
-            return frame(pipe.input, 1024 * 1024)
+            return pipe.readControlPacket()
         } finally { deadline?.exit() }
     }
 
@@ -175,47 +218,71 @@ internal class PtpLink(
         Thread({
             try {
                 while (closed.count != 0L && eventPipe === events) {
-                    val (kind, payload) = frame(events.input, 1024 * 1024)
+                    val (kind, payload) = events.readControlPacket()
                     if (eventPipe !== events) return@Thread
-                    val sony = make == CameraMake.SONY || expectedMake == CameraMake.SONY
-                    if (kind == 13 && payload.isEmpty()) sendEventPacket(14)
-                    if (kind == 14 && payload.isEmpty()) {
-                        if (sony) sonyProbe.answered() else nikonEvents.received()
-                    }
-                    if (kind != 8 || payload.size < 6) continue
-                    if (!sony) nikonEvents.received()
-                    val code = (payload[0].toInt() and 255) or ((payload[1].toInt() and 255) shl 8)
-                    if (sony) {
-                        val first = if (payload.size >= 10) payload.uint(6) else null
-                        if (first == SONY_VIRTUAL_MEDIA && sonyContents == null) {
-                            if (code == 0x4004) virtual.added()
-                            if (code == 0x4005) virtual.removed()
+                    when (kind) {
+                        13 -> if (payload.isEmpty()) sendEventPacket(14, events)
+                        14 -> if (payload.isEmpty()) {
+                            if (isSony) sonyProbe.answered() else nikonEvents.received()
                         }
-                        sonySession.onEvent(code, first)
-                        selection.event(code, first, if (payload.size >= 14) payload.uint(10) else null)
+                        8 -> if (payload.size >= 6 && retiringEvents !== events) handleEvent(payload)
                     }
-                    if (!sony && (make == CameraMake.NIKON || expectedMake == CameraMake.NIKON)) {
-                        val params = LongArray((payload.size - 6) / 4) { payload.uint(6 + it * 4) }
-                        onNikonEvent(NikonEvent(code, params))
-                    } else catalogEvent(code, sony)
                 }
             } catch (error: Exception) {
-                if (eventPipe !== events) return@Thread
+                if (eventPipe !== events || retiringEvents === events) return@Thread
                 trace.events = "读取结束"
-                if (closed.count != 0L && (make == CameraMake.NIKON || expectedMake == CameraMake.NIKON)) {
+                if (closed.count != 0L && isNikon) {
                     nikonEvents.eventDisconnected(error)
                 } else {
                     if (closed.count != 0L) Log.w("ProofTray.Camera", "PTP event channel ended", error)
-                    closeWithCause(error)
+                    closeFromEvents(events, error)
                 }
             }
         }, "ProofTray-PTP-events").apply { isDaemon = true; start() }
     }
 
-    private fun sendEventPacket(type: Int) {
-        val output = eventPipe?.output ?: throw IOException("相机事件通道未建立")
+    private fun handleEvent(payload: ByteArray) {
+        val code = payload.ptpCode()
+        val sony = isSony
+        if (!sony) nikonEvents.received()
+        if (isNikon) {
+            val params = LongArray((payload.size - 6) / 4) { payload.ptpUInt(6 + it * 4) }
+            onNikonEvent(NikonEvent(code, params))
+            return
+        }
+        if (sony) {
+            val first = if (payload.size >= 10) payload.ptpUInt(6) else null
+            if (first == SONY_VIRTUAL_MEDIA && sonyContents == null) {
+                if (code == 0x4004) virtual.added()
+                if (code == 0x4005) virtual.removed()
+            }
+            sonySession.onEvent(code, first)
+            selection.event(code, first, if (payload.size >= 14) payload.ptpUInt(10) else null)
+        }
+        catalogEvent(code, sony)
+    }
+
+    private fun retireNikonEvents(error: Throwable) {
+        // Detach the failed pipe before exposing a degraded session that may request a replacement.
+        val failed = synchronized(closed) {
+            if (closed.count == 0L) return
+            val events = eventPipe ?: return
+            eventPipe = null
+            trace.events = "已关闭，保留命令通道"
+            eventSocketLost = true
+            events
+        }
+        runCatching { failed.close() }
+        Log.w("ProofTray.Camera", "Nikon event socket ended, data connection retained", error)
+        diagnostic("尼康事件通道已关闭，继续通过命令通道传图")
+        refreshCatalog()
+    }
+
+    private fun sendEventPacket(type: Int, events: PtpPipe? = eventPipe) {
+        val output = events?.output ?: throw IOException("相机事件通道未建立")
         synchronized(output) {
-            output.write(packet(type))
+            if (eventPipe !== events) return
+            output.write(ptpPacket(type))
             output.flush()
         }
     }
@@ -231,9 +298,9 @@ internal class PtpLink(
             val events = transport.replacementEvents()
             candidate = events
             if (!catalogDegraded || !stillWanted()) return false
-            events.output.write(packet(3, uintBytes(connection)))
+            events.output.write(ptpEventRequest(connection))
             events.output.flush()
-            val (type, body) = frame(events.input, 1024 * 1024)
+            val (type, body) = events.readControlPacket()
             if (type != 4 || body.isNotEmpty()) return false
             events.setReadTimeoutMillis(0)
             synchronized(closed) {
@@ -252,7 +319,7 @@ internal class PtpLink(
             Log.i("ProofTray.Camera", "Nikon event channel unavailable: ${error.javaClass.simpleName}")
             return false
         } finally {
-            candidate?.let { runCatching { it.input.close() } }
+            candidate?.let { runCatching { it.close() } }
         }
     }
 
@@ -326,8 +393,16 @@ internal class PtpLink(
         val info = JSONObject(NativePtp.info(data(0x1001), true))
         val detected = ptpCameraMake(info.optString("manufacturer"), info.optInt("vendor"))
         if (expectedMake == CameraMake.NIKON) check(detected == CameraMake.NIKON) { "Wi-Fi 设备与已配对的尼康相机不符" }
-        if (expectedMake == CameraMake.SONY || make == CameraMake.SONY) {
+        if (isSony) {
             check(detected == CameraMake.SONY) { "Wi-Fi 设备与已配对的索尼相机不符" }
+            if (connected && retiringEvents != null) {
+                val previous = cameraSerial(device.optString("serial"))
+                val serial = cameraSerial(info.optString("serial"))
+                check(device.optString("model") == info.optString("model") &&
+                    (previous == null || (serial != null && cameraSerialMatches(previous, serial)))) {
+                    "切换功能时索尼机身身份发生变化"
+                }
+            }
         }
         if (expectedMake == CameraMake.OTHER && detected == CameraMake.NIKON) {
             command.setReadTimeoutMillis(NIKON_COMMAND_TIMEOUT_MS)
@@ -350,13 +425,21 @@ internal class PtpLink(
         return SonyReply(bytes.toByteArray(), parameters)
     }
 
-    private fun openSonyImport() {
-        val identified = if (make == CameraMake.SONY) {
+    private fun prepareSonyImport(): SonyImportSession.Preparation {
+        val identified = if (expectedMake != CameraMake.SONY && make == CameraMake.SONY) {
             transaction = 1 // The manual route used transaction zero to identify the camera.
             operations
         } else null
         sonySession.updateSelection = selection::update
-        val modern = sonySession.open(identified, initialSonyInfo, sonyAccess) {
+        val prepared = sonySession.prepare(identified, sonyInfo, sonyAccess)
+        if (prepared.info.deviceId != null || prepared.info.pairingRequired != true || sonyResponder == null) return prepared
+        val info = prepared.info.copy(deviceId = sonyResponder)
+        return SonyImportSession.Preparation(info, prepared.operations, prepared.retries)
+    }
+
+    private fun openSonyImport(prepared: SonyImportSession.Preparation, requested: SonyFunction) {
+        sonyInfo = prepared.info
+        val modern = sonySession.open(prepared, requested) {
             if (0x9805 !in operations) false
             else {
                 val available = try { 0x1004 in operations && virtual.detect() }
@@ -364,13 +447,85 @@ internal class PtpLink(
                     if (error.response !in setOf(0x2005, 0x2013, 0x2019)) throw error
                     false
                 }
-                initialSelection || available
+                (!connected && initialSelection) || selection.current.state == SonySelectionState.START || available
             }
         }
         if (modern) {
             sonyContents = SonyContentsCatalog({ op, params -> data(op, params) }, sonySession::slots)
-        } else if (0x9805 in operations) {
+        } else if (requested == SonyFunction.TRANSFER && 0x9805 in operations) {
             sonyMtp = SonyMtpCatalog(operations) { op, params -> data(op, params) }
+        }
+    }
+
+    /** The caller owns both the transfer gate and the command lock. A mode change keeps the Wi-Fi route and SSH session. */
+    private fun switchSonyFunction(requested: SonyFunction) {
+        check(connected && !finishing && make == CameraMake.SONY) { "索尼传图会话已结束" }
+        if (sonySession.function.supports(requested)) return
+        val identity = checkNotNull(sonyInitiator)
+        val before = sonyInfo
+        try {
+            selection.disable()
+            sonySession.finish()
+            val previous = eventPipe
+            retiringEvents = previous
+            transact(0x1003, longArrayOf(), false, null, 0)
+            eventPipe = null
+            previous?.close()
+            command.close()
+            check(!closed.await(100, TimeUnit.MILLISECONDS)) { "索尼会话切换已取消" }
+            transaction = 0L
+            sonyContents = null
+            sonyMtp = null
+            selectedOriginal = null
+            sonyOriginal = null
+            sonyReadStamp = null
+            rejectedPreviewOperations.clear()
+            synchronized(closed) {
+                check(closed.count != 0L) { "索尼会话切换已取消" }
+                sonySession = newSonySession()
+                virtual = newVirtualMedia()
+            }
+            val prepared = checkNotNull(initializeChannels(identity))
+            check(before?.deviceId == prepared.info.deviceId && before?.pairingRequired == prepared.info.pairingRequired) {
+                "切换功能时机身登记已变化，请重新连接"
+            }
+            openSonyImport(prepared, requested)
+            storageChanged()
+        } catch (failure: Exception) {
+            closeWithCause(failure)
+            throw failure
+        } finally { retiringEvents = null }
+    }
+
+    fun resumeSonyBrowsing() = synchronized(lock) {
+        if (!connected || finishing || make != CameraMake.SONY || selection.current.state == SonySelectionState.START) return@synchronized
+        switchSonyFunction(SonyFunction.TRANSFER)
+        if (virtualSelection) {
+            virtual.refresh()
+            virtual.requirePhoneMode()
+        } else if (sonyContents != null) sonySession.recheckProperties()
+    }
+
+    /** Scope auxiliary Sony requests to the session that authenticated the camera. PTP channels remain private. */
+    suspend fun <T> withSonyService(service: SonyService, use: suspend (PtpPipe) -> T): T = transferGate.browse {
+        require(service != SonyService.PTP)
+        val sony = transport as? SonyTransport ?: error("当前连接未使用索尼网络服务")
+        synchronized(lock) {
+            check(connected && !finishing && make == CameraMake.SONY && selection.current.state != SonySelectionState.START) {
+                "请先完成当前传图"
+            }
+            if (service == SonyService.STREAM) {
+                check(sonyInfo?.remoteControl.equals("Enable", true)) { "机身未开放遥控服务" }
+                switchSonyFunction(SonyFunction.REMOTE)
+            }
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            sony.openService(service).use { use(it) }
+        } finally {
+            if (service == SonyService.STREAM) synchronized(lock) {
+                if (connected && !finishing) switchSonyFunction(SonyFunction.TRANSFER)
+            }
         }
     }
 
@@ -416,6 +571,7 @@ internal class PtpLink(
     /** Only explicit disconnect/switch actions may stop a hotspot that this connection requested. */
     fun finishImportSession() = synchronized(lock) {
         if (!connected) return@synchronized
+        finishing = true
         nikonEvents.close()
         try {
             if (make == CameraMake.SONY) {
@@ -783,7 +939,7 @@ internal class PtpLink(
     fun registrationCode(): String = synchronized(lock) {
         check(make == CameraMake.NIKON && 0x952b in operations && 0x935a in operations) { "这台相机未报告主机登记能力，请使用机身连接向导" }
         val bytes = data(0x952b)
-        val count = if (bytes.size >= 4) bytes.uint(0).toInt() else 0
+        val count = if (bytes.size >= 4) bytes.ptpUInt(0).toInt() else 0
         if (count == 0 && bytes.size == 4) return@synchronized ""
         check(count in 1..16 && bytes.size >= 4 + count && bytes.copyOfRange(4, 4 + count).all { it.toInt() in 0..9 }) {
             "机身配对码格式尚未适配，请勿自动确认；保留当前机身提示以便调试"
@@ -817,85 +973,35 @@ internal class PtpLink(
         val id = transaction
         trace.request(operation, id)
         if (expectedMake == CameraMake.SONY || transaction > 0) transaction++
-        var declared = -1L
-        var received = 0L
-        var ended = false
-        var lastType = -1
-        val tracePreview = operation == GET_FHD_PICTURE || operation == GET_LSS_IMAGE
-        val probe = sonyProbe.takeIf { make == CameraMake.SONY || expectedMake == CameraMake.SONY }
-        val nikon = make == CameraMake.NIKON || expectedMake == CameraMake.NIKON
+        val preview: ((String) -> Unit)? = if (operation == GET_FHD_PICTURE || operation == GET_LSS_IMAGE) {
+            { stage -> Log.i("ProofTray.Preview", "wire op=0x${operation.toString(16)} $stage") }
+        } else null
+        val exchange = PtpExchange(command, id, transferBuffer, preview)
+        val probe = sonyProbe.takeIf { isSony }
+        val nikon = isNikon
         val deadline = if (nikon) nikonEvents.deadline(timeout, "0x${operation.toString(16)}") else null
         openingSony = probe != null && (operation == 0x1002 || operation == 0x9210)
         try {
-            output.write(NativePtp.command(operation, id, params, receive, outgoing != null))
-            if (outgoing != null) {
-                check(!receive && outgoing.size <= 4096) { "PTP 发送数据大小无效" }
-                val start = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putInt(id.toInt()).putLong(outgoing.size.toLong()).array()
-                output.write(packet(9, start))
-                output.write(packet(12, uintBytes(id) + outgoing))
-            }
-            output.flush()
+            check(outgoing == null || (!receive && outgoing.size <= 4096)) { "PTP 发送数据大小无效" }
+            exchange.send(NativePtp.command(operation, id, params, receive, outgoing != null), outgoing)
             probe?.start(operation)
-            while (true) {
-                val header = ByteArray(8).also { input.readFully(it) }
-                val length = header.uint(0)
-                val type = header.uint(4).toInt()
-                lastType = type
-                if (length < 8 || (type != 10 && type != 12 && length > 1024 * 1024L)) throw IOException("PTP/IP 控制包长度越界：$length")
-                var remaining = length - 8
-                when (type) {
-                    9 -> {
-                        check(remaining in setOf(8L, 12L) && declared < 0 && sink != null) { "重复或无效的数据开始包" }
-                        val start = ByteArray(remaining.toInt()).also { input.readFully(it) }
-                        check(start.uint(0) == id) { "PTP 事务号不匹配" }
-                        declared = if (start.size == 12) ByteBuffer.wrap(start, 4, 8).order(ByteOrder.LITTLE_ENDIAN).long else start.uint(4)
-                        check(declared >= 0 && declared <= maximum) { "相机报告的传输大小超出限制：$declared" }
-                        if (tracePreview) Log.i("ProofTray.Preview", "wire op=0x${operation.toString(16)} start declared=$declared")
-                    }
-                    10, 12 -> {
-                        check(remaining >= 4 && declared >= 0 && !ended && sink != null) { "PTP 数据包顺序错误" }
-                        val tid = ByteArray(4).also { input.readFully(it) }.uint(0)
-                        check(tid == id) { "PTP 数据事务号不匹配" }
-                        remaining -= 4
-                        check(remaining <= declared - received) { "相机发送的数据超过声明长度" }
-                        while (remaining > 0) {
-                            val count = minOf(remaining, transferBuffer.size.toLong()).toInt()
-                            input.readFully(transferBuffer, 0, count)
-                            sink.write(transferBuffer, 0, count)
-                            received += count
-                            trace.progress(received)
-                            remaining -= count
-                            progress(received)
-                        }
-                        probe?.progress()
-                        if (type == 12) {
-                            ended = true
-                            if (tracePreview) Log.i("ProofTray.Preview",
-                                "wire op=0x${operation.toString(16)} end received=$received declared=$declared")
-                        }
-                    }
-                    7 -> {
-                        check(remaining in 6..26 && (remaining - 6) % 4 == 0L) { "PTP 响应包无效" }
-                        val response = ByteArray(remaining.toInt()).also { input.readFully(it) }
-                        probe?.stop()
-                        check(response.uint(2) == id) { "PTP 响应事务号不匹配" }
-                        val code = (response[0].toInt() and 255) or ((response[1].toInt() and 255) shl 8)
-                        trace.progress(received, code)
-                        if (tracePreview) Log.i("ProofTray.Preview", "wire op=0x${operation.toString(16)} response=0x${code.toString(16)}")
-                        if (code != 0x2001 && !(nikon && nikonSessionAlreadyOpen(operation, code))) {
-                            val detail = "PTP/IP　0x${operation.toString(16)} → 0x${code.toString(16)} · tid=$id"
-                            Log.w("ProofTray.Camera", detail)
-                            diagnostic(detail)
-                            throw PtpResponseException(operation, code, received)
-                        }
-                        check((!receive && declared < 0) || (ended && received == declared)) { "数据尚未完整接收，相机提前返回成功" }
-                        onResponse?.invoke(LongArray((response.size - 6) / 4) { response.uint(6 + 4 * it) })
-                        return received
-                    }
-                    13 -> { check(remaining == 0L); output.write(packet(14)); output.flush() }
-                    else -> throw IOException("未预期的 PTP/IP 包类型：$type")
-                }
+            val reply = exchange.read(sink, maximum, { bytes ->
+                trace.progress(bytes)
+                progress(bytes)
+            }) { probe?.progress() }
+            probe?.stop()
+            val code = reply.code
+            trace.progress(exchange.received, code)
+            preview?.invoke("response=0x${code.toString(16)}")
+            if (code != 0x2001 && !(nikon && nikonSessionAlreadyOpen(operation, code))) {
+                val detail = "PTP/IP　0x${operation.toString(16)} → 0x${code.toString(16)} · tid=$id"
+                Log.w("ProofTray.Camera", detail)
+                diagnostic(detail)
+                throw PtpResponseException(operation, code, exchange.received)
             }
+            exchange.requireComplete(receive)
+            onResponse?.invoke(reply.parameters())
+            return exchange.received
         } catch (error: PtpResponseException) {
             throw error
         } catch (cancelled: CancellationException) {
@@ -903,7 +1009,7 @@ internal class PtpLink(
             throw cancelled
         } catch (error: Exception) {
             timeoutFailure?.let { throw it }
-            val detail = "PTP/IP 0x${operation.toString(16)} tid=$id stage=$lastType bytes=$received/$declared end=$ended"
+            val detail = "PTP/IP 0x${operation.toString(16)} ${exchange.describe()}"
             Log.w("ProofTray.Camera", detail, error)
             diagnostic(detail)
             val message = if (error.message.orEmpty().contains("ENOSPC")) "手机空间不足，请腾出空间后重试"
@@ -923,15 +1029,18 @@ internal class PtpLink(
     private fun sonyConnectionLimit(cause: Throwable? = null): IOException =
         IOException("索尼机身可能已达到连接上限，请断开其他手机或应用后再连接", cause).also { connectionLimit = it }
 
-    private fun closeWithCause(error: Throwable?) {
+    private fun closeWithCause(error: Throwable?) = closeFromEvents(null, error)
+
+    private fun closeFromEvents(events: PtpPipe?, error: Throwable?) {
         val notify = synchronized(closed) {
+            if (events != null && (eventPipe !== events || retiringEvents === events)) return
             if (closed.count == 0L) return
             timeoutFailure = error as? PtpTimeout
             if (openingSony && error is EOFException) sonyConnectionLimit(error)
             closed.countDown()
             val active = connected
             connected = false
-            active && error != null
+            (active || awaitingRegistration) && error != null
         }
         catalogSignals.update { it + 1 }
         selection.close()
@@ -940,21 +1049,5 @@ internal class PtpLink(
         nikonEvents.close()
         transport.close()
         if (notify) onDisconnected(requireNotNull(error))
-    }
-
-    private fun frame(stream: DataInputStream, maximum: Int): Pair<Int, ByteArray> {
-        val header = ByteArray(8).also { stream.readFully(it) }
-        val size = header.uint(0)
-        if (size !in 8..maximum.toLong()) throw IOException("握手或事件包长度无效")
-        return header.uint(4).toInt() to ByteArray(size.toInt() - 8).also { stream.readFully(it) }
-    }
-
-    private fun packet(type: Int, payload: ByteArray = byteArrayOf()): ByteArray =
-        ByteBuffer.allocate(8 + payload.size).order(ByteOrder.LITTLE_ENDIAN).putInt(8 + payload.size).putInt(type).put(payload).array()
-
-    private fun uintBytes(value: Long): ByteArray = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value.toInt()).array()
-    private fun ByteArray.uint(offset: Int): Long {
-        if (offset < 0 || size - offset < 4) throw EOFException("PTP 字段不完整")
-        return ByteBuffer.wrap(this, offset, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xffff_ffffL
     }
 }

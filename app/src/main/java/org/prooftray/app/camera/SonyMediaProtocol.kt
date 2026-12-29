@@ -1,6 +1,5 @@
 package org.prooftray.app.camera
 
-import java.io.StringReader
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.prooftray.app.util.sha256Hex
@@ -8,12 +7,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import javax.xml.parsers.SAXParserFactory
 import org.json.JSONObject
-import org.xml.sax.Attributes
-import org.xml.sax.InputSource
-import org.xml.sax.SAXException
-import org.xml.sax.helpers.DefaultHandler
 
 internal const val SONY_DATES = 0x923b
 internal const val SONY_LIST = 0x923c
@@ -29,62 +23,6 @@ internal const val SONY_CONTENT_VERSION = 0xe116
 internal const val SONY_CHUNK = 3 * 1024 * 1024
 internal const val SONY_THUMB_PROP = 0xd8b1
 internal const val SONY_SCREEN_PROP = 0xd8b0
-
-internal data class SonyDescription(
-    val server: Double? = null, val transfer: String? = null, val mediaServer: String? = null, val ssh: String? = null
-) {
-    val contentsMode: Boolean get() = (server ?: 0.0) >= 4.0
-
-    fun checkImport(access: SonyAccess?) {
-        check(!ssh.equals("Enable", true) || access != null) { "机身需要访问认证，请通过已配对的蓝牙连接或输入机身认证信息" }
-        val supported = if (contentsMode) transfer else mediaServer
-        check(!supported.equals("Disable", true)) { "机身当前未开放照片传输，请检查智能手机连接设置" }
-    }
-
-    fun usesSdioOpen(operations: Set<Int>): Boolean = contentsMode || when {
-        mediaServer.equals("Enable", true) -> true
-        mediaServer.equals("Disable", true) -> false
-        else -> 0x9210 in operations
-    }
-}
-
-internal fun sonyDescription(bytes: ByteArray): SonyDescription {
-    require(bytes.size <= 1024 * 1024) { "机身描述过大" }
-    val xml = bytes.toString(Charsets.UTF_8).trim('\u0000', '\uFEFF', ' ', '\t', '\r', '\n')
-    if (xml.isEmpty()) return SonyDescription()
-    require(!xml.contains("<!DOCTYPE", true)) { "机身描述包含无效声明" }
-    var server: Double? = null
-    var transfer: String? = null
-    var mediaServer: String? = null
-    var ssh: String? = null
-    var target = ""
-    val value = StringBuilder()
-    val reader = SAXParserFactory.newInstance().apply { isNamespaceAware = true }.newSAXParser().xmlReader
-    reader.setEntityResolver { _, _ -> throw SAXException("机身描述引用了外部资源") }
-    reader.contentHandler = object : DefaultHandler() {
-        override fun startElement(uri: String?, local: String, name: String?, attrs: Attributes?) {
-            target = local
-            value.setLength(0)
-        }
-        override fun characters(chars: CharArray, start: Int, length: Int) {
-            if (target == "X_ServerVersion" || target == "X_PTP_ContentsTransferSupport" ||
-                target == "X_PTP_MediaServerSupport" || target == "X_SSH_Support") {
-                value.append(chars, start, length)
-            }
-        }
-        override fun endElement(uri: String?, local: String, name: String?) {
-            if (local == target) when (local) {
-                "X_ServerVersion" -> server = value.toString().trim().toDoubleOrNull()
-                "X_PTP_ContentsTransferSupport" -> transfer = value.toString().trim()
-                "X_PTP_MediaServerSupport" -> mediaServer = value.toString().trim()
-                "X_SSH_Support" -> ssh = value.toString().trim()
-            }
-            target = ""
-        }
-    }
-    reader.parse(InputSource(StringReader(xml)))
-    return SonyDescription(server, transfer, mediaServer, ssh)
-}
 
 internal data class SonyFileRef(val slot: Int, val content: Long, val file: Int) {
     init { require(slot in 1..2 && content in 0..0xffff_ffffL && file in 0..0xffff) }

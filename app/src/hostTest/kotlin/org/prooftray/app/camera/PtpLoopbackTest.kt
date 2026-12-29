@@ -82,7 +82,7 @@ class PtpLoopbackTest {
         }
     }
 
-    @Test(timeout = 20_000) fun nikonWmuReleasesListOnBusyAndSendsOnlyFhdRequestsForTheCopy() {
+    @Test(timeout = 20_000) fun nikonWmuReleasesListOnBusyAndSendsOnlyFhdRequestsForTheCopy() = runBlocking {
         Camera(sony = false, wmu = true).use { peer ->
             PtpLink(null, "127.0.0.1", peer.port, expectedMake = CameraMake.NIKON, mode = CameraMode.AP).use { session ->
                 session.connect(UUID.randomUUID())

@@ -34,6 +34,8 @@ internal class SonyImportSession(
     private var mtpType = 0
     var legacyTransfer = false
         private set
+    var function = SonyFunction.TRANSFER
+        private set
     private var controls = emptySet<Int>()
     private var propertyOption = false
     private val properties = mutableMapOf<Int, SonyScalar>()
@@ -58,37 +60,60 @@ internal class SonyImportSession(
         }
     }
 
-    fun open(identified: Set<Int>?, discovered: SonyDescription?, access: SonyAccess?,
-        virtualMedia: () -> Boolean = { false }): Boolean {
+    internal class Preparation(val info: SonyDescription, val operations: Set<Int>, var retries: Int)
+
+    fun prepare(identified: Set<Int>?, discovered: SonyDescription?, access: SonyAccess?): Preparation {
         var first = identified
-        var description = discovered
+        var info = discovered ?: SonyDescription()
         var retries = 0
-        var operations: Set<Int>
         while (true) {
             try {
-                operations = first ?: readDevice()
-                if (description?.server == null && 0x923a in operations) description = readDescription()
-                val info = description ?: SonyDescription()
+                val operations = first ?: readDevice()
+                if (0x923a in operations && (!info.hasDevice || !info.hasImaging)) {
+                    info = info.complete { file -> request(0x923a, longArrayOf(file.code)).data }
+                }
                 info.checkImport(access)
-                initialize(info, operations)
-                break
+                return Preparation(info, operations, retries)
             } catch (error: PtpResponseException) {
-                val alreadyOpen = error.response == 0x201e && (error.operation == 0x1002 || error.operation == 0x9210)
-                if (retries == 7 || (!alreadyOpen && error.response != 0xa101)) throw error
-                if (alreadyOpen) request(0x1003, longArrayOf())
-                retries++
-                diagnostic("索尼传图会话初始化 · 0x${error.response.toString(16)} · ${retries} 秒后重试")
-                check(!closed.await(retries.toLong(), TimeUnit.SECONDS)) { "传图会话已断开" }
+                retries = retryInitialization(error, retries)
                 first = null
             }
         }
+    }
 
-        val contentsMode = description?.contentsMode == true
+    private fun retryInitialization(error: PtpResponseException, retries: Int): Int {
+        val alreadyOpen = error.response == 0x201e && (error.operation == 0x1002 || error.operation == 0x9210)
+        if (retries >= 7 || (!alreadyOpen && error.response != 0xa101)) throw error
+        if (alreadyOpen) request(0x1003, longArrayOf())
+        val next = retries + 1
+        diagnostic("索尼传图会话初始化 · 0x${error.response.toString(16)} · ${next} 秒后重试")
+        check(!closed.await(next.toLong(), TimeUnit.SECONDS)) { "传图会话已断开" }
+        return next
+    }
+
+    fun open(identified: Set<Int>?, discovered: SonyDescription?, access: SonyAccess?, virtualMedia: () -> Boolean = { false }): Boolean =
+        open(prepare(identified, discovered, access), virtualMedia = virtualMedia)
+
+    fun open(prepared: Preparation, requested: SonyFunction = SonyFunction.TRANSFER, virtualMedia: () -> Boolean): Boolean {
+        function = prepared.info.function(requested)
+        var operations = prepared.operations
+        var refreshDevice = false
+        while (true) {
+            try {
+                if (refreshDevice) operations = readDevice()
+                initialize(prepared.info, operations)
+                break
+            } catch (error: PtpResponseException) {
+                prepared.retries = retryInitialization(error, prepared.retries)
+                refreshDevice = true
+            }
+        }
+        val contentsMode = prepared.info.contentsMode
         if (contentsMode || 0x9209 in operations || 0x9212 in operations) {
             refreshProperties(changedOnly = false)
             // After SDIO setup the device can advertise different operations. Later reads require DeviceInfoChanged.
             try { operations = readDevice() } catch (_: PtpResponseException) { /* Keep the negotiated capabilities. */ }
-            if (!contentsMode && 0x9212 in operations) {
+            if (function == SonyFunction.TRANSFER && 0x9212 in operations) {
                 legacyTransfer = true
                 if (!virtualMedia()) startMtp(camera = false)
             }
@@ -97,15 +122,9 @@ internal class SonyImportSession(
         return contentsMode
     }
 
-    private fun readDescription(): SonyDescription {
-        val dd = sonyDescription(request(0x923a, longArrayOf(1)).data)
-        val did = sonyDescription(request(0x923a, longArrayOf(2)).data)
-        return SonyDescription(did.server ?: dd.server, did.transfer ?: dd.transfer, did.mediaServer ?: dd.mediaServer, did.ssh ?: dd.ssh)
-    }
-
     private fun initialize(description: SonyDescription, operations: Set<Int>) {
         val sdio = description.usesSdioOpen(operations)
-        if (sdio) request(0x9210, longArrayOf(1, if (description.contentsMode) 2 else 1))
+        if (sdio) request(0x9210, longArrayOf(1, function.code))
         else request(0x1002, longArrayOf(1))
         if (!sdio && description.server == null && 0x9201 !in operations && 0x9202 !in operations) return
 
