@@ -26,6 +26,9 @@ internal class ManualCameraConnection(
             val recovery = lease?.takeIf { it.canRecover(host, error) }
             val retain = recovery?.retainedFor(error, host.network) == true
             attempt.failed(error, retain)
+            if (previous == null && error is UnidentifiedInitiatorRejected && config.mode == CameraMode.STA && host.foreground) {
+                host.discovery.discover()
+            }
             if (recovery != null && (retain || recovery.networkId != null)) start(config, station, recovery)
         }) {
             attempt.withDirectRoute(config, station, previous) { route -> open(attempt, route) }
@@ -70,11 +73,15 @@ internal class ManualCameraConnection(
     }
 }
 
+private class UnidentifiedInitiatorRejected : PtpInitFailure("机身未接受这台手机，请先在局域网搜索列表中核对并选择机身，再重新连接")
+
 /** A standard handshake may identify the make either before or after opening a standard session. */
 private class UnidentifiedPtpSession(
     link: PtpLink, private val resolve: (CameraMake, Boolean) -> PtpSession
 ) : PtpSession(link, CameraMake.OTHER) {
     private var responder: ByteArray? = null
+
+    override fun rejection(reason: Long) = if (reason == 1L) UnidentifiedInitiatorRejected() else super.rejection(reason)
 
     override fun responder(ack: ByteArray, identity: UUID) { responder = ack.copyOf(minOf(20, ack.size)) }
 

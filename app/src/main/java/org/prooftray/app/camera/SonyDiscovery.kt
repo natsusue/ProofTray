@@ -280,6 +280,16 @@ internal suspend fun CameraNetwork.findSony(network: Network, id: UUID?): SonyLa
     return try { findSonyCamera(network, id) } finally { releaseMulticast(lock) }
 }
 
+/** A matching address may propose a candidate for the user to verify. It never identifies a record to revoke. */
+internal suspend fun CameraNetwork.sonyPairingCandidate(network: Network, address: String, expected: UUID?): SonyLanCamera? {
+    val lock = acquireMulticast()
+    return try {
+        withTimeoutOrNull(30_000) {
+            discoverSonyCameras(network, expected).first { it.host == address && it.info?.pairingRequired == true }
+        }
+    } finally { releaseMulticast(lock) }
+}
+
 internal suspend fun CameraNetwork.discoverSony(found: (CameraEndpoint) -> Unit) {
     val lock = acquireMulticast()
     try {

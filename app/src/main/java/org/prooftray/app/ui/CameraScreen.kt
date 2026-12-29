@@ -355,6 +355,7 @@ private fun ManualConnection(state: LibraryUiState, actions: LibraryActions, vis
                     val selected = staHost == endpoint.host && port == endpoint.port.toString()
                     val status = "${endpoint.host}:${endpoint.port} · " + when {
                         endpoint.registration -> if (selected) "已选中，连接时核对配对码" else "可登记手机"
+                        endpoint.sonyWifiRejected -> if (selected) "已选中，连接时重新登记手机" else "需要重新登记手机"
                         endpoint.sonyWifiPairing -> if (selected) "已选中，首次连接请在机身确认" else "支持 Wi-Fi 配对"
                         selected -> "已选中"
                         else -> "局域网已发现"

@@ -15,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class SonyConnectionTest {
@@ -69,7 +70,9 @@ class SonyConnectionTest {
 
     @Test fun wifiRegistrationOnlyCommitsAfterSuccessAndCannotPromptDuringRecovery() = runBlocking {
         val registered = mutableSetOf<String>()
-        fun attempt(restoring: Boolean = false) = SonyWifiPairing(id, restoring, { sonyWifiKey(it) in registered }) { device, accepted ->
+        fun attempt(restoring: Boolean = false) = SonyWifiPairing(id, restoring, {
+            if (sonyWifiKey(it) in registered) SonyWifiRegistration.REGISTERED else SonyWifiRegistration.UNKNOWN
+        }) { device, accepted ->
             if (accepted) registered.add(sonyWifiKey(device)) else registered.remove(sonyWifiKey(device))
         }
         val info = SonyDescription(deviceId = id, pairingRequired = true)
@@ -89,6 +92,35 @@ class SonyConnectionTest {
         assertEquals(1, prompts)
         assertEquals(sonyWifiKey(id), sonyWifiKey(UUID.fromString("12345678-0000-0000-0000-000000000123")))
         assertEquals(id, sonyResponderId(ByteArray(4) + ptpClientGuid(id, CameraMake.SONY), UUID(1, 1)))
+    }
+
+    @Test fun rejectedRegistrationRequiresOneExplicitRenewalAndNeverUsesAnIpAsAnIdentity() = runBlocking {
+        val known = mutableMapOf(id to SonyWifiRegistration.REGISTERED)
+        fun attempt(target: UUID?, restoring: Boolean = false) = SonyWifiPairing(target, restoring, {
+            known[it] ?: SonyWifiRegistration.UNKNOWN
+        }) { device, accepted -> known[device] = if (accepted) SonyWifiRegistration.REGISTERED else SonyWifiRegistration.REJECTED }
+        assertEquals(SonyWifiRecovery.REDISCOVER, attempt(null).rejected())
+        assertEquals(SonyWifiRegistration.REGISTERED, known[id])
+        val info = SonyDescription(deviceId = id, pairingRequired = true)
+        val unrelated = attempt(id)
+        unrelated.authorize(info.copy(pairingRequired = false)) { fail("no registration required") }
+        assertEquals(SonyWifiRecovery.STOP, unrelated.rejected())
+        assertEquals(SonyWifiRegistration.REGISTERED, known[id])
+        val active = attempt(id)
+        active.authorize(info) { fail("already registered") }
+        assertEquals(SonyWifiRecovery.RENEW, active.rejected())
+        assertEquals(SonyWifiRegistration.REJECTED, known[id])
+        assertThrows(IllegalStateException::class.java) {
+            runBlocking { attempt(id, restoring = true).authorize(info) { fail("unexpected prompt") } }
+        }
+        active.authorize(info, repair = true) { assertTrue(it) }
+        active.authorize(info) { fail("duplicate prompt") }
+        assertEquals(SonyWifiRecovery.STOP, active.rejected())
+        val next = attempt(null)
+        next.authorize(info) { assertTrue(it) }
+        assertEquals(SonyWifiRegistration.REJECTED, known[id])
+        next.accepted()
+        assertEquals(SonyWifiRegistration.REGISTERED, known[id])
     }
 
     @Test fun reuseDoesNotConfuseAnAmbiguousSsidOrDifferentNetworkAndBody() {

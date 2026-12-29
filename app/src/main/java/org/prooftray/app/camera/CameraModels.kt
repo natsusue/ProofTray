@@ -17,7 +17,7 @@ internal fun ptpCameraMake(manufacturer: String, vendor: Int): CameraMake = when
 }
 
 enum class ConnectionPhase { IDLE, BLUETOOTH, CAMERA_WIFI, PHONE_WIFI, PTP, READY, DISCONNECTING, FAILED }
-enum class CameraPrompt { NIKON_RESET_BOND, NIKON_BLUETOOTH_SETTINGS, NIKON_STATION, SONY_WIFI_PAIRING, SONY_HOTSPOT }
+enum class CameraPrompt { NIKON_RESET_BOND, NIKON_BLUETOOTH_SETTINGS, NIKON_STATION, SONY_WIFI_PAIRING, SONY_WIFI_REPAIR, SONY_HOTSPOT }
 data class CameraConfirmation(val kind: CameraPrompt, val target: String, val id: String = UUID.randomUUID().toString()) {
     override fun toString(): String = "CameraConfirmation(kind=$kind)"
 }

@@ -271,14 +271,17 @@ internal class SonyCameraController(
     }
 
     private fun registration(id: UUID?, restoring: Boolean) =
-        SonyWifiPairing(id, restoring, identities::sonyWifiRegistered, identities::setSonyWifiRegistered)
+        SonyWifiPairing(id, restoring, identities::sonyWifiRegistration, identities::setSonyWifiRegistered)
 
-    private suspend fun authorize(attempt: CameraSession, registration: SonyWifiPairing, info: SonyDescription, label: String) {
+    private suspend fun authorize(
+        attempt: CameraSession, registration: SonyWifiPairing, info: SonyDescription, label: String, repair: Boolean = false
+    ) {
         currentCoroutineContext().ensureActive()
         attempt.checkCurrent()
-        registration.authorize(info) {
-            attempt.confirm(CameraPrompt.SONY_WIFI_PAIRING, label.filterNot(Char::isISOControl).take(80), "等待确认相机配对",
-                reject = { host.retire(); disconnectControl() })
+        registration.authorize(info, repair) { renew ->
+            check(host.foreground) { "请在前台核对索尼机身的 Wi-Fi 登记" }
+            val prompt = if (renew) CameraPrompt.SONY_WIFI_REPAIR else CameraPrompt.SONY_WIFI_PAIRING
+            attempt.confirm(prompt, label.filterNot(Char::isISOControl).take(80), "等待确认相机配对", reject = { host.retire() })
             attempt.progress(ConnectionPhase.PTP, "请在索尼机身确认这台手机的 Wi-Fi 配对")
         }
     }
@@ -292,7 +295,7 @@ internal class SonyCameraController(
             val identity = attempt.verifyCamera(null, null, pairing.id?.let { "sony:$it" })
             pairing.accepted()
             attempt.adopt(CameraMake.SONY, { failed(attempt, it) }) { lease = null; resumeJob = null }
-            val plan = SonyWifiPlan(route.connection, id = pairing.id, entry = SonyEntry.MANUAL)
+            val plan = SonyWifiPlan(route.connection, id = pairing.id, description = pairing.description, entry = SonyEntry.MANUAL)
             lease = WifiLease(route, plan, identity, routeId)
             connected(attempt, identity, route.connection.mode, selection = false, once = false)
         }
@@ -304,18 +307,7 @@ internal class SonyCameraController(
         val route = target.route
         attempt.progress(ConnectionPhase.PTP, "Wi-Fi 已就绪，正在建立相机传图会话")
         val registration = registration(plan.id, attempt.recovery != null)
-        val ptp = sonyPtpLink(route.network, route.host, config.port, config.mode, config.sonyAccess, plan.description,
-            plan.ownsHotspot, plan.selection, attempt::socketFailed, attempt::diagnostic, plan.entry) { info ->
-            val selected = settings.state.value.selectedCamera
-            val label = selected?.takeIf { it.id == plan.cameraId }?.name ?: plan.station?.name ?: route.host
-            authorize(attempt, registration, info, label)
-        }
-        try {
-            attempt.open(ptp) { ptp.connect(identities.initiator(config), config.make) }
-        } catch (error: SonyInitiatorRejected) {
-            attempt.locked { registration.rejected() }
-            throw error
-        }
+        val ptp = handshake(attempt, target, registration)
         attempt.resetBrowser()
         if (plan.selection && attempt.recovery == null) ptp.sony.transferNotified()
         attempt.locked {
@@ -324,9 +316,48 @@ internal class SonyCameraController(
             val fallback = config.sonyAccess?.cameraKey ?: verifiedId?.let { "sony:$it" }
             val identity = attempt.verifyCamera(plan.cameraId, null, fallback, matchBySerial = plan.station?.sonyWifiPairing == true)
             registration.accepted()
-            val retained = plan.copy(id = verifiedId, preferred = null, selection = false, once = false)
+            val retained = plan.copy(id = verifiedId, preferred = null, selection = false, once = false, description = registration.description)
             lease = WifiLease(route, retained, identity, routeId)
             connected(attempt, identity, config.mode, plan.selection, plan.once)
+        }
+    }
+
+    private suspend fun handshake(attempt: CameraSession, target: Target, registration: SonyWifiPairing): PtpLink {
+        val plan = target.plan
+        val route = target.route
+        val config = plan.connection
+        var info = plan.description
+        var label = settings.state.value.selectedCamera?.takeIf { it.id == plan.cameraId }?.name ?: plan.station?.name ?: route.host
+        var retried = false
+        while (true) {
+            val ptp = sonyPtpLink(route.network, route.host, config.port, config.mode, config.sonyAccess, info,
+                plan.ownsHotspot, plan.selection, attempt::socketFailed, attempt::diagnostic, plan.entry) { description ->
+                authorize(attempt, registration, description, label)
+            }
+            try {
+                attempt.open(ptp) { ptp.connect(identities.initiator(config), config.make) }
+                return ptp
+            } catch (error: SonyInitiatorRejected) {
+                val recovery = attempt.locked { registration.rejected() }
+                if (retried || !host.foreground) throw error
+                info = when (recovery) {
+                    SonyWifiRecovery.STOP -> throw error
+                    SonyWifiRecovery.RENEW -> checkNotNull(registration.description)
+                    SonyWifiRecovery.REDISCOVER -> {
+                        attempt.progress(ConnectionPhase.PTP, "正在重新搜索需要 Wi-Fi 登记的索尼机身")
+                        val candidate = network.sonyPairingCandidate(route.network, route.host, registration.id)
+                            ?: throw SonyInitiatorRejected("未能核对机身标识，请在局域网搜索列表中选择相机后重新登记")
+                        label = "${candidate.name}（${candidate.host}）"
+                        requireNotNull(candidate.info)
+                    }
+                }
+                info.checkImport(config.sonyAccess, plan.entry, finalCheck = false)
+                authorize(attempt, registration, info, label, repair = true)
+                check(plan.cameraId == null || settings.state.value.selectedCameraId == plan.cameraId) { "所选相机已更换" }
+                if (!route.binding.activeOn(route.network)) throw CameraNetworkLost()
+                attempt.releaseFailedLink(ptp)
+                retried = true
+            }
         }
     }
 
@@ -352,7 +383,7 @@ internal class SonyCameraController(
 
     private fun failed(attempt: CameraSession, error: Throwable) {
         if (state.value.connected && error is SonyInitiatorRejected) {
-            lease?.plan?.id?.takeIf(identities::sonyWifiRegistered)?.let { identities.setSonyWifiRegistered(it, false) }
+            lease?.plan?.takeIf { it.description?.pairingRequired == true }?.id?.let { identities.setSonyWifiRegistered(it, false) }
         }
         val once = state.value.sonySelectionOnce
         val recovery = lease?.takeIf { it.canRecover(host, error) }

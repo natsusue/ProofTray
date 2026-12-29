@@ -143,6 +143,11 @@ internal class CameraSession(
         }
     }
 
+    fun releaseFailedLink(failed: PtpLink) = locked {
+        check(link === failed && !failed.connected && host.state.value.connecting)
+        link = null
+    }
+
     fun socketFailed(error: Throwable) { scope.launch { fail(error) } }
 
     suspend fun resetBrowser() {
@@ -192,8 +197,9 @@ internal class CameraSession(
         val lost = error is CameraNetworkLost
         val details = previous.connectionDetails(link?.trace, error.javaClass.simpleName)
         Log.w("ProofTray.Camera", details)
-        val message = if (previous.connected && !lost && error !is PtpResponseException) "相机传图会话已中断，请重新连接后重试"
-            else error.message ?: "连接失败"
+        val message = if (previous.connected && !lost && error !is PtpResponseException && error !is PtpInitFailure) {
+            "相机传图会话已中断，请重新连接后重试"
+        } else error.message ?: "连接失败"
         host.retire(message, keepNetwork)
         host.state.update {
             val trail = if (lost) it.connectionTrail - ConnectionPhase.PHONE_WIFI + ConnectionPhase.PHONE_WIFI else it.connectionTrail

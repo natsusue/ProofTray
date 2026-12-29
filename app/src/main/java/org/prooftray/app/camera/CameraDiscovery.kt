@@ -20,7 +20,8 @@ data class CameraEndpoint(
     val guid: String? = null, val sonyId: UUID? = null, val description: URI? = null,
     // Only the controller that ran discovery can reuse this route. It is never serialized to the UI or disk.
     internal val network: Network? = null, internal val sonyInfo: SonyDescription? = null,
-    val sonyWifiPairing: Boolean = sonyInfo?.pairingRequired == true && !sonyInfo.ssh.equals("Enable", true)
+    val sonyWifiPairing: Boolean = sonyInfo?.pairingRequired == true && !sonyInfo.ssh.equals("Enable", true),
+    val sonyWifiRejected: Boolean = false
 )
 
 /** The manual picker merges results only. Each discovery task owns its lifecycle and multicast lock. */
@@ -31,8 +32,13 @@ internal class CameraDiscovery(
     private val stations = NikonStationDiscovery(context, scope, identities, network, discoveryError)
     private val nearby = MutableStateFlow<List<CameraEndpoint>>(emptyList())
     private var search: Job? = null
-    val endpoints = combine(stations.endpoints, nearby) { mdns, ssdp -> mdns + ssdp }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val endpoints = combine(stations.endpoints, nearby, identities.rejectedSonyWifi) { mdns, ssdp, rejected ->
+        mdns + ssdp.map { endpoint ->
+            if (endpoint.sonyId != null && endpoint.sonyWifiPairing && sonyWifiKey(endpoint.sonyId) in rejected) {
+                endpoint.copy(sonyWifiRejected = true)
+            } else endpoint
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     @Synchronized fun discover() {
         stopDiscovery()
@@ -43,7 +49,11 @@ internal class CameraDiscovery(
                 network.discoverSony { endpoint ->
                     synchronized(this@CameraDiscovery) {
                         if (owner === search) nearby.update { list ->
-                            (list.filterNot { it.host == endpoint.host && it.port == endpoint.port } + endpoint).takeLast(30)
+                            val others = list.filterNot {
+                                (it.host == endpoint.host && it.port == endpoint.port) ||
+                                    (it.sonyId != null && endpoint.sonyId != null && sonyNetworkMatches(it.sonyId, endpoint.sonyId))
+                            }
+                            (others + endpoint).takeLast(100)
                         }
                     }
                 }
