@@ -25,6 +25,8 @@ class SonyAccess internal constructor(internal val user: String, internal val pa
     }
 }
 
+internal fun UUID.isSonyDeviceId(): Boolean = this != UUID(0, 0) && this != UUID(-1, -1)
+
 internal object SonyControlData {
     const val COMPANY_ID = 0x012d
     const val MEDIA_INFO = 0
@@ -140,7 +142,7 @@ internal object SonyControlData {
             if (size >= 3 && data[offset + 1] == 0.toByte()) {
                 val value = data[offset + 3].toInt() and 255
                 when (data[offset + 2].toInt()) {
-                    1 -> if (size >= 4) status = status.copy(wifi = WifiStatus(value, data[offset + 4].toInt() and 255))
+                    1 -> if (size >= 4 && value in 0..3) status = status.copy(wifi = WifiStatus(value, data[offset + 4].toInt() and 255))
                     2 -> status = status.copy(imageTransfer = value == 1)
                     10 -> status = status.copy(backgroundTransfer = value == 1)
                 }

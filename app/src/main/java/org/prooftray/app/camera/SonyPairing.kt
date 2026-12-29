@@ -21,6 +21,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal fun usesSonySystemPairing(sdk: Int, manufacturer: String): Boolean =
     sdk >= 37 || listOf("OPPO", "OnePlus", "realme").any { manufacturer.contains(it, ignoreCase = true) }
 
+internal suspend fun <T : Any> sonyBluetoothStage(name: String, timeout: Long = 30_000L, block: suspend () -> T): T =
+    withTimeoutOrNull(timeout) { block() } ?: throw sonyGattFailure(name, GattFailure.TIMEOUT)
+
 /** Install the listener before EE01 or createBond. A fast confirmation can precede the write callback. */
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")

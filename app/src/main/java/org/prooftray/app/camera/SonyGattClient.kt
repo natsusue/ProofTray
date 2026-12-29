@@ -8,6 +8,7 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import java.io.Closeable
 import java.util.UUID
@@ -37,27 +38,37 @@ internal class SonyGattClient(
     private var retiring: GattDisconnect? = null
     private var closed = false
     @Volatile private var phase = Phase.CONNECTING
+    private var mtuWindowStarted = false
+    @Volatile private var openingDeadline = 0L
+    private val remaining: Long get() = openingDeadline - SystemClock.elapsedRealtime()
+    val pairingTimeLeft: Long get() = if (pairing) remaining else 30_000L
     val ready: Boolean get() = phase == Phase.READY
 
     suspend fun open(device: BluetoothDevice) {
         val name = "连接索尼蓝牙并发现服务"
+        fun timeout(): Nothing = throw sonyGattFailure(name, GattFailure.TIMEOUT, connecting = true)
+        openingDeadline = SystemClock.elapsedRealtime() + if (pairing) 30_000L else 60_000L
         try {
-            val complete = withTimeoutOrNull(if (pairing) 30_000L else 60_000L) {
-                while (true) {
-                    awaitRelease()
-                    currentCoroutineContext().ensureActive()
-                    val result = CompletableDeferred<Boolean>()
-                    synchronized(this@SonyGattClient) {
-                        check(!closed && gatt == null) { "索尼蓝牙连接已结束" }
-                        opening = result
-                        gatt = device.connectGatt(context, false, this@SonyGattClient)
-                            ?: throw sonyGattFailure(name, GattFailure.NOT_STARTED, connecting = true)
-                    }
-                    if (result.await()) break
+            while (true) {
+                withTimeoutOrNull(remaining) { awaitRelease() } ?: timeout()
+                currentCoroutineContext().ensureActive()
+                val result = CompletableDeferred<Boolean>()
+                synchronized(this) {
+                    if (remaining <= 0) timeout()
+                    check(!closed && gatt == null) { "索尼蓝牙连接已结束" }
+                    opening = result
+                    gatt = device.connectGatt(context, false, this)
+                        ?: throw sonyGattFailure(name, GattFailure.NOT_STARTED, connecting = true)
                 }
-                true
+                // MTU completion can move the deadline while this attempt is suspended. Keep waiting on the same client.
+                var connected: Boolean?
+                do {
+                    val left = remaining
+                    if (left <= 0) timeout()
+                    connected = withTimeoutOrNull(left) { result.await() }
+                } while (connected == null)
+                if (connected) return
             }
-            if (complete == null) throw sonyGattFailure(name, GattFailure.TIMEOUT, connecting = true)
         } catch (failure: Exception) { close(); throw failure }
     }
 
@@ -81,7 +92,12 @@ internal class SonyGattClient(
     }
 
     @Synchronized override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-        if (gatt === this.gatt && phase == Phase.MTU) discover(gatt)
+        if (gatt !== this.gatt || phase != Phase.MTU) return
+        if (pairing && !mtuWindowStarted) {
+            mtuWindowStarted = true
+            openingDeadline = SystemClock.elapsedRealtime() + 30_000L
+        }
+        discover(gatt)
     }
 
     private fun discover(gatt: BluetoothGatt) {
