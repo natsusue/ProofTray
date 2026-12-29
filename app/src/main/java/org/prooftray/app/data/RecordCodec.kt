@@ -48,12 +48,14 @@ internal object RecordCodec {
         putNullable("stackId", asset.stackId)
         put("metadataComplete", asset.metadataComplete)
         putNullable("cameraFileKey", asset.cameraFileKey)
+        asset.cameraContentKey?.let { put("cameraContentKey", it) }
         put("inImportList", asset.inImportList)
         put("hiddenFromLibrary", asset.hiddenFromLibrary)
         putNullable("importedAtMillis", asset.importedAtMillis)
         putNullable("previewUri", asset.previewUri)
         putNullable("previewRevision", asset.previewRevision)
         putNullable("jpegCopyImportedAtMillis", asset.jpegCopyImportedAtMillis)
+        putNullable("jpeg8MpImportedAtMillis", asset.jpeg8MpImportedAtMillis)
         putNullable("derivedFromId", asset.derivedFromId)
         putNullable("companionOfId", asset.companionOfId)
         putNullable("cameraCaptureKey", asset.cameraCaptureKey)
@@ -75,6 +77,8 @@ internal object RecordCodec {
         hiddenFromLibrary = json.optBoolean("hiddenFromLibrary", false), importedAtMillis = json.longOrNull("importedAtMillis"),
         previewUri = json.stringOrNull("previewUri"), previewRevision = json.stringOrNull("previewRevision"),
         jpegCopyImportedAtMillis = json.longOrNull("jpegCopyImportedAtMillis"),
+        jpeg8MpImportedAtMillis = json.longOrNull("jpeg8MpImportedAtMillis"),
+        cameraContentKey = json.stringOrNull("cameraContentKey"),
         derivedFromId = json.stringOrNull("derivedFromId"), companionOfId = json.stringOrNull("companionOfId"),
         cameraCaptureKey = json.stringOrNull("cameraCaptureKey") ?: cameraCaptureKey(
             json.optString("sourceId", "local"), json.optString("name"), json.longOrNull("capturedAtMillis")

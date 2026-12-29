@@ -51,7 +51,12 @@ internal fun cameraPhoto(
     val bytes = info.getLong("size")
     val sonyMedia = info.optString("sonyMedia")
     val sonyPath = info.optString("sonyPath")
-    val id = cameraObjectId(info, sourceId)
+    val contentKey = info.optString("sonyMaterial").takeIf { it.isNotEmpty() && sonyPath.isNotEmpty() }?.let {
+        cameraFileKey(sourceId, "sony:$storage/$it/$sonyPath", name, bytes, null)
+    }
+    // Selection timestamps describe the list. They are never exposure times or persistent file identifiers.
+    val selectionKey = contentKey?.takeIf { sonyMedia.startsWith("selection:") }
+    val id = selectionKey ?: cameraObjectId(info, sourceId)
     val time = if (info.has("sonyTime")) info.getLong("sonyTime") else runCatching {
         LocalDateTime.parse(captured.take(15), DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss"))
             .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
@@ -63,9 +68,10 @@ internal fun cameraPhoto(
         id = id, uri = previewUri ?: "prooftray-remote://$id", name = name, format = format, sizeBytes = bytes,
         capturedAtMillis = time, width = info.getInt("width").takeIf { it > 0 }, height = info.getInt("height").takeIf { it > 0 },
         camera = cameraName, sourceId = sourceId, folder = folder, downloadState = DownloadState.REMOTE,
-        cameraFileKey = cameraFileKey(sourceId, if (sonyPath.isEmpty()) card else folder, name, bytes, time),
-        inImportList = true, previewUri = previewUri,
+        cameraFileKey = selectionKey ?: cameraFileKey(sourceId, if (sonyPath.isEmpty()) card else folder, name, bytes, time),
+        cameraContentKey = contentKey,
+        inImportList = !sonyMedia.startsWith("selection:"), previewUri = previewUri,
         cameraCaptureKey = cameraCaptureKey(sourceId, name, time)
     )
-    return RemotePhoto(asset, handle, storage, sourceId, captured)
+    return RemotePhoto(asset, handle, storage, sourceId, captured, sonyVersion = if (info.has("sonyVersion")) info.getInt("sonyVersion") else null)
 }

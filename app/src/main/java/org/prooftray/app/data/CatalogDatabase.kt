@@ -12,6 +12,8 @@ import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.SavedFilter
 import org.prooftray.app.domain.jpegRepresentationKey
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.representationKey
 
 internal fun protectsExportDirectory(task: JSONObject, address: String): Boolean {
     if (task.optString("destinationUri") != address) return false
@@ -21,11 +23,11 @@ internal fun protectsExportDirectory(task: JSONObject, address: String): Boolean
     }
 }
 
-internal class CatalogDatabase private constructor(context: Context) : SQLiteOpenHelper(context.applicationContext, "prooftray.db", null, 3) {
+internal class CatalogDatabase private constructor(context: Context) : SQLiteOpenHelper(context.applicationContext, "prooftray.db", null, 4) {
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE photos (id TEXT PRIMARY KEY, uri TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE filters (id TEXT PRIMARY KEY, name TEXT NOT NULL, payload TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE export_tasks (id TEXT PRIMARY KEY, position INTEGER NOT NULL, payload TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS photos (id TEXT PRIMARY KEY, uri TEXT NOT NULL UNIQUE, payload TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS filters (id TEXT PRIMARY KEY, name TEXT NOT NULL, payload TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS export_tasks (id TEXT PRIMARY KEY, position INTEGER NOT NULL, payload TEXT NOT NULL)")
         createImportHistory(db)
     }
 
@@ -42,6 +44,11 @@ internal class CatalogDatabase private constructor(context: Context) : SQLiteOpe
             }
         }
         if (oldVersion < 3) migrateCompanionLinks(db)
+        if (oldVersion in 2..3) {
+            // The other process may already have completed its first open while this process waited for the SQLite transaction.
+            val present = db.rawQuery("SELECT * FROM camera_imports LIMIT 0", null).use { it.getColumnIndex("content_key") >= 0 }
+            if (!present) db.execSQL("ALTER TABLE camera_imports ADD COLUMN content_key TEXT")
+        }
     }
 
     private fun migrateCompanionLinks(db: SQLiteDatabase) {
@@ -67,21 +74,35 @@ internal class CatalogDatabase private constructor(context: Context) : SQLiteOpe
         buildList {
             while (cursor.moveToNext()) {
                 val asset = RecordCodec.decodeAsset(JSONObject(cursor.getString(0)))
-                add(asset.copy(importedAtMillis = asset.importedAtMillis ?: asset.cameraFileKey?.let(history::get),
+                add(asset.copy(importedAtMillis = asset.importedAtMillis ?: asset.cameraFileKey?.let(history::get)
+                    ?: asset.cameraContentKey?.let(history::get),
                     jpegCopyImportedAtMillis = if (asset.derivedFromId == null && asset.companionOfId == null) {
                         history[jpegRepresentationKey(asset)]
+                            ?: asset.cameraContentKey?.let { history[representationKey(it, DownloadVariant.CAMERA_JPEG)] }
+                    } else null,
+                    jpeg8MpImportedAtMillis = if (asset.derivedFromId == null && asset.companionOfId == null) {
+                        history[jpegRepresentationKey(asset, DownloadVariant.CAMERA_JPEG_8MP)]
+                            ?: asset.cameraContentKey?.let { history[representationKey(it, DownloadVariant.CAMERA_JPEG_8MP)] }
                     } else null))
             }
         }
     }
 
     private fun createImportHistory(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE camera_imports (file_key TEXT PRIMARY KEY, imported_at INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS camera_imports (file_key TEXT PRIMARY KEY, imported_at INTEGER NOT NULL, content_key TEXT)")
     }
 
     fun importHistory(): Map<String, Long> = readableDatabase.query(
-        "camera_imports", arrayOf("file_key", "imported_at"), null, null, null, null, null
-    ).use { cursor -> buildMap { while (cursor.moveToNext()) put(cursor.getString(0), cursor.getLong(1)) } }
+        "camera_imports", arrayOf("file_key", "imported_at", "content_key"), null, null, null, null, null
+    ).use { cursor ->
+        buildMap {
+            while (cursor.moveToNext()) {
+                val timestamp = cursor.getLong(1)
+                put(cursor.getString(0), timestamp)
+                if (!cursor.isNull(2)) put(cursor.getString(2), timestamp)
+            }
+        }
+    }
 
     fun importHistoryCount(): Long = readableDatabase.rawQuery("SELECT COUNT(*) FROM camera_imports", null).use {
         check(it.moveToFirst())
@@ -95,9 +116,15 @@ internal class CatalogDatabase private constructor(context: Context) : SQLiteOpe
         check(db.update("photos", values, "id = ?", arrayOf(asset.id)) == 1) { "无法更新照片记录" }
     }
 
-    fun rememberImport(key: String, timestamp: Long, db: SQLiteDatabase = writableDatabase) {
-        val values = ContentValues().apply { put("file_key", key); put("imported_at", timestamp) }
+    fun rememberImport(key: String, timestamp: Long, db: SQLiteDatabase = writableDatabase, contentKey: String? = null) {
+        val values = ContentValues().apply { put("file_key", key); put("imported_at", timestamp); put("content_key", contentKey) }
         db.insertWithOnConflict("camera_imports", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    /** Enrich an existing import only. Browsing cannot recreate a cleared history entry or change its date. */
+    fun linkImport(key: String, contentKey: String, db: SQLiteDatabase) {
+        val values = ContentValues().apply { put("content_key", contentKey) }
+        db.update("camera_imports", values, "file_key = ? AND content_key IS NULL", arrayOf(key))
     }
 
     fun deleteAsset(id: String, db: SQLiteDatabase = writableDatabase) { db.delete("photos", "id = ?", arrayOf(id)) }

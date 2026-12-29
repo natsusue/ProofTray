@@ -19,6 +19,7 @@ internal fun mergeCameraAsset(previous: PhotoAsset?, incoming: PhotoAsset, reset
     if (previous == null) return incoming
     if (previous.downloadState == DownloadState.DOWNLOADED && incoming.downloadState != DownloadState.DOWNLOADED) {
         return previous.withMissingCaptureFrom(incoming).copy(inImportList = incoming.inImportList,
+            cameraContentKey = previous.cameraContentKey ?: incoming.cameraContentKey,
             previewUri = incoming.previewUri ?: previous.previewUri, previewRevision = incoming.previewRevision ?: previous.previewRevision,
             sourceOrientation = previous.sourceOrientation ?: incoming.sourceOrientation)
     }

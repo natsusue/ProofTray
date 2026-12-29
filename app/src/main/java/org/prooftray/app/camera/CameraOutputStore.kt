@@ -1,0 +1,138 @@
+package org.prooftray.app.camera
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.provider.MediaStore.MediaColumns
+import java.io.IOException
+import org.prooftray.app.data.GalleryPublisher
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
+import org.prooftray.app.domain.PhotoAsset
+import org.prooftray.app.domain.jpegRepresentationKey
+import org.prooftray.app.domain.photoMimeType
+import org.prooftray.app.domain.representationKey
+
+internal class CameraOutputException(message: String) : IOException(message)
+
+internal fun CameraDownload.outputAsset(): PhotoAsset {
+    val source = photo.asset
+    if (variant == DownloadVariant.ORIGINAL) return source
+    val size = if (variant == DownloadVariant.CAMERA_JPEG_8MP) "8M" else "2M"
+    val stem = source.name.substringBeforeLast('.').replace(Regex("[\\\\/:*?\"<>|]"), "_").take(80)
+    val key = jpegRepresentationKey(source, variant)
+    val extension = if (portableFormat == MediaFormat.HEIF) "heif" else "jpg"
+    return source.copy(id = key, name = "${stem}_ProofTray_$size.$extension", format = portableFormat, cameraFileKey = key,
+        cameraContentKey = source.cameraContentKey?.let { representationKey(it, variant) },
+        inImportList = false, previewUri = null, hiddenFromLibrary = false, derivedFromId = null, companionOfId = source.id)
+}
+
+internal data class CameraOutput(val uri: Uri, val stamp: String, val pending: Boolean, val bytes: Long)
+
+/** The older external collection URI and external_primary may address the same MediaStore row. */
+internal fun cameraOutputId(uri: String?): Long? = uri?.substringBefore('?')?.trimEnd('/')?.substringAfterLast('/')?.toLongOrNull()
+
+/** The journal is an address book, never proof that a MediaStore row is writable. */
+internal class CameraOutputStore(context: Context, private val gallery: GalleryPublisher) {
+    private val resolver = context.applicationContext.contentResolver
+    private val owner = context.packageName
+    private val projection = buildList {
+        add(MediaColumns.IS_PENDING)
+        add(MediaColumns.OWNER_PACKAGE_NAME)
+        add(MediaColumns.RELATIVE_PATH)
+        add(MediaColumns.DISPLAY_NAME)
+        add(MediaColumns.DATE_ADDED)
+        if (Build.VERSION.SDK_INT >= 30) add(MediaColumns.GENERATION_ADDED)
+    }.toTypedArray()
+
+    fun create(task: CameraDownload): CameraOutput {
+        check(task.outputUri == null)
+        val file = task.outputAsset()
+        val uri = resolver.insert(GalleryPublisher.collection, ContentValues().apply {
+            put(MediaColumns.DISPLAY_NAME, file.name)
+            put(MediaColumns.MIME_TYPE, requireNotNull(photoMimeType(file.name)) { "无法确定机身文件格式" })
+            put(MediaColumns.RELATIVE_PATH, GalleryPublisher.relativePath)
+            put(MediaColumns.IS_PENDING, 1)
+        }) ?: throw CameraOutputException("无法创建相册待写入文件")
+        return pending(task.copy(outputUri = uri.toString()), creating = true)
+    }
+
+    fun inspect(task: CameraDownload, creating: Boolean = false): CameraOutput {
+        val uri = Uri.parse(requireNotNull(task.outputUri))
+        val collection = uri.buildUpon().path(uri.path?.substringBeforeLast('/')).build()
+        if ((collection != GalleryPublisher.collection && collection != MediaStore.Images.Media.EXTERNAL_CONTENT_URI) ||
+            uri.lastPathSegment?.toLongOrNull()?.let { it > 0 } != true) unverified()
+        val row = resolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst() || (0 until cursor.columnCount).any { cursor.isNull(it) }) unverified()
+            if (cursor.getString(1) != owner || cursor.getString(2).trimEnd('/') != GalleryPublisher.relativePath) unverified()
+            val added = cursor.getLong(4)
+            val generation = if (Build.VERSION.SDK_INT >= 30) cursor.getLong(5) else 0L
+            val stamp = "$added/$generation"
+            if (task.outputStamp != null && task.outputStamp != stamp) unverified()
+            if (!creating && task.outputStamp == null && !matchesCameraOutputName(task.outputAsset().name, cursor.getString(3))) unverified()
+            val pending = when (cursor.getInt(0)) { 1 -> true; 0 -> false; else -> unverified() }
+            CameraOutput(uri, stamp, pending, 0)
+        } ?: unverified()
+        val length = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: unverified()
+        if (length < 0L) unverified()
+        return row.copy(bytes = length)
+    }
+
+    fun pending(task: CameraDownload, creating: Boolean = false): CameraOutput {
+        val output = inspect(task, creating)
+        if (!output.pending) throw CameraOutputException("相册已发布该文件，仅允许核对导入记录")
+        return output
+    }
+
+    fun openPending(task: CameraDownload): ParcelFileDescriptor {
+        val row = pending(task)
+        // Never use a truncating open mode. Check the row again after obtaining the descriptor.
+        val descriptor = resolver.openFileDescriptor(row.uri, "rw") ?: unverified()
+        return try {
+            if (pending(task).stamp != row.stamp) unverified()
+            descriptor
+        } catch (failure: Exception) {
+            descriptor.close()
+            throw failure
+        }
+    }
+
+    fun readPending(task: CameraDownload): ParcelFileDescriptor =
+        resolver.openFileDescriptor(pending(task).uri, "r") ?: unverified()
+
+    private fun condition(row: CameraOutput): Pair<String, Array<String>> {
+        val where = "${MediaColumns.IS_PENDING} = 1 AND ${MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaColumns.DATE_ADDED} = ?"
+        val args = arrayOf(owner, row.stamp.substringBefore('/'))
+        return if (Build.VERSION.SDK_INT >= 30) "$where AND ${MediaColumns.GENERATION_ADDED} = ?" to (args + row.stamp.substringAfter('/'))
+        else where to args
+    }
+
+    fun publish(task: CameraDownload) {
+        val row = pending(task)
+        if (row.bytes <= 0 || row.bytes != task.preparedBytes) throw CameraOutputException("待发布照片长度已变化，已保留文件")
+        val (where, args) = condition(row)
+        gallery.publish(row.uri, where, args)
+    }
+
+    /** Called only from an explicit cancellation confirmed in the task UI. */
+    fun removeConfirmedPending(task: CameraDownload) {
+        check(task.cancelRequested && task.status == DownloadStatus.CANCELLED)
+        val row = pending(task)
+        val (where, args) = condition(row)
+        if (resolver.delete(row.uri, where, args) != 1) unverified()
+    }
+
+    private fun unverified(): Nothing = throw CameraOutputException("无法确认相册文件仍属于此任务，已保留原文件")
+}
+
+/** Older journals do not store the MediaStore generation. Accept the original name or a system collision suffix. */
+internal fun matchesCameraOutputName(expected: String, actual: String): Boolean {
+    val name = actual.replaceFirst(Regex("^\\.pending-[0-9]+-"), "")
+    if (name == expected) return true
+    val stem = Regex.escape(expected.substringBeforeLast('.'))
+    val extension = Regex.escape(expected.substringAfterLast('.', ""))
+    return Regex("$stem \\([0-9]+\\)\\.$extension").matches(name)
+}

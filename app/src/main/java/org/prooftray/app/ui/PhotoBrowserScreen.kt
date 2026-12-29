@@ -89,6 +89,7 @@ internal enum class OriginalState(val badge: String?, val detail: String) {
     QUEUED("等待导入", "原片等待导入"),
     IMPORTED("已导入", "原片已导入"),
     JPEG_ONLY("仅 JPEG", "手机只有 JPEG · 原片在相机"),
+    HEIF_ONLY("仅 HEIF", "手机只有 HEIF · 原片在相机"),
     LOCAL(null, "手机文件"),
     NO_ORIGINAL("无原片", "原片不在手机")
 }
@@ -127,6 +128,7 @@ private fun originalState(
     return when {
         originalOnPhone || !fromCamera -> OriginalState.LOCAL
         asset.companionOfId != null && asset.format == MediaFormat.JPEG -> OriginalState.JPEG_ONLY
+        asset.companionOfId != null && asset.format == MediaFormat.HEIF -> OriginalState.HEIF_ONLY
         else -> OriginalState.NO_ORIGINAL
     }
 }

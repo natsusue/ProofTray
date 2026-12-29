@@ -25,6 +25,17 @@ class DownloadPolicyTest {
         assertTrue(tracker.observe(setOf(1L, 2L)).isEmpty())
     }
 
+    @Test fun aBurstCanDrainAcrossBatchesWithoutAnotherCatalogRead() {
+        val tracker = NewObjectTracker()
+        tracker.observe(setOf(1L))
+        tracker.observe((1L..13L).toSet())
+        tracker.nextBatch(10).forEach(tracker::acknowledge)
+        assertTrue(tracker.hasPending)
+        assertEquals(listOf(12L, 13L), tracker.nextBatch(10))
+        tracker.nextBatch(10).forEach(tracker::acknowledge)
+        assertFalse(tracker.hasPending)
+    }
+
     @Test fun cardChangesAndNewSessionsRebuildTheBaseline() {
         val tracker = NewObjectTracker()
         tracker.observe(setOf(1L, 2L))

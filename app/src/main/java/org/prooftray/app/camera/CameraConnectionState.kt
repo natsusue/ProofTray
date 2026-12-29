@@ -1,5 +1,15 @@
 package org.prooftray.app.camera
 
+import org.prooftray.app.domain.SavedCamera
+
+/** A manual Wi-Fi route may lead to a different camera from the one selected for Bluetooth. */
+internal fun CameraState.matchesSelection(target: SavedCamera?): Boolean {
+    if (!connected) return true
+    if (activeCameraId != null) return target != null && target.id == activeCameraId && target.make == make
+    if (target == null) return true
+    return target.make == make && (target.wifiSourceId.isBlank() || target.wifiSourceId == sourceId)
+}
+
 internal data class BrowseProgress(
     val generation: Int, val indexed: Int, val total: Int, val busy: Boolean, val hasMore: Boolean,
     val photoIds: Set<String>, val message: String? = null, val stopped: Boolean = false, val readId: Long = 0,
@@ -12,7 +22,9 @@ internal fun CameraState.disconnected(nextGeneration: Int, reason: String? = nul
     connectionTrail = if (reason == null) emptyList() else connectionTrail,
     connectionPhase = if (reason == null) ConnectionPhase.IDLE else ConnectionPhase.FAILED,
     stage = if (reason == null) "相机未连接" else "连接已断开", message = reason, pairingCode = null,
-    sourceId = "", activeCameraId = null, hasMore = false, catalogIds = emptySet(), catalogError = null, catalogStopped = false,
+    sourceId = "", activeCameraId = null, sonyHotspotPrompt = false, sonySelectionOnce = false, hasMore = false,
+    wifiMode = null, recovering = false, sonyBatch = null, sessionDetails = null, sonyPtpReady = false, nikonWmu = false,
+    catalogIds = emptySet(), catalogError = null, catalogStopped = false,
     catalogDates = emptyList(), catalogStartDay = null, make = CameraMake.OTHER, pairingTarget = null,
     protocolDiagnostic = if (reason == null) null else protocolDiagnostic
 )

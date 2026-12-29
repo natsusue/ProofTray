@@ -48,7 +48,7 @@ internal fun SelectionBar(
     val haptic = LocalHapticFeedback.current
     var markingMenu by remember { mutableStateOf(false) }
     var ratingMenu by remember { mutableStateOf(false) }
-    val portable = variant == DownloadVariant.CAMERA_JPEG
+    val portable = variant != DownloadVariant.ORIGINAL
     val importCount = batchLimit?.let { minOf(visible.size, it) } ?: visible.size
     val needsCamera = portable || visible.any { it.downloadState != DownloadState.DOWNLOADED }
     Surface(color = MaterialTheme.colorScheme.background) {
@@ -102,7 +102,7 @@ internal fun SelectionBar(
                     needsCamera && !connected && importCount > 0 -> PrimaryAction("连接相机", onCamera)
                     else -> {
                         val kind = when {
-                            portable -> "便携 JPEG"
+                            portable -> "便携副本"
                             visible.isNotEmpty() && visible.all { it.format == MediaFormat.RAW } -> " RAW"
                             else -> "原片"
                         }

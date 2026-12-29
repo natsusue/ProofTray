@@ -116,7 +116,8 @@ internal fun SettingsScreen(
                 }
                 SettingsSection.IMPORT -> {
                     if (settings.sonySelected) Text("索尼机身仅支持导入原格式原片")
-                    else ChoiceRow(DownloadVariant.entries, settings.manualVariant, DownloadVariant::label, actions.onSetManualVariant)
+                    else ChoiceRow(listOf(DownloadVariant.ORIGINAL, DownloadVariant.CAMERA_JPEG), settings.manualVariant,
+                        DownloadVariant::label, actions.onSetManualVariant)
                     Text("每批加载与导入上限", style = MaterialTheme.typography.labelLarge)
                     CatalogBatchOptions(state.camera.catalogBatchSize, actions.onSetBatchSize)
                     ImportHistoryControl(state, actions.onClearImportHistory)

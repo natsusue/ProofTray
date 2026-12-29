@@ -19,11 +19,12 @@ import org.prooftray.app.domain.photoMimeType
 internal class GalleryPublisher(context: Context) {
     private val appContext = context.applicationContext
     private val resolver = appContext.contentResolver
-    private val preferences = appContext.getSharedPreferences("gallery-index", Context.MODE_PRIVATE)
+    private val galleryIndex = if (android.app.Application.getProcessName().endsWith(":camera")) "camera-gallery-index" else "gallery-index"
+    private val preferences = appContext.getSharedPreferences(galleryIndex, Context.MODE_PRIVATE)
     private val scanScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    fun publish(output: Uri) {
-        check(resolver.update(output, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1) {
+    fun publish(output: Uri, selection: String? = null, args: Array<String>? = null) {
+        check(resolver.update(output, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, selection, args) == 1) {
             "图片写入完成，但相册保存未完成"
         }
         // Scanning is best effort after publication; a scan failure must never discard an already published photo.

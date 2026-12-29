@@ -180,9 +180,9 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
     val filtering = state.filter.hasConditions()
     val hasPhotos = state.catalog.groups.isNotEmpty()
     val pendingTasks = state.tasks.count { it.status.taskView() == TaskView.ACTIVE } +
-        state.camera.tasks.count { it.status.taskView() == TaskView.ACTIVE }
+        state.camera.tasks.count { it.taskView() == TaskView.ACTIVE }
     val failedTasks = state.tasks.count { it.status.taskView() == TaskView.FAILED } +
-        state.camera.tasks.count { it.status.taskView() == TaskView.FAILED }
+        state.camera.tasks.count { it.taskView() == TaskView.FAILED }
     fun followTarget(target: AppTarget, photoId: String? = null) {
         showingFilters = false
         showingSaveFilter = false

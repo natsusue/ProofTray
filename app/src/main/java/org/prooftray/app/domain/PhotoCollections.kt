@@ -72,6 +72,7 @@ fun cameraCaptureKey(source: String, name: String, capturedAt: Long?): String? {
 fun PhotoAsset.importedAs(variant: DownloadVariant): Boolean = when (variant) {
     DownloadVariant.ORIGINAL -> importedAtMillis != null || downloadState == DownloadState.DOWNLOADED
     DownloadVariant.CAMERA_JPEG -> jpegCopyImportedAtMillis != null
+    DownloadVariant.CAMERA_JPEG_8MP -> jpeg8MpImportedAtMillis != null
 }
 
 fun collectionAssets(

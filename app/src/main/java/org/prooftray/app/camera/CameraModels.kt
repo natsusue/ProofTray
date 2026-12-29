@@ -2,6 +2,7 @@ package org.prooftray.app.camera
 
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
 
 enum class CameraMode { AP, STA }
 enum class CameraMake { NIKON, SONY, OTHER }
@@ -33,25 +34,37 @@ data class CameraState(
     val connecting: Boolean = false, val connectionPhase: ConnectionPhase = ConnectionPhase.IDLE, val bluetoothAssisted: Boolean = false,
     val connectionTrail: List<ConnectionPhase> = emptyList(), val connectionMake: CameraMake = CameraMake.OTHER,
     val make: CameraMake = CameraMake.OTHER, val protocolDiagnostic: String? = null, val manuallyDisconnected: Boolean = false,
-    val sonyControlConnected: Boolean = false, val pairingTarget: BleCamera? = null, val activeCameraId: String? = null
+    val sonyControlConnected: Boolean = false, val pairingTarget: BleCamera? = null, val activeCameraId: String? = null,
+    val sonyHotspotPrompt: Boolean = false, val sonyTransferReady: Boolean = false, val sonyNearby: Boolean = false,
+    val sonySelectionOnce: Boolean = false, val sonyNotificationsActive: Boolean = false, val standbyIssue: String? = null,
+    val wifiMode: CameraMode? = null, val recovering: Boolean = false, val sonyBatch: Int? = null,
+    val lastDisconnect: String? = null, val sessionDetails: String? = null, val sonyPtpReady: Boolean = false,
+    val nikonWmu: Boolean = false
 ) {
+    val selectionOffered: Boolean get() = sonyTransferReady || sonyPtpReady
     val canConnect: Boolean get() = !connecting
     val readingCatalog: Boolean get() = connected && !connecting && busy
     val canAutoLoadCatalog: Boolean get() = connected && !connecting && !busy && hasMore && !catalogStopped && catalogError == null
 }
-data class RemotePhoto(val asset: PhotoAsset, val handle: Long, val storage: Long, val cameraIdentity: String, val captured: String)
+data class RemotePhoto(val asset: PhotoAsset, val handle: Long, val storage: Long, val cameraIdentity: String, val captured: String,
+                       val sonySelection: Long? = null, val volume: String? = null, val sonyVersion: Int? = null)
 enum class DownloadStatus { QUEUED, RUNNING, WAITING, COMPLETED, CANCELLED }
 enum class DownloadChannel { WIFI, BLUETOOTH }
 data class CameraDownload(
     val id: String, val photo: RemotePhoto, val status: DownloadStatus = DownloadStatus.QUEUED,
     val received: Long = 0, val outputUri: String? = null, val message: String = "等待导入",
     val variant: DownloadVariant = DownloadVariant.ORIGINAL, val automatic: Boolean = false, val payloadBytes: Long = 0,
-    val channel: DownloadChannel = DownloadChannel.WIFI
+    val channel: DownloadChannel = DownloadChannel.WIFI, val outputStamp: String? = null, val preparedBytes: Long = 0,
+    val resumeOnConnect: Boolean = false, val cancelRequested: Boolean = false, val protectedOutput: Boolean = false,
+    val portableFormat: MediaFormat = MediaFormat.JPEG, val syncedBytes: Long = received, val requestedVariant: DownloadVariant = variant,
+    val batchId: String = id, val confirmResume: Boolean = false
 ) {
     val expectedBytes: Long get() = if (variant == DownloadVariant.ORIGINAL) photo.asset.sizeBytes else payloadBytes
     val pending: Boolean get() = status == DownloadStatus.QUEUED || status == DownloadStatus.RUNNING || status == DownloadStatus.WAITING
+    val awaitingResume: Boolean get() = status == DownloadStatus.WAITING && !protectedOutput &&
+        (confirmResume || resumeOnConnect || preparedBytes > 0L || (photo.sonySelection != null && !photo.cameraIdentity.startsWith("session:")))
     val canClearHistory: Boolean get() = status == DownloadStatus.COMPLETED ||
-        (status in setOf(DownloadStatus.WAITING, DownloadStatus.CANCELLED) && outputUri == null)
+        (status in setOf(DownloadStatus.WAITING, DownloadStatus.CANCELLED) && outputUri == null && !awaitingResume && !protectedOutput)
 }
 
 data class AutoDownloadState(

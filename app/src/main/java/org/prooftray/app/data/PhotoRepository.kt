@@ -13,6 +13,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import java.io.File
+import java.io.RandomAccessFile
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -36,7 +38,16 @@ class PhotoRepository private constructor(context: Context) {
     private val resolver = appContext.contentResolver
     private val database = CatalogDatabase.get(appContext)
     private val previews = PhotoPreviewStore(appContext)
-    private val mutex = sharedMutex
+    private val mutex = CatalogAccess(appContext)
+
+    /** Serialize the entire read/merge/write sequence across the UI and camera processes, including rating edits. */
+    private class CatalogAccess(context: Context) {
+        private val lockFile = File(context.noBackupFilesDir, "photo-catalog.lock")
+
+        suspend fun <T> withLock(action: () -> T): T = sharedMutex.withLock {
+            RandomAccessFile(lockFile, "rw").use { file -> file.channel.lock().use { action() } }
+        }
+    }
 
     suspend fun loadAssets(): List<PhotoAsset> = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -117,7 +128,8 @@ class PhotoRepository private constructor(context: Context) {
         val parsed = readAsset(uri).withMissingCaptureFrom(asset)
         previews.recover(parsed.copy(id = asset.id, sourceId = asset.sourceId, folder = asset.folder,
             capturedAtMillis = asset.capturedAtMillis ?: parsed.capturedAtMillis, downloadState = DownloadState.DOWNLOADED,
-            cameraFileKey = asset.cameraFileKey, inImportList = asset.inImportList, previewUri = asset.previewUri,
+            cameraFileKey = asset.cameraFileKey, cameraContentKey = asset.cameraContentKey, inImportList = asset.inImportList,
+            previewUri = asset.previewUri,
             previewRevision = asset.previewRevision,
             importedAtMillis = System.currentTimeMillis(), cameraCaptureKey = asset.cameraCaptureKey,
             derivedFromId = asset.derivedFromId, companionOfId = asset.companionOfId))
@@ -132,14 +144,28 @@ class PhotoRepository private constructor(context: Context) {
             db.beginTransaction()
             try {
                 assets.forEach { incoming ->
+                    if (!previewOnly && incoming.downloadState == DownloadState.DOWNLOADED) {
+                        val indexed = database.assetForUri(incoming.uri)
+                        check(indexed == null || (indexed.id == incoming.id && indexed.cameraFileKey == incoming.cameraFileKey)) {
+                            "相册文件已关联其他照片，原图库记录已保留"
+                        }
+                    }
                     val previous = database.assetForId(incoming.id)
                     val asset = if (previewOnly) {
                         mergeCameraPreview(previous, incoming) ?: return@forEach
                     } else mergeCameraAsset(previous, incoming, resetQueued)
-                    val merged = asset.copy(importedAtMillis = asset.importedAtMillis ?: asset.cameraFileKey?.let(history::get))
+                    val importedAt = asset.importedAtMillis ?: asset.cameraFileKey?.let(history::get) ?: asset.cameraContentKey?.let(history::get)
+                    val merged = asset.copy(importedAtMillis = importedAt)
                     // Only a newly received file records an import; browsing existing local rows must not recreate a cleared ledger.
                     if (!previewOnly && incoming.downloadState == DownloadState.DOWNLOADED) {
-                        merged.cameraFileKey?.let { database.rememberImport(it, merged.importedAtMillis ?: System.currentTimeMillis(), db) }
+                        merged.cameraFileKey?.let {
+                            database.rememberImport(it, importedAt ?: System.currentTimeMillis(), db, merged.cameraContentKey)
+                        }
+                    }
+                    val key = merged.cameraFileKey
+                    val content = merged.cameraContentKey
+                    if (!previewOnly && key != null && content != null && key in history && content !in history) {
+                        database.linkImport(key, content, db)
                     }
                     database.putAsset(merged, db)
                 }
@@ -257,8 +283,10 @@ class PhotoRepository private constructor(context: Context) {
                         id = previous.id, uri = if (previous.uri == asset.uri || canRead(previous.uri)) previous.uri else asset.uri,
                         rating = previous.rating, pickState = previous.pickState, tags = previous.tags,
                         sourceId = previous.sourceId, folder = previous.folder, cameraFileKey = previous.cameraFileKey,
+                        cameraContentKey = previous.cameraContentKey,
                         inImportList = previous.inImportList, previewUri = previous.previewUri, importedAtMillis = previous.importedAtMillis,
-                        jpegCopyImportedAtMillis = previous.jpegCopyImportedAtMillis, derivedFromId = previous.derivedFromId,
+                        jpegCopyImportedAtMillis = previous.jpegCopyImportedAtMillis, jpeg8MpImportedAtMillis = previous.jpeg8MpImportedAtMillis,
+                        derivedFromId = previous.derivedFromId,
                         companionOfId = previous.companionOfId,
                         cameraCaptureKey = previous.cameraCaptureKey, stackId = previous.stackId
                     )

@@ -7,8 +7,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.PhotoAsset
+import org.prooftray.app.domain.SavedCamera
 
 class CameraConnectionStateTest {
+    @Test fun aManualRouteCannotCarryAnotherCamerasAutomaticWork() {
+        val target = SavedCamera("selected", CameraMake.SONY, "Sony", "paired", wifiSourceId = "body")
+        val active = CameraState(connected = true, make = CameraMake.SONY, sourceId = "body")
+        assertTrue(active.matchesSelection(target))
+        assertFalse(active.copy(make = CameraMake.NIKON).matchesSelection(target))
+        assertFalse(active.copy(sourceId = "different").matchesSelection(target))
+        assertFalse(active.copy(activeCameraId = "other").matchesSelection(target))
+    }
+
     @Test fun catalogBusyDoesNotDisableReconnect() {
         assertTrue(CameraState(connected = false, busy = true).canConnect)
         assertTrue(CameraState(connected = true, busy = true).canConnect)
