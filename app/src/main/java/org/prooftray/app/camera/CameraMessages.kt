@@ -98,8 +98,8 @@ internal fun decodeLocation(data: JSONObject) = with(data) {
     LocationSyncState(getBoolean("running"), getString("message"), if (has("accuracy")) getDouble("accuracy").toFloat() else null, getLong("sent"))
 }
 
-internal fun encodeDay(day: SonyCaptureDay) = JSONObject().put("slot", day.slot).put("date", day.localMillis)
-internal fun decodeDay(data: JSONObject) = SonyCaptureDay(data.getInt("slot"), data.getLong("date"))
+internal fun encodeDay(day: CameraCaptureDay) = JSONObject().put("slot", day.slot).put("date", day.localMillis)
+internal fun decodeDay(data: JSONObject) = CameraCaptureDay(data.getInt("slot"), data.getLong("date"))
 
 internal fun encodeStatus(value: CameraState) = JSONObject().apply {
     put("connected", value.connected); put("busy", value.busy); put("cameraName", value.cameraName); put("stage", value.stage)
@@ -189,7 +189,7 @@ internal class CameraStatusReader {
     private var current = CameraState()
     private var tasks: MutableList<TransferUiState>? = null
     private var ids: MutableSet<String>? = null
-    private var dates: MutableList<SonyCaptureDay>? = null
+    private var dates: MutableList<CameraCaptureDay>? = null
 
     fun apply(packet: JSONObject): CameraState? {
         packet.optJSONArray("tasks")?.let { entries ->

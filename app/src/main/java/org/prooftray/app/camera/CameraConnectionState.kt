@@ -14,7 +14,7 @@ internal fun CameraState.matchesSelection(target: SavedCamera?): Boolean {
 internal data class BrowseProgress(
     val generation: Int, val indexed: Int, val total: Int, val busy: Boolean, val hasMore: Boolean,
     val photoIds: Set<String>, val message: String? = null, val stopped: Boolean = false, val readId: Long = 0,
-    val dates: List<SonyCaptureDay> = emptyList(), val startDay: SonyCaptureDay? = null
+    val dates: List<CameraCaptureDay> = emptyList(), val startDay: CameraCaptureDay? = null
 )
 
 /** Disconnecting releases UI work flags; download tasks and user pause choices remain intact. */

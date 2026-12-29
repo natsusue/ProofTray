@@ -76,8 +76,7 @@ class CameraLocationService : Service() {
             controller.state.map { Triple(it.connected, it.sonyControlConnected, it.manuallyDisconnected) }
                 .distinctUntilChanged().collect { wake.trySend(Unit) }
         }
-        scope.launch { controller.sonyLocationChanges.collect { wake.trySend(Unit) } }
-        scope.launch { controller.nikonLocationRequests.collect { wake.trySend(Unit) } }
+        scope.launch { controller.locationChanges.collect { wake.trySend(Unit) } }
         scope.launch {
             settings.state.map { listOf(it.locationSync, it.sonySelected, it.selectedAddress, it.powerProfile, it.nikonStationLocation) }
                 .distinctUntilChanged().collect { wake.trySend(Unit) }
@@ -89,6 +88,8 @@ class CameraLocationService : Service() {
                 val manual = sampleRequested
                 if (manual) failures = 0
                 sampleRequested = false
+                var period: Long? = null
+                var sampling: CameraLocationChannel? = null
                 try {
                     val channel = withContext(Dispatchers.IO) { controller.location.prepare(owner, manual) }
                     if (channel == null) {
@@ -97,24 +98,27 @@ class CameraLocationService : Service() {
                         wake.receive()
                         continue
                     }
-                    if (!channel.requested() && !manual) {
+                    period = channel.periodSeconds
+                    if (!channel.requested(manual)) {
                         withContext(Dispatchers.IO) { controller.location.clear(owner) }
-                        report(if (channel.sony) "机身已暂停位置关联，请在机身确认后点「恢复同步」" else "等待相机位置请求，GPS 处于待机")
+                        report(channel.idleMessage)
                         wake.receive()
                         continue
                     }
                     // Connection setup may wake the loop; sample against the now-bound session.
                     wake.tryReceive()
-                    if (!channel.isCurrent() || (channel.sony && !channel.requested())) continue
-                    nikonFixActive = !channel.sony
+                    if (!channel.isCurrent() || !channel.requested(manual)) continue
+                    sampling = channel
+                    channel.sampling(true)
                     report("获取当前位置")
                     val fix = freshLocation(channel.maxAgeNanos)
                     if (fix == null) {
                         withContext(Dispatchers.IO) { controller.location.clear(owner) }
-                        if (!channel.isCurrent() || (channel.sony && !channel.requested()) || sampleRequested) continue
+                        if (!channel.isCurrent() || !channel.requested(manual) || sampleRequested) continue
                         failures = (failures + 1).coerceAtMost(3)
                         report("未取得新鲜且准确的位置；已停止发送旧坐标")
                     } else {
+                        if (!channel.isCurrent() || !channel.requested(manual)) continue
                         val route = withContext(Dispatchers.IO) {
                             val altitude = fix.altitude.takeIf { fix.hasAltitude() && it.isFinite() && kotlin.math.abs(it) <= 32767 } ?: Double.NaN
                             controller.location.sync(channel,
@@ -130,10 +134,9 @@ class CameraLocationService : Service() {
                     runCatching { withContext(Dispatchers.IO) { controller.location.clear(owner) } }
                     failures = (failures + 1).coerceAtMost(3)
                     report("位置同步等待重试：${error.message}")
-                } finally { nikonFixActive = false }
+                } finally { sampling?.sampling(false) }
                 if (sampleRequested) continue
-                val selected = settings.state.value
-                val seconds = if (selected.sonySelected) 10L else selected.powerProfile.locationSeconds.toLong()
+                val seconds = period ?: settings.state.value.powerProfile.locationSeconds.toLong()
                 val interval = (seconds * (1 shl failures)).coerceAtMost(900)
                 withTimeoutOrNull(interval * 1000L) { wake.receive() }
             }
@@ -197,8 +200,6 @@ class CameraLocationService : Service() {
     }
 
     companion object {
-        @Volatile internal var nikonFixActive = false
-            private set
         private val mutableState = MutableStateFlow(LocationSyncState())
         val state = mutableState.asStateFlow()
         fun startFromForeground(context: Context) { context.startForegroundService(Intent(context, CameraLocationService::class.java)) }

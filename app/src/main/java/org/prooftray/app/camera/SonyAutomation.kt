@@ -19,7 +19,7 @@ internal class SonyAutomation(
     private val report: (Boolean, String) -> Unit
 ) {
     private val selection = SonySelectionReceiver(host, repository, ::pushStatus)
-    private val legacy = CameraObjectReceiver(host, settings, repository, ::differenceStatus)
+    private val legacy = CameraObjectReceiver(host, repository, ::differenceStatus, retryable = ::sonyCatalogBusy)
     private var receiving = false
     private var lastDifference: String? = null
 
@@ -101,7 +101,7 @@ internal class SonyAutomation(
                 busy.reset()
                 changes.files
             } catch (error: Exception) {
-                if (!retryableCatalogError(error)) throw error
+                if (!sonyCatalogBusy(error)) throw error
                 val timeout = busy.next()
                 differenceStatus(true, if (timeout != null) "等待机身写卡，准备补查" else "存储卡尚未就绪，等待通知或手动刷新")
                 link.awaitCatalogChange(observed, timeout)

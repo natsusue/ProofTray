@@ -36,6 +36,19 @@ internal data class SonyFileRef(val slot: Int, val content: Long, val file: Int)
     fun finish() = longArrayOf(content, selector, 0, 0, 0x8000_0001L)
 }
 
+/** Contents uses file selectors. Older MTP bodies offer image properties and the standard thumbnail. */
+internal fun sonyPreviewRequests(handle: Long, ref: SonyFileRef?, detailed: Boolean, rejected: Set<Int>): List<Pair<Int, LongArray>> =
+    buildList {
+        if (ref != null) {
+            add(SONY_PREVIEW to ref.preview(detailed))
+            if (detailed) add(SONY_PREVIEW to ref.preview(false))
+        } else {
+            if (detailed) add(0x9803 to longArrayOf(handle, SONY_SCREEN_PROP.toLong()))
+            add(0x9803 to longArrayOf(handle, SONY_THUMB_PROP.toLong()))
+            add(thumbnailRequest(handle))
+        }
+    }.filterNot { it.first in rejected }
+
 private val ptpTime = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss", Locale.ROOT).withZone(ZoneOffset.UTC)
 
 /** Both Sony list formats carry the same 32-byte UMID. Unassigned fields must never collapse unrelated photos. */
@@ -53,10 +66,12 @@ internal data class SonyMediaFile(
         put("name", path.substringAfterLast('/')); put("size", size); put("format", format); put("parent", directory)
         put("storage", ref.slot); put("width", width); put("height", height)
         put("captured", if (createdLocal > 0) ptpTime.format(Instant.ofEpochMilli(createdLocal)) else "")
-        if (createdUtc > 0) put("sonyTime", createdUtc)
-        put("sonyMedia", media); put("sonyPath", path); put("sonyModified", modifiedUtc)
-        materialId?.let { put("sonyMaterial", it) }
-        managementVersion?.let { put("sonyVersion", it) }
+        if (createdUtc > 0) put("captureUtc", createdUtc)
+        put("mediaId", media); put("filePath", path); put("modifiedUtc", modifiedUtc)
+        put("selection", media.startsWith("selection:"))
+        // Keep the exact pre-migration namespace of Sony material keys, including the storage slot.
+        if (path.isNotEmpty()) materialId?.takeIf { it.isNotEmpty() }?.let { put("materialPath", "sony:${ref.slot}/$it/$path") }
+        managementVersion?.let { put("catalogVersion", it) }
     }
 }
 

@@ -14,7 +14,8 @@ import org.prooftray.app.domain.MediaFormat
 
 internal fun nikonPtpLink(
     network: Network?, host: String, port: Int, mode: CameraMode, disconnected: (Throwable) -> Unit = {}, diagnostic: (String) -> Unit = {}
-): PtpLink = PtpLink(host, port, mode, DirectPtpTransport(network, host, port, CameraMake.NIKON), disconnected, diagnostic) {
+): PtpLink = PtpLink(host, port, mode,
+    DirectPtpTransport(network, host, port, connectTimeout = 30_000, commandTimeout = NIKON_COMMAND_TIMEOUT_MS), disconnected, diagnostic) {
     NikonPtpSession(it)
 }
 
@@ -243,9 +244,11 @@ internal class NikonPtpSession(link: PtpLink, private val alreadyOpen: Boolean =
         error("相机不支持便携副本导入，请选择原格式")
     }
 
+    override val previewPolicy = PreviewPolicy(interleaved = true, recoverOrientation = true)
+
     override fun preview(photo: RemotePhoto, detailed: Boolean, checkActive: () -> Unit): CameraPreview {
         val handle = photo.handle
-        val candidates = synchronized(lock) { previewCommands(detailed, operations, true, rejectedPreviewOperations) }
+        val candidates = synchronized(lock) { nikonPreviewCommands(detailed, operations, rejectedPreviewOperations) }
         val level = if (detailed) "detail" else "grid"
         val budget = NikonImageBudget()
         var best: CameraPreview? = null

@@ -2,12 +2,9 @@ package org.prooftray.app.camera
 
 import java.io.IOException
 
-internal class SonyCatalogNotReady : IllegalStateException("相机照片目录暂不可读，请等待机身完成存储卡准备后刷新")
+internal fun sonyCatalogBusy(error: Exception) = error is SonyCatalogNotReady || error.busyBeforeData()
 
-internal fun orderedSonyDates(dates: List<SonyCaptureDay>, direction: CatalogDirection): List<SonyCaptureDay> {
-    val byDay = if (direction == CatalogDirection.OLDEST) compareBy(SonyCaptureDay::epochDay) else compareByDescending(SonyCaptureDay::epochDay)
-    return dates.sortedWith(byDay.thenBy(SonyCaptureDay::slot))
-}
+internal class SonyCatalogNotReady : IllegalStateException("相机照片目录暂不可读，请等待机身完成存储卡准备后刷新")
 
 /** A Sony difference request uses UTC on every page, including the first page after reconnecting. */
 internal class SonyCatalogChanges(
@@ -50,7 +47,7 @@ internal class SonyCatalogChanges(
 internal class SonyContentsCatalog(private val read: (Int, LongArray) -> ByteArray, private val slots: () -> List<Int>) {
     private val files = mutableMapOf<Long, SonyMediaFile>()
 
-    inner class Cursor internal constructor(val dates: List<SonyCaptureDay>, startAt: SonyCaptureDay?) {
+    inner class Cursor internal constructor(val dates: List<CameraCaptureDay>, startAt: CameraCaptureDay?) {
         private var dateIndex = if (startAt == null) 0 else dates.indexOf(startAt).also {
             require(it >= 0) { "所选卡槽的拍摄日期已变化，请刷新目录" }
         }
@@ -84,8 +81,8 @@ internal class SonyContentsCatalog(private val read: (Int, LongArray) -> ByteArr
         }
     }
 
-    fun cursor(onlySlot: Int? = null, direction: CatalogDirection = CatalogDirection.NEWEST, startAt: SonyCaptureDay? = null): Cursor {
-        val dates = mutableListOf<SonyCaptureDay>()
+    fun cursor(onlySlot: Int? = null, direction: CatalogDirection = CatalogDirection.NEWEST, startAt: CameraCaptureDay? = null): Cursor {
+        val dates = mutableListOf<CameraCaptureDay>()
         var readable = false
         for (slot in onlySlot?.let { listOf(it) } ?: slots()) {
             val values = try { sonyDates(read(SONY_DATES, longArrayOf(slot.toLong()))) }
@@ -94,10 +91,10 @@ internal class SonyContentsCatalog(private val read: (Int, LongArray) -> ByteArr
                 throw error
             }
             readable = true
-            dates += values.map { SonyCaptureDay(slot, it) }
+            dates += values.map { CameraCaptureDay(slot, it) }
         }
         if (!readable && onlySlot == null) throw SonyCatalogNotReady()
-        return Cursor(orderedSonyDates(dates, direction), startAt)
+        return Cursor(orderedCameraDates(dates, direction), startAt)
     }
 
     fun page(slot: Int, time: Long, limit: Int, local: Boolean = true): SonyContentPage {

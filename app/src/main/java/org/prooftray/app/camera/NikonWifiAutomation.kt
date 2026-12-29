@@ -29,7 +29,7 @@ internal class NikonWifiAutomation(
     private val host: AutomaticTransferHost, private val settings: AppSettingsRepository, private val repository: PhotoRepository,
     private val report: (Boolean, String) -> Unit
 ) {
-    private val receiver = CameraObjectReceiver(host, settings, repository, report)
+    private val receiver = CameraObjectReceiver(host, repository, report, incrementalEvents = true)
 
     suspend fun receiveMarked(session: CameraBrowseSession): Int {
         fun checkActive() {

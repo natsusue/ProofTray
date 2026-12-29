@@ -2,6 +2,7 @@ package org.prooftray.app.camera.runtime
 
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
+import org.prooftray.app.camera.busyBeforeData
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.domain.DownloadVariant
 

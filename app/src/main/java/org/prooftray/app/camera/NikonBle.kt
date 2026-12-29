@@ -44,7 +44,7 @@ internal const val NIKON_DISCONNECT_MS = 10_000L
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
 internal class NikonBle(
-    private val context: Context, private val scope: CoroutineScope, private val identities: CameraIdentityStore, val scanner: NikonBleScanner
+    private val context: Context, private val scope: CoroutineScope, private val identities: NikonIdentity, val scanner: NikonBleScanner
 ) {
     private val adapter = context.getSystemService(BluetoothManager::class.java).adapter
     private val mutableState = scanner.state

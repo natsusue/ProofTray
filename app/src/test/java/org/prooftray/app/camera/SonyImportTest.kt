@@ -182,8 +182,9 @@ class SonyImportTest {
     @Test fun sonyDoesNotInheritNikonBluetoothDownloadsOrCollidingOperations() {
         assertEquals(CameraMake.SONY, ptpCameraMake("Sony Corporation", 6))
         assertEquals(CameraMake.NIKON, ptpCameraMake("Nikon Corporation", 10))
-        val commands = previewCommands(true, setOf(GET_FHD_PICTURE, GET_LSS_IMAGE), false, emptySet())
-        assertEquals(listOf(GET_THUMB), commands.map { it.operation })
+        val commands = sonyPreviewRequests(42, null, detailed = true, rejected = emptySet())
+        assertEquals(listOf(0x9803, 0x9803, GET_THUMB), commands.map { it.first })
+        assertEquals(listOf(GET_THUMB), sonyPreviewRequests(42, null, true, setOf(0x9803)).map { it.first })
         assertFalse(AppSettings(autoDownload = true).withCamera(SavedCamera("1", CameraMake.SONY, "Sony", "sony")).automaticEnabled)
         assertTrue(AppSettings(autoDownload = true).automaticEnabled)
     }

@@ -16,8 +16,8 @@ import org.junit.Test
 class PtpSessionTest {
     @Test fun guidOrderIsSpecificToTheInitiatorProtocol() {
         val identity = UUID.fromString("00010203-0405-0607-0809-0a0b0c0d0e0f")
-        assertArrayEquals(ByteArray(16) { it.toByte() }, ptpClientGuid(identity, CameraMake.NIKON))
-        assertArrayEquals(byteArrayOf(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8), ptpClientGuid(identity, CameraMake.SONY))
+        assertArrayEquals(ByteArray(16) { it.toByte() }, ptpClientGuid(identity))
+        assertArrayEquals(byteArrayOf(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8), sonyClientGuid(identity))
     }
 
     @Test fun sonyProbeOnlyRunsInsideACommandAndCannotExtendItsTimeout() {

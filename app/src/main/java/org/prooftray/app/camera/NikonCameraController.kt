@@ -1,6 +1,7 @@
 package org.prooftray.app.camera
 
 import android.util.Log
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -10,7 +11,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.prooftray.app.camera.nikon.NikonWifiTransfers
 import org.prooftray.app.camera.runtime.CameraImports
@@ -23,6 +23,7 @@ import org.prooftray.app.domain.SavedCamera
 internal class NikonReports {
     val standbyAllowed = MutableStateFlow(true)
     val automatic = MutableStateFlow(AutoDownloadState())
+    val locationSample = AtomicReference<Any?>()
     val locationRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 }
 
@@ -42,7 +43,7 @@ internal class NikonCameraController(
     private val context = host.context
     private val scope = host.scope
     private val settings = host.settings
-    private val identities = host.identities
+    private val identities = host.identities.nikon
     private val state = host.camera
     private val mutableState = host.state
     override val camera get() = state
@@ -549,54 +550,14 @@ internal class NikonCameraController(
         val control = ble.locationSession()
         val wifi = wifiSession()
         return when {
-            control != null && ble.state.value.connectedAddress == selected.controlAddress -> NikonBleLocationChannel(owner, ble, control, current)
+            control != null && ble.state.value.connectedAddress == selected.controlAddress ->
+                NikonBleLocationChannel(owner, reports, ble, control, current)
             wifi?.link?.make == CameraMake.NIKON && wifi.link.nikon.supportsLocation() &&
                 (!wifi.link.nikon.station || selected.nikonStationLocation) ->
-                NikonWifiLocationChannel(owner, wifi, host.requests, ::wifiSession) {
+                NikonWifiLocationChannel(owner, reports, wifi, host.requests, ::wifiSession) {
                     current() && (!wifi.link.nikon.station || settings.state.value.nikonStationLocation)
                 }
             else -> null
         }
-    }
-}
-
-private fun nikonLocationPayload(fix: CameraLocationFix?): ByteArray =
-    if (fix == null) NativePtp.location(0.0, 0.0, Double.NaN, 0, 0, false)
-    else NativePtp.location(fix.latitude, fix.longitude, fix.altitude, fix.timeMillis, 0, true)
-
-private class NikonBleLocationChannel(
-    owner: Any, private val ble: NikonBle, private val session: Int, private val selected: () -> Boolean
-) : CameraLocationChannel(owner) {
-    private var sent = false
-    override fun isCurrent() = selected() && ble.locationSession() == session
-    override fun requested() = ble.state.value.locationRequested
-    override suspend fun send(fix: CameraLocationFix): String {
-        sent = true
-        ble.updateLocation(nikonLocationPayload(fix), session)
-        return "BLE"
-    }
-    override suspend fun clear() {
-        if (sent && ble.locationSession() == session) ble.updateLocation(nikonLocationPayload(null), session)
-        sent = false
-    }
-}
-
-private class NikonWifiLocationChannel(
-    owner: Any, private val wifi: CameraBrowseSession, private val requests: Mutex,
-    private val currentWifi: () -> CameraBrowseSession?, private val selected: () -> Boolean
-) : CameraLocationChannel(owner) {
-    private var sent = false
-    private fun sameSession() = currentWifi()?.let { it.link === wifi.link && it.generation == wifi.generation } == true
-    override fun isCurrent() = selected() && sameSession()
-    override fun requested() = true
-    override suspend fun send(fix: CameraLocationFix): String = requests.withLock {
-        check(isCurrent()) { "相机会话已更换" }
-        sent = true
-        wifi.link.nikon.updateLocation(nikonLocationPayload(fix))
-        "Wi-Fi"
-    }
-    override suspend fun clear() = requests.withLock {
-        if (sent && sameSession()) wifi.link.nikon.updateLocation(nikonLocationPayload(null))
-        sent = false
     }
 }

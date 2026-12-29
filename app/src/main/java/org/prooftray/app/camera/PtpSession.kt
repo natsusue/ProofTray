@@ -15,7 +15,7 @@ import org.prooftray.app.domain.DownloadVariant
 
 internal open class PtpInitFailure(message: String, cause: Throwable? = null) : IOException(message, cause)
 
-internal class PtpDirectory(val dates: List<SonyCaptureDay>, val hasMore: () -> Boolean, val next: () -> List<Long>)
+internal class PtpDirectory(val dates: List<CameraCaptureDay>, val hasMore: () -> Boolean, val next: () -> List<Long>)
 
 /** Standard PTP behavior. An identified camera has exactly one session for the lifetime of the transport. */
 internal abstract class PtpSession(protected val link: PtpLink, val make: CameraMake) : Closeable {
@@ -28,6 +28,7 @@ internal abstract class PtpSession(protected val link: PtpLink, val make: Camera
         get() = link.operations
         set(value) { link.operations = value }
 
+    open fun initiatorGuid(identity: UUID) = ptpClientGuid(identity)
     open val clientName: String get() = "Android Device"
     open val countFromZero: Boolean get() = false
     open suspend fun beforeConnect() = Unit
@@ -42,6 +43,7 @@ internal abstract class PtpSession(protected val link: PtpLink, val make: Camera
     open suspend fun <T> browse(block: suspend () -> T): T = browsing.withLock { block() }
     open val catalogDegraded: Boolean get() = false
     open fun restoreEvents(stillWanted: () -> Boolean) = false
+    open val previewPolicy = PreviewPolicy()
     open fun photoHeader(photo: RemotePhoto): ByteArray? = null
 
     protected fun identifyBeforeSession() {
@@ -75,7 +77,7 @@ internal abstract class PtpSession(protected val link: PtpLink, val make: Camera
         }
     }
 
-    open fun directory(direction: CatalogDirection, day: SonyCaptureDay?): PtpDirectory? = null
+    open fun directory(direction: CatalogDirection, day: CameraCaptureDay?): PtpDirectory? = null
     open val hasMediaIdentity: Boolean get() = false
     open fun storageIds(): LongArray = NativePtp.handles(link.data(0x1004))
     open fun objectHandles(storage: Long): LongArray = NativePtp.handles(link.data(0x1007, longArrayOf(storage, 0, 0)))
@@ -134,9 +136,10 @@ internal abstract class PtpSession(protected val link: PtpLink, val make: Camera
 
     open fun preview(photo: RemotePhoto, detailed: Boolean, checkActive: () -> Unit): CameraPreview {
         checkActive()
-        val bytes = synchronized(lock) { link.data(GET_THUMB, longArrayOf(photo.handle)) }
+        val (operation, parameters) = thumbnailRequest(photo.handle)
+        val bytes = synchronized(lock) { link.data(operation, parameters) }
         val info = PreviewImageInfo.read(bytes) ?: error("相机没有返回可解码的预览；可尝试导入原片后查看")
         val extension = if (info.mimeType.startsWith("image/hei")) "heic" else "jpg"
-        return CameraPreview(bytes, info.dimensions, GET_THUMB, extension)
+        return CameraPreview(bytes, info.dimensions, operation, extension)
     }
 }

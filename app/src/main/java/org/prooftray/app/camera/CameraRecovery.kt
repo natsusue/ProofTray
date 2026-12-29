@@ -26,16 +26,6 @@ internal fun validateCameraFile(recorded: RemotePhoto, current: RemotePhoto, rec
     }
 }
 
-/** A newly enumerated file must not replace the identity saved with the previous checkpoint. */
-internal fun RemotePhoto.matchesOffer(other: RemotePhoto): Boolean {
-    if (cameraIdentity != other.cameraIdentity || storage != other.storage || captured != other.captured ||
-        asset.id != other.asset.id || asset.cameraFileKey != other.asset.cameraFileKey || asset.sizeBytes != other.asset.sizeBytes ||
-        asset.name != other.asset.name || catalogVersion != other.catalogVersion ||
-        (asset.cameraContentKey != null && asset.cameraContentKey != other.asset.cameraContentKey)) return false
-    if (selectionStamp == other.selectionStamp) return true
-    return selectionStamp != null && other.selectionStamp != null && (asset.cameraContentKey != null || captured.isNotBlank())
-}
-
 /** Only the volume label is relevant. Free capacity and the number of remaining shots change during a transfer. */
 internal fun ptpVolumeLabel(bytes: ByteArray): String? {
     if (bytes.size < 28) return null

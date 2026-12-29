@@ -26,14 +26,13 @@ internal interface PtpTransport : Closeable {
     fun replacementEvents(): PtpPipe = throw IOException("当前传输协议不能单独重建事件通道")
 }
 
-/** Nikon and manual standard PTP/IP connections keep the two independent sockets and retry each one separately. */
+/** A direct PTP/IP route opens the command and event sockets independently. */
 internal class DirectPtpTransport(
-    private val network: Network?, private val host: String, private val port: Int, make: CameraMake
+    private val network: Network?, private val host: String, private val port: Int,
+    private val connectTimeout: Int = 15_000, private val commandTimeout: Int = 30_000
 ) : PtpTransport {
     private val resources = mutableSetOf<Socket>()
     private val closed = CountDownLatch(1)
-    private val connectTimeout = if (make == CameraMake.NIKON) 30_000 else 15_000
-    private val commandTimeout = if (make == CameraMake.NIKON) NIKON_COMMAND_TIMEOUT_MS else 30_000
 
     override fun open(event: Boolean): PtpPipe {
         var attempt = 0

@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
@@ -15,6 +16,8 @@ import kotlinx.coroutines.ensureActive
 import okio.AsyncTimeout
 import org.json.JSONObject
 import org.prooftray.app.data.PreviewImageInfo
+
+internal fun sonyClientGuid(identity: UUID) = ptpClientGuid(identity, ByteOrder.LITTLE_ENDIAN)
 
 internal fun sonyPtpLink(
     network: Network?, host: String, port: Int, mode: CameraMode, access: SonyAccess? = null, info: SonyDescription? = null,
@@ -32,6 +35,7 @@ internal class SonyPtpSession(
     private val ownsSonyHotspot: Boolean = false, private val initialSelection: Boolean = false,
     private val entry: SonyEntry = SonyEntry.MANUAL, private val authorize: suspend (SonyDescription) -> Unit
 ) : PtpSession(link, CameraMake.SONY) {
+    override fun initiatorGuid(identity: UUID) = sonyClientGuid(identity)
     override val clientName get() = Build.MODEL.orEmpty().take(39).ifBlank { "Android Device" }
     override val countFromZero = true
     val transferGate = SonyTransferGate()
@@ -292,7 +296,7 @@ internal class SonyPtpSession(
         }
     }
 
-    override fun directory(direction: CatalogDirection, day: SonyCaptureDay?): PtpDirectory? = synchronized(lock) {
+    override fun directory(direction: CatalogDirection, day: CameraCaptureDay?): PtpDirectory? = synchronized(lock) {
         val cursor = sonyContents?.cursor(direction = direction, startAt = day) ?: return@synchronized null
         PtpDirectory(cursor.dates, { cursor.hasMore }) { synchronized(lock) { cursor.next() } }
     }
@@ -396,19 +400,7 @@ internal class SonyPtpSession(
                 "照片目录已更换，请刷新后查看预览"
             }
         }
-        val requests = when {
-            file != null -> buildList {
-                add(SONY_PREVIEW to file.ref.preview(detailed))
-                if (detailed) add(SONY_PREVIEW to file.ref.preview(false))
-            }
-            else -> buildList {
-                if (0x9803 !in rejectedPreviewOperations) {
-                    if (detailed) add(0x9803 to longArrayOf(handle, SONY_SCREEN_PROP.toLong()))
-                    add(0x9803 to longArrayOf(handle, SONY_THUMB_PROP.toLong()))
-                }
-                add(GET_THUMB to longArrayOf(handle))
-            }
-        }
+        val requests = sonyPreviewRequests(handle, file?.ref, detailed, rejectedPreviewOperations)
         var best: CameraPreview? = null
         for ((op, params) in requests) {
             if (op in rejectedPreviewOperations) continue

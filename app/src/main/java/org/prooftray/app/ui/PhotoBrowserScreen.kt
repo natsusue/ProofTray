@@ -66,9 +66,9 @@ import kotlinx.coroutines.flow.collectLatest
 import org.prooftray.app.camera.CameraMake
 import org.prooftray.app.camera.CameraState
 import org.prooftray.app.camera.ConnectionPhase
-import org.prooftray.app.camera.SonyCaptureDay
+import org.prooftray.app.camera.CameraCaptureDay
 import org.prooftray.app.camera.catalogDirection
-import org.prooftray.app.camera.orderedSonyDates
+import org.prooftray.app.camera.orderedCameraDates
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.FilterSpec
@@ -209,7 +209,7 @@ internal fun PhotoBrowserScreen(
             TextButton(onClick = onFilters) { Text("更多筛选") }
             CatalogSortMenu(filter.sortOrder) { actions.onFilterChange(filter.copy(sortOrder = it)) }
             if (importing && state.camera.connected && state.camera.make == CameraMake.SONY && state.camera.catalogDates.isNotEmpty()) {
-                SonyDatePicker(state.camera, filter.sortOrder, actions.onJumpToDay)
+                CameraDatePicker(state.camera, filter.sortOrder, actions.onJumpToDay)
             }
             if (filtering) TextButton(onClick = { actions.onFilterChange(FilterSpec(sortOrder = filter.sortOrder)) }) { Text("重置筛选") }
         }
@@ -291,11 +291,11 @@ private fun CatalogPrefetch(grid: LazyGridState, state: LibraryUiState, entries:
 }
 
 @Composable
-private fun SonyDatePicker(camera: CameraState, sort: SortOrder, onDay: (SonyCaptureDay) -> Unit) {
+private fun CameraDatePicker(camera: CameraState, sort: SortOrder, onDay: (CameraCaptureDay) -> Unit) {
     var open by remember(camera.generation) { mutableStateOf(false) }
     TextButton(onClick = { open = true }) { Text("日期") }
     if (!open) return
-    val dates = remember(camera.catalogDates, sort) { orderedSonyDates(camera.catalogDates, sort.catalogDirection()) }
+    val dates = remember(camera.catalogDates, sort) { orderedCameraDates(camera.catalogDates, sort.catalogDirection()) }
     AlertDialog(onDismissRequest = { open = false }, title = { Text("跳到拍摄日期") }, text = {
         LazyColumn(Modifier.heightIn(max = 360.dp)) {
             items(dates, key = { "${it.slot}:${it.localMillis}" }) { day ->

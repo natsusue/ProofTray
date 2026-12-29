@@ -21,7 +21,7 @@ import org.prooftray.app.camera.BleState
 import org.prooftray.app.camera.CameraConnection
 import org.prooftray.app.camera.CameraEndpoint
 import org.prooftray.app.camera.CameraState
-import org.prooftray.app.camera.SonyCaptureDay
+import org.prooftray.app.camera.CameraCaptureDay
 import org.prooftray.app.camera.AutoDownloadState
 import org.prooftray.app.camera.LocationSyncState
 import org.prooftray.app.domain.AppSettings
@@ -155,7 +155,7 @@ data class LibraryActions(
     val onLoadMoreCamera: () -> Unit,
     val onAutoLoadMoreCamera: (Long) -> Unit,
     val onStopCatalogRead: () -> Unit,
-    val onJumpToDay: (SonyCaptureDay) -> Unit,
+    val onJumpToDay: (CameraCaptureDay) -> Unit,
     val onClearImportList: () -> Unit,
     val onClearImportHistory: () -> Unit,
     val onRemoveFromImport: () -> Unit,

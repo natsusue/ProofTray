@@ -9,7 +9,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.prooftray.app.camera.CatalogRetry
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
-import org.prooftray.app.camera.SonyCatalogNotReady
 import org.prooftray.app.camera.SonySelectionSession
 import org.prooftray.app.camera.SonySelectionSignal
 import org.prooftray.app.camera.SonySelectionState
@@ -19,11 +18,11 @@ import org.prooftray.app.camera.runtime.ImportNotices
 import org.prooftray.app.camera.runtime.TransferTimers
 import org.prooftray.app.camera.runtime.WifiScheduler
 import org.prooftray.app.camera.runtime.WifiTransfers
-import org.prooftray.app.camera.runtime.busyBeforeData
 import org.prooftray.app.camera.runtime.failed
 import org.prooftray.app.camera.runtime.original
 import org.prooftray.app.camera.runtime.portable
 import org.prooftray.app.camera.sony
+import org.prooftray.app.camera.sonyCatalogBusy
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.camera.task.TaskEdit
 import org.prooftray.app.camera.task.TransferExecution
@@ -114,7 +113,7 @@ internal class SonyWifiTransfers(override val access: WifiTransfers) : WifiSched
                 continue
             }
             val result = access.receive(task, allowed = { gate.accepts(task) }, interrupted = { current, error ->
-                val retry = if (error.busyBeforeData() || error is SonyCatalogNotReady) timers.busy(current) else null
+                val retry = if (sonyCatalogBusy(error)) timers.busy(current) else null
                 retry ?: current.failed(error)
             }) { work, photo -> receive(work, photo) { access.awaitReady(work) } }
             if (result?.status != DownloadStatus.QUEUED) timers.finished(task.id)
@@ -155,7 +154,7 @@ internal class SonyWifiTransfers(override val access: WifiTransfers) : WifiSched
             if (task.status != DownloadStatus.QUEUED) return task.status
             var wait: Long? = null
             val result = access.receive(task, allowed = ::current, interrupted = { active, error ->
-                val timeout = if (current() && (error.busyBeforeData() || error is SonyCatalogNotReady)) retries.next() else null
+                val timeout = if (current() && sonyCatalogBusy(error)) retries.next() else null
                 wait = timeout
                 if (timeout != null) active.copy(status = DownloadStatus.QUEUED, message = "机身忙，${timeout / 1000} 秒后重试")
                 else active.waitForSource()

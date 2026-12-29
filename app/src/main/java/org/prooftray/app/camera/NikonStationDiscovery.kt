@@ -31,7 +31,7 @@ internal fun stationEndpoint(name: String, host: String, port: Int, apps: ByteAr
 
 @Suppress("DEPRECATION")
 internal class NikonStationDiscovery(
-    context: Context, private val scope: CoroutineScope, private val identities: CameraIdentityStore, private val routes: CameraNetwork,
+    context: Context, private val scope: CoroutineScope, private val identities: NikonIdentity, private val routes: CameraNetwork,
     private val discoveryError: (String) -> Unit
 ) {
     private data class ServiceKey(val name: String, val network: Network?)

@@ -40,7 +40,7 @@ internal class ManualCameraConnection(
         val config = route.connection
         attempt.progress(ConnectionPhase.PTP, "Wi-Fi 已就绪，正在识别相机")
         var identified: IdentifiedCamera? = null
-        val direct = DirectPtpTransport(route.network, route.host, config.port, CameraMake.OTHER)
+        val direct = DirectPtpTransport(route.network, route.host, config.port)
         val ptp = PtpLink(route.host, config.port, config.mode, direct, attempt::socketFailed, attempt::diagnostic) { link ->
             UnidentifiedPtpSession(link) { make, opened ->
                 attempt.checkCurrent()
@@ -50,7 +50,7 @@ internal class ManualCameraConnection(
                 owner.protocol
             }
         }
-        attempt.open(ptp) { ptp.connect(host.identities.initiator(config)) }
+        attempt.open(ptp) { ptp.connect(host.identities.ptpGuid()) }
         attempt.resetBrowser()
         attempt.locked {
             val owner = identified
@@ -63,7 +63,8 @@ internal class ManualCameraConnection(
             val identity = attempt.verifyCamera(null, null)
             lease = WifiLease(route, null, identity, routeId)
             val session = attempt.publish(identity, config.mode, ::StandardWifiTransfers)
-            val receiver = CameraObjectReceiver(host, host.settings, PhotoRepository.get(host.context), attempt::report)
+            val receiver = CameraObjectReceiver(host, PhotoRepository.get(host.context), attempt::report,
+                pollInterval = { host.settings.state.value.powerProfile.pollSeconds * 1000L })
             attempt.watch(session) {
                 host.settings.state.map { it.originalWifiPolicy() }.distinctUntilChanged().collectLatest { policy ->
                     if (policy != null) receiver.run(session, policy) else attempt.report(false, "自动导入未开启")

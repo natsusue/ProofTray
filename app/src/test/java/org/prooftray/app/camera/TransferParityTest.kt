@@ -166,7 +166,7 @@ class TransferParityTest {
         val reader = CameraStatusReader()
         val original = CameraState(connected = true, catalogBatchSize = null, sourceId = "camera", generation = 18,
             tasks = List(136) { task.copy(id = "job-$it").snapshot(200) }, catalogIds = (0..4800).map { "item-$it" }.toSet(),
-            catalogDates = listOf(SonyCaptureDay(1, 1000)), sonyBatch = 4, wifiMode = CameraMode.STA, sonyTransferReady = true)
+            catalogDates = listOf(CameraCaptureDay(1, 1000)), sonyBatch = 4, wifiMode = CameraMode.STA, sonyTransferReady = true)
         suspend fun roundTrip(input: CameraState): Int {
             val received = mutableListOf<CameraState>()
             var changed = 0

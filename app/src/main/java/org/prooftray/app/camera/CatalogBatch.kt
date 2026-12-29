@@ -18,8 +18,13 @@ internal fun SortOrder.catalogDirection() = if (this == SortOrder.OLDEST) Catalo
 internal fun orderedMtpHandles(handles: LongArray, direction: CatalogDirection): List<Long> =
     if (direction == CatalogDirection.OLDEST) handles.asList() else handles.asList().asReversed()
 
-data class SonyCaptureDay(val slot: Int, val localMillis: Long) {
+data class CameraCaptureDay(val slot: Int, val localMillis: Long) {
     val epochDay: Long = Math.floorDiv(localMillis, DAY_MILLIS)
     internal fun containsTime(localTime: Long) = Math.floorDiv(localTime, DAY_MILLIS) == epochDay
     private companion object { const val DAY_MILLIS = 86_400_000L }
+}
+
+internal fun orderedCameraDates(dates: List<CameraCaptureDay>, direction: CatalogDirection): List<CameraCaptureDay> {
+    val byDay = if (direction == CatalogDirection.OLDEST) compareBy(CameraCaptureDay::epochDay) else compareByDescending(CameraCaptureDay::epochDay)
+    return dates.sortedWith(byDay.thenBy(CameraCaptureDay::slot))
 }

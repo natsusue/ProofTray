@@ -1,5 +1,7 @@
 package org.prooftray.app.camera
 
+internal fun cameraBluetoothName(name: String?): String = name.orEmpty().substringBefore('\u0000').trim()
+
 internal fun bluetoothScanFailure(code: Int): String {
     val reason = when (code) {
         1 -> "已有相同的扫描在运行"
@@ -13,25 +15,11 @@ internal fun bluetoothScanFailure(code: Int): String {
     return "$reason（Android 扫描码 $code）"
 }
 
-internal data class NikonAdvertisement(val clientId: Int, val flags: Int)
-
-// The first four identity bytes are sent in the same order in the manufacturer record and the LSS handshake.
-internal fun nikonClientId(bytes: ByteArray): Int = java.nio.ByteBuffer.wrap(bytes).int
-
-internal fun nikonAdvertisement(payloads: List<ByteArray>): NikonAdvertisement? = payloads.filter { it.size >= 5 }
-    .map { NikonAdvertisement(nikonClientId(it), it[4].toInt() and 255) }.distinct().singleOrNull()
-
-internal fun advertisementHasTransfers(flags: Int?): Boolean = flags != null && flags and 2 != 0
-
-internal fun advertisementNeedsWake(flags: Int?): Boolean = flags != null && flags and 1 != 0 && flags and 8 == 0
-
 data class BleCamera(
     val address: String, val name: String, val classic: Boolean = false, val advertisementFlags: Int? = null,
     val make: CameraMake = CameraMake.NIKON, val pairingAvailable: Boolean = true, val advertisedClientId: Int? = null,
     val sonyBackgroundTransfer: Boolean? = null, val sonyPowered: Boolean? = null
-) {
-    val needsWakeConnection: Boolean get() = advertisementNeedsWake(advertisementFlags)
-}
+)
 
 data class BleState(
     val cameras: List<BleCamera> = emptyList(), val scanning: Boolean = false,

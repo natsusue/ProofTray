@@ -2,12 +2,12 @@ package org.prooftray.app.camera.nikon
 
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
+import org.prooftray.app.camera.busyBeforeData
 import org.prooftray.app.camera.nikonDeliveredSize
 import org.prooftray.app.camera.runtime.ImportNotices
 import org.prooftray.app.camera.runtime.TransferTimers
 import org.prooftray.app.camera.runtime.WifiScheduler
 import org.prooftray.app.camera.runtime.WifiTransfers
-import org.prooftray.app.camera.runtime.busyBeforeData
 import org.prooftray.app.camera.runtime.failed
 import org.prooftray.app.camera.runtime.original
 import org.prooftray.app.camera.runtime.portable

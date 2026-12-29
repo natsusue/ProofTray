@@ -5,7 +5,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import org.prooftray.app.camera.CatalogRetry
 import org.prooftray.app.camera.DownloadStatus
-import org.prooftray.app.camera.PtpResponseException
 import org.prooftray.app.camera.core.storage.outputAsset
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.camera.task.TransferTask
@@ -38,8 +37,6 @@ internal class TransferTimers {
         notBefore.remove(id)
     }
 }
-
-internal fun Exception.busyBeforeData() = this is PtpResponseException && receivedBytes == 0L && response in setOf(0x2013, 0x2019)
 
 internal fun TransferTask.failed(error: Exception) = copy(
     status = DownloadStatus.WAITING, resume = ResumeAction.RETRY, message = error.message ?: "传输中断，请重试"

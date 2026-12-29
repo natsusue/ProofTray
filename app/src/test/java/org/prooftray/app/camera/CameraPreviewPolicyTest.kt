@@ -8,25 +8,26 @@ import org.prooftray.app.domain.PreviewDimensions
 
 class CameraPreviewPolicyTest {
     @Test fun nikonDoesNotProbeLargeThumbnailWhenDeviceInfoOmitsIt() {
-        val commands = previewCommands(false, setOf(GET_THUMB), nikon = true, rejected = emptySet())
+        val commands = nikonPreviewCommands(false, setOf(GET_THUMB), rejected = emptySet())
         assertEquals(listOf(GET_THUMB), commands.map { it.operation })
         assertTrue(commands.first().parameters(42).contentEquals(longArrayOf(42)))
     }
 
     @Test fun unknownVendorDoesNotReceiveAnUnadvertisedNikonCommand() {
-        val commands = previewCommands(true, setOf(GET_THUMB), nikon = false, rejected = emptySet())
-        assertEquals(listOf(GET_THUMB), commands.map { it.operation })
+        val (operation, params) = thumbnailRequest(42)
+        assertEquals(GET_THUMB, operation)
+        assertTrue(params.contentEquals(longArrayOf(42)))
     }
 
     @Test fun explicitlyUnsupportedOperationsAreNotRetriedForEachPhoto() {
-        val commands = previewCommands(true, setOf(GET_LARGE_THUMB, GET_FHD_PICTURE), true, setOf(GET_LARGE_THUMB))
+        val commands = nikonPreviewCommands(true, setOf(GET_LARGE_THUMB, GET_FHD_PICTURE), setOf(GET_LARGE_THUMB))
         assertEquals(listOf(GET_FHD_PICTURE, GET_THUMB), commands.map { it.operation })
     }
 
     @Test fun gridUsesVgaAndDetailedViewUsesFullHdPortableCopy() {
         val supported = setOf(GET_LARGE_THUMB, GET_FHD_PICTURE, GET_LSS_IMAGE)
-        val grid = previewCommands(false, supported, true, emptySet())
-        val detail = previewCommands(true, supported, true, emptySet())
+        val grid = nikonPreviewCommands(false, supported, emptySet())
+        val detail = nikonPreviewCommands(true, supported, emptySet())
         assertTrue(grid.single { it.operation == GET_LSS_IMAGE }.parameters(42).contentEquals(longArrayOf(42, 1, 0)))
         assertTrue(detail.single { it.operation == GET_LSS_IMAGE }.parameters(42).contentEquals(longArrayOf(42, 3, 0)))
         assertEquals(GET_LARGE_THUMB, grid.first().operation)
@@ -38,9 +39,9 @@ class CameraPreviewPolicyTest {
         assertEquals(GET_PARTIAL_SPECIFIC_THUMB, nikonPortableCommands(operations, preferPartial = true).first().operation)
         assertEquals(GET_LSS_IMAGE, nikonPortableCommands(operations, preferPartial = false).first().operation)
         assertTrue(nikonPortableCommands(operations, true, eightMp = true).all { it.size == 4 })
-        assertEquals(1, previewCommands(false, operations, true, emptySet()).single { it.operation == GET_PARTIAL_SPECIFIC_THUMB }.size)
-        assertTrue(previewCommands(true, operations, false, emptySet()).none { it.operation == GET_PARTIAL_SPECIFIC_THUMB })
-        assertTrue(previewCommands(true, emptySet(), true, emptySet()).none { it.operation == GET_PARTIAL_SPECIFIC_THUMB })
+        assertEquals(1, nikonPreviewCommands(false, operations, emptySet()).single { it.operation == GET_PARTIAL_SPECIFIC_THUMB }.size)
+        assertTrue(sonyPreviewRequests(42, null, true, emptySet()).none { it.first == GET_PARTIAL_SPECIFIC_THUMB })
+        assertTrue(nikonPreviewCommands(true, emptySet(), emptySet()).none { it.operation == GET_PARTIAL_SPECIFIC_THUMB })
     }
 
     @Test fun successfulTinyImageStillNeedsAnUpgrade() {

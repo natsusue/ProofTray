@@ -50,7 +50,7 @@ internal fun nikonScanResult(result: ScanResult): BleCamera {
 
 @SuppressLint("MissingPermission")
 internal class NikonBleScanner(
-    private val platform: CameraBleScanner, private val settings: StateFlow<AppSettings>, private val identities: CameraIdentityStore,
+    private val platform: CameraBleScanner, private val settings: StateFlow<AppSettings>, private val identities: NikonIdentity,
     private val visible: StateFlow<Boolean>
 ) {
     val state get() = platform.state

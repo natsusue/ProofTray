@@ -33,7 +33,7 @@ internal class CameraCatalogBrowser(
         photos.clear()
     }
 
-    fun refresh(size: Int?, direction: CatalogDirection, day: SonyCaptureDay? = null, sortChanged: Boolean = false) {
+    fun refresh(size: Int?, direction: CatalogDirection, day: CameraCaptureDay? = null, sortChanged: Boolean = false) {
         reader.start(size, direction, reset = true, day = day, sortChanged = sortChanged)
     }
 
@@ -57,7 +57,7 @@ internal class CameraCatalogBrowser(
     private suspend fun <T> read(connection: CameraBrowseSession, block: () -> T): T =
         connection.link.protocol.browse { operations.withLock { requireSession(connection); block() } }
 
-    private suspend fun enumerate(connection: CameraBrowseSession, direction: CatalogDirection, day: SonyCaptureDay?): CatalogDirectory {
+    private suspend fun enumerate(connection: CameraBrowseSession, direction: CatalogDirection, day: CameraCaptureDay?): CatalogDirectory {
         val cursor = read(connection) { connection.link.protocol.directory(direction, day) }
         if (cursor != null) return CatalogDirectory(dates = cursor.dates, morePages = cursor.hasMore) {
             read(connection) { cursor.next() }

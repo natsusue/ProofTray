@@ -91,7 +91,7 @@ class SonyConnectionTest {
         }
         assertEquals(1, prompts)
         assertEquals(sonyWifiKey(id), sonyWifiKey(UUID.fromString("12345678-0000-0000-0000-000000000123")))
-        assertEquals(id, sonyResponderId(ByteArray(4) + ptpClientGuid(id, CameraMake.SONY), UUID(1, 1)))
+        assertEquals(id, sonyResponderId(ByteArray(4) + sonyClientGuid(id), UUID(1, 1)))
     }
 
     @Test fun rejectedRegistrationRequiresOneExplicitRenewalAndNeverUsesAnIpAsAnIdentity() = runBlocking {

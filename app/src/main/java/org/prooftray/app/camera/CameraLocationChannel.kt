@@ -8,10 +8,12 @@ internal data class CameraLocationFix(
 }
 
 /** A sample and its cleanup stay bound to the same camera session, including after a service restart. */
-internal abstract class CameraLocationChannel(val owner: Any, val sony: Boolean = false) {
-    val maxAgeNanos: Long get() = if (sony) SonyLocationProtocol.MAX_AGE_NANOS else 60_000_000_000L
+internal abstract class CameraLocationChannel(
+    val owner: Any, val maxAgeNanos: Long, val idleMessage: String, val periodSeconds: Long? = null
+) {
     abstract fun isCurrent(): Boolean
-    abstract fun requested(): Boolean
+    abstract fun requested(manual: Boolean): Boolean
+    open fun sampling(active: Boolean) = Unit
     open suspend fun prepare(resume: Boolean) = Unit
     abstract suspend fun send(fix: CameraLocationFix): String
     abstract suspend fun clear()

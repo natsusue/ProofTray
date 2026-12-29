@@ -45,7 +45,7 @@ import org.prooftray.app.domain.SavedCamera
 /** Bluetooth checks pending images once on connection, then waits for camera notifications instead of polling. */
 internal class NikonBluetoothAutomation(
     private val context: Context, scope: CoroutineScope, private val settings: AppSettingsRepository,
-    private val host: NikonTransferHost, reports: NikonReports
+    private val host: NikonTransferHost, private val reports: NikonReports
 ) {
     private data class Policy(
         val enabled: Boolean, val kind: AutoDownloadKind,
@@ -320,7 +320,7 @@ internal class NikonBluetoothAutomation(
                     val event = connection.transferSignals.tryReceive().getOrNull()
                     if (event == false || connection.transferStopped) break
                     if (event == true || notifications.tryReceive().isSuccess || control.imageTransferRequested) next = IdleResult.TRANSFER
-                    else if (!CameraLocationService.nikonFixActive && !state.value.transferring &&
+                    else if (reports.locationSample.get() == null && !state.value.transferring &&
                         host.imports.store.tasks.value.none { it.channel == DownloadChannel.BLUETOOTH && it.status == DownloadStatus.RUNNING }) break
                 }
             }

@@ -14,7 +14,7 @@ class SonyContentsCatalogTest {
     private val slots = mapOf(1 to listOf(third, first), 2 to listOf(second, third))
 
     private class Card(val dates: Map<Int, List<Long>>, val contents: (Int, Long) -> List<Pair<Long, Long>>) {
-        val pages = mutableListOf<SonyCaptureDay>()
+        val pages = mutableListOf<CameraCaptureDay>()
         private fun buffer(size: Int) = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
 
         fun read(operation: Int, args: LongArray): ByteArray {
@@ -30,7 +30,7 @@ class SonyContentsCatalogTest {
             assertEquals(1L, args[4])
             val slot = args[3].toInt()
             val time = args[0] or (args[1] shl 32)
-            pages += SonyCaptureDay(slot, time)
+            pages += CameraCaptureDay(slot, time)
             val entries = contents(slot, time)
             val out = buffer(148 + 200 * entries.size)
             out.position(140)
@@ -52,8 +52,8 @@ class SonyContentsCatalogTest {
     @Test fun dateOrderIsGlobalAcrossSlotsAndEqualDatesUseSlotOrder() {
         val card = Card(slots) { _, _ -> emptyList() }
         val catalog = SonyContentsCatalog(card::read) { listOf(2, 1) }
-        val newest = listOf(SonyCaptureDay(1, third), SonyCaptureDay(2, third), SonyCaptureDay(2, second), SonyCaptureDay(1, first))
-        val oldest = listOf(SonyCaptureDay(1, first), SonyCaptureDay(2, second), SonyCaptureDay(1, third), SonyCaptureDay(2, third))
+        val newest = listOf(CameraCaptureDay(1, third), CameraCaptureDay(2, third), CameraCaptureDay(2, second), CameraCaptureDay(1, first))
+        val oldest = listOf(CameraCaptureDay(1, first), CameraCaptureDay(2, second), CameraCaptureDay(1, third), CameraCaptureDay(2, third))
         for ((order, expected) in listOf(CatalogDirection.NEWEST to newest, CatalogDirection.OLDEST to oldest)) {
             card.pages.clear()
             val cursor = catalog.cursor(direction = order)
@@ -99,16 +99,16 @@ class SonyContentsCatalogTest {
     @Test fun jumpStartsAtTheExactDateAndSlotThenContinuesInTheChosenDirection() {
         val card = Card(slots) { _, _ -> emptyList() }
         val catalog = SonyContentsCatalog(card::read) { listOf(1, 2) }
-        val start = SonyCaptureDay(2, third)
+        val start = CameraCaptureDay(2, third)
         val newest = catalog.cursor(direction = CatalogDirection.NEWEST, startAt = start)
         assertEquals(4, newest.dates.size)
         while (newest.hasMore) newest.next()
-        assertEquals(listOf(start, SonyCaptureDay(2, second), SonyCaptureDay(1, first)), card.pages)
+        assertEquals(listOf(start, CameraCaptureDay(2, second), CameraCaptureDay(1, first)), card.pages)
         card.pages.clear()
         val oldest = catalog.cursor(direction = CatalogDirection.OLDEST, startAt = start)
         while (oldest.hasMore) oldest.next()
         assertEquals(listOf(start), card.pages)
-        assertThrows(IllegalArgumentException::class.java) { catalog.cursor(startAt = SonyCaptureDay(2, first)) }
+        assertThrows(IllegalArgumentException::class.java) { catalog.cursor(startAt = CameraCaptureDay(2, first)) }
     }
 
     @Test fun aFullPageWithOneTimestampAdvancesOneMillisecondWithinTheDay() {

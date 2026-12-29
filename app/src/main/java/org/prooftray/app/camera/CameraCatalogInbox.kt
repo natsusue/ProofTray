@@ -33,6 +33,3 @@ internal class CatalogRetry {
     fun next(): Long? = intervals.getOrNull(attempts)?.also { attempts++ }
     fun reset() { attempts = 0 }
 }
-
-internal fun retryableCatalogError(error: Exception): Boolean =
-    error is SonyCatalogNotReady || error is PtpResponseException && error.response in setOf(0x2013, 0x2019)

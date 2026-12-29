@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import org.prooftray.app.camera.task.TransferTask
-import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.AppSettings
 import org.prooftray.app.domain.AutoDownloadKind
@@ -38,10 +37,11 @@ internal data class WifiImportPolicy(val variant: DownloadVariant, val formats: 
         asset.cameraContentKey?.let { representationKey(it, variant) in history } == true
 }
 
-/** Standard PTP object events for Nikon and for cameras without a Sony contents catalog. */
+/** Standard PTP event enumeration. The protocol owner specifies which events carry complete handle deltas. */
 internal class CameraObjectReceiver(
-    private val host: AutomaticTransferHost, private val settings: AppSettingsRepository,
-    private val repository: PhotoRepository, private val report: (Boolean, String) -> Unit
+    private val host: AutomaticTransferHost, private val repository: PhotoRepository, private val report: (Boolean, String) -> Unit,
+    private val incrementalEvents: Boolean = false, private val retryable: (Exception) -> Boolean = Exception::busyBeforeData,
+    private val pollInterval: () -> Long? = { null }
 ) {
     suspend fun run(session: CameraBrowseSession, policy: WifiImportPolicy) {
         val link = session.link
@@ -67,7 +67,7 @@ internal class CameraObjectReceiver(
         var initial = true
         var retryFile: Long? = null
         var addedDuringRead = false
-        val genericPoll = if (link.make == CameraMake.OTHER) settings.state.value.powerProfile.pollSeconds * 1000L else null
+        val pollMillis = pollInterval()
         report(true, "正在确认已有照片，保留本次连接后到达的新拍通知")
         while (link.connected) {
             currentCoroutineContext().ensureActive()
@@ -81,7 +81,7 @@ internal class CameraObjectReceiver(
                 val timeout = when {
                     retryFile != null -> retryFile
                     link.protocol.catalogDegraded -> degraded.next()
-                    else -> genericPoll
+                    else -> pollMillis
                 }
                 if (timeout == null && link.protocol.catalogDegraded) {
                     val caller = currentCoroutineContext()
@@ -122,7 +122,7 @@ internal class CameraObjectReceiver(
                 val before = link.catalogRevision
                 observed = link.catalogSequence
                 val delta = link.catalogInbox.drain()
-                val enumerate = initial || fallback || revision != before || delta.enumerate || link.make != CameraMake.NIKON
+                val enumerate = initial || fallback || revision != before || delta.enumerate || !incrementalEvents
                 var includeKnown = initial || addedDuringRead
                 if (enumerate) {
                     while (link.connected) {
@@ -130,7 +130,7 @@ internal class CameraObjectReceiver(
                         val card = link.catalogRevision
                         val snapshot = try { link.protocol.browse { host.handles(session) } }
                         catch (error: Exception) {
-                            if (!retryableCatalogError(error)) throw error
+                            if (!retryable(error)) throw error
                             val delayMillis = busy.next()
                             report(true, if (delayMillis != null) "机身正在写卡，准备复核目录" else "机身目录仍忙，等待通知或手动刷新")
                             link.awaitCatalogChange(sequence, delayMillis)
@@ -172,7 +172,7 @@ internal class CameraObjectReceiver(
                 if (revision != link.catalogRevision || host.camera.value.paused) break
                 val photo = try { link.protocol.browse { host.photo(session, handle) } }
                 catch (error: PtpResponseException) {
-                    if (error.response !in setOf(0x2019, 0x2013, 0x2009)) throw error
+                    if (error.receivedBytes > 0 || error.response !in setOf(0x2019, 0x2013, 0x2009)) throw error
                     awaitFile(handle)
                     continue
                 }

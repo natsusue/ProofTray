@@ -288,7 +288,7 @@ class CameraClient private constructor(private val app: Application) {
     fun loadMore() = post(CameraCommand.LOAD)
     fun autoLoadMore(readId: Long) = post(CameraCommand.AUTO_LOAD) { put("read", readId) }
     fun stopCatalogRead() = post(CameraCommand.STOP_READING)
-    fun jumpToDay(day: SonyCaptureDay) = post(CameraCommand.JUMP) { put("slot", day.slot); put("date", day.localMillis) }
+    fun jumpToDay(day: CameraCaptureDay) = post(CameraCommand.JUMP) { put("slot", day.slot); put("date", day.localMillis) }
     fun requestPreview(id: String, detailed: Boolean): () -> Unit {
         val token = sequence.incrementAndGet()
         val generation = camera.value.generation

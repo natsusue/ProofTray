@@ -14,19 +14,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal class CatalogDirectory(
-    val initialHandles: List<Long> = emptyList(), val dates: List<SonyCaptureDay> = emptyList(),
+    val initialHandles: List<Long> = emptyList(), val dates: List<CameraCaptureDay> = emptyList(),
     val morePages: () -> Boolean = { false }, val nextPage: suspend () -> List<Long> = { emptyList() }
 )
 
 internal class CatalogReadSource(
-    val generation: Int, val current: () -> Boolean, val open: suspend (CatalogDirection, SonyCaptureDay?) -> CatalogDirectory,
+    val generation: Int, val current: () -> Boolean, val open: suspend (CatalogDirection, CameraCaptureDay?) -> CatalogDirectory,
     val read: suspend (Long) -> RemotePhoto?, val publish: suspend (List<RemotePhoto>) -> Unit
 )
 
 /** Commands take the mutex in submission order. Only the reader touches traversal data until cancelAndJoin completes. */
 internal class CatalogBatchReader(private val scope: CoroutineScope, private val source: () -> CatalogReadSource?,
     private val progress: (BrowseProgress) -> Unit) {
-    private class Traversal(val source: CatalogReadSource, val direction: CatalogDirection, val day: SonyCaptureDay?, val id: Long) {
+    private class Traversal(val source: CatalogReadSource, val direction: CatalogDirection, val day: CameraCaptureDay?, val id: Long) {
         var directory: CatalogDirectory? = null
         val handles = mutableListOf<Long>()
         val loaded = linkedSetOf<String>()
@@ -46,7 +46,7 @@ internal class CatalogBatchReader(private val scope: CoroutineScope, private val
     private var revision = 0L
     @Volatile private var last: BrowseProgress? = null
 
-    fun start(size: Int?, direction: CatalogDirection, reset: Boolean, day: SonyCaptureDay? = null,
+    fun start(size: Int?, direction: CatalogDirection, reset: Boolean, day: CameraCaptureDay? = null,
         autoReadId: Long? = null, sortChanged: Boolean = false): Job {
         require(CatalogBatchSize.valid(size)) { "每批数量须在 1–5000 之间，或选择不限" }
         val owner = source()

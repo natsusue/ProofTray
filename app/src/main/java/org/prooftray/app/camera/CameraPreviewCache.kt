@@ -86,6 +86,7 @@ internal class CameraPreviewCache(
     }
 
     private suspend fun fetch(photo: RemotePhoto, detailed: Boolean, connection: CameraBrowseSession) {
+        val policy = connection.link.protocol.previewPolicy
         val cached = cachedPreview(photo.asset.id)
         if (cached?.second?.sufficient(detailed) != true) {
             val caller = currentCoroutineContext()
@@ -93,7 +94,7 @@ internal class CameraPreviewCache(
                 caller.ensureActive()
                 check(session()?.generation == connection.generation) { "相机预览所属会话已失效" }
             }
-            val preview = if (connection.link.make == CameraMake.NIKON) read() else connection.link.protocol.browse {
+            val preview = if (policy.interleaved) read() else connection.link.protocol.browse {
                 operations.withLock { caller.ensureActive(); read() }
             }
             currentCoroutineContext().ensureActive()
@@ -112,9 +113,9 @@ internal class CameraPreviewCache(
             " sufficient=${best.second.sufficient(detailed)}")
         val exif = readImageExif(appContext, source)
         val capture = readCaptureExif(appContext, source, photoMediaFormat(best.first.name)) { exif }
-        var asset = if (connection.link.make == CameraMake.NIKON) repository.recoverSourceOrientation(photo.asset) else photo.asset
+        var asset = if (policy.recoverOrientation) repository.recoverSourceOrientation(photo.asset) else photo.asset
         val previewTag = exif?.orientationTag()
-        if (connection.link.make == CameraMake.NIKON && asset.sourceOrientation == null && (previewTag ?: 0) !in 2..4) {
+        if (policy.recoverOrientation && asset.sourceOrientation == null && (previewTag ?: 0) !in 2..4) {
             val header = operations.withLock {
                 if (session()?.generation == connection.generation) connection.link.protocol.photoHeader(photo) else null
             }

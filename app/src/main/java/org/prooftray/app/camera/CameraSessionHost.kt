@@ -92,7 +92,7 @@ internal class CameraSessionHost(val context: Application, val ready: () -> Unit
     }
 
     suspend fun <T> read(session: CameraBrowseSession, read: (PtpLink) -> T): T = requests.withLock {
-        check(wifiSession()?.link === session.link) { "相机会话已变化" }
+        if (wifiSession() != session) throw CancellationException("相机会话已变化")
         read(session.link)
     }
 

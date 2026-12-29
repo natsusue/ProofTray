@@ -8,6 +8,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
@@ -34,8 +36,7 @@ class CameraController private constructor(private val context: Application) {
     val autoState = host.automaticStatus(nikonReports.automatic)
     val endpoints = host.discovery.endpoints
     val catalogChanged = host.catalogChanged
-    internal val sonyLocationChanges = sonyReports.locationRevision.asStateFlow()
-    internal val nikonLocationRequests = nikonReports.locationRequests
+    internal val locationChanges = merge(nikonReports.locationRequests, sonyReports.locationRevision.map { Unit })
     internal val sonyStandbyAllowed = sonyReports.standbyAllowed.asStateFlow()
     internal val nikonStandbyAllowed = nikonReports.standbyAllowed.asStateFlow()
     internal val location = CameraLocationRouter(settings, state) { owner, selected, current ->
@@ -376,7 +377,7 @@ class CameraController private constructor(private val context: Application) {
         }
     }
     fun stopCatalogRead() = browser.stopReading()
-    fun jumpToDay(day: SonyCaptureDay) {
+    fun jumpToDay(day: CameraCaptureDay) {
         val camera = state.value
         if (camera.connected && !camera.connecting && day in camera.catalogDates) {
             browser.refresh(camera.catalogBatchSize, host.catalogSort.catalogDirection(), day)

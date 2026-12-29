@@ -39,7 +39,7 @@ internal class PtpLink(
     private var eventConnection: Long? = null
     private var replacingEvents = false
     private var transaction = 0L
-    private var initiatorMake = CameraMake.OTHER
+    private var genericInitiator = true
     private lateinit var command: PtpPipe
     private val transferBuffer = ByteArray(64 * 1024)
     lateinit var device: JSONObject
@@ -56,7 +56,7 @@ internal class PtpLink(
 
     suspend fun connect(identity: UUID, initiator: CameraMake = make) {
         // A manually identified device remembers the name and GUID encoding of the original generic handshake.
-        initiatorMake = initiator
+        genericInitiator = initiator == CameraMake.OTHER
         require(port in 1..65535 && host.isNotBlank()) { "相机地址或端口无效" }
         try {
             protocol.beforeConnect()
@@ -101,8 +101,8 @@ internal class PtpLink(
 
     fun initializeChannels(identity: UUID) {
         command = transport.open()
-        val guid = ptpClientGuid(identity, initiatorMake)
-        val name = if (initiatorMake == CameraMake.OTHER) "ProofTray" else protocol.clientName
+        val guid = if (genericInitiator) ptpClientGuid(identity) else protocol.initiatorGuid(identity)
+        val name = if (genericInitiator) "ProofTray" else protocol.clientName
         val (type, body) = handshake(command, NativePtp.initialize(guid, name))
         if (type == 5) {
             val reason = body.ptpUInt(0)

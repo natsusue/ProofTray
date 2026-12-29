@@ -43,8 +43,6 @@ internal fun retryableNikonOpening(error: Throwable): Boolean {
 
 internal fun initializeCameraPairing(explicitRequest: Boolean, systemBondExists: Boolean): Boolean = explicitRequest || !systemBondExists
 
-internal fun cameraBluetoothName(name: String?): String = name.orEmpty().substringBefore('\u0000').trim()
-
 // These models keep GATT when switching to Wi-Fi or classic Bluetooth. Use the Device Information model number.
 private val simultaneousBleModels = setOf("A300", "A900", "B500", "B700", "KeyMission 80", "P1000", "P1100", "W100", "W300", "W300s")
 

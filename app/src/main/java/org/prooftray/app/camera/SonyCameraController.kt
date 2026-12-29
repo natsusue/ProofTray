@@ -39,7 +39,7 @@ internal class SonyCameraController(
     private val context = host.context
     private val settings = host.settings
     private val network = host.network
-    private val identities = host.identities
+    private val identities = host.identities.sony
     private val state = host.state
     private val control = SonyControl(context, host.scanner::deviceForAddress, reports) { ready, transfer, notifications ->
         state.update { it.copy(sonyControlConnected = ready, sonyTransferReady = transfer, sonyNotificationsActive = notifications) }
@@ -337,7 +337,7 @@ internal class SonyCameraController(
                 authorize(attempt, registration, description, label)
             }
             try {
-                attempt.open(ptp) { ptp.connect(identities.initiator(config), config.make) }
+                attempt.open(ptp) { ptp.connect(identities.ptpGuid(), config.make) }
                 return ptp
             } catch (error: SonyInitiatorRejected) {
                 val recovery = attempt.locked { registration.rejected() }
@@ -492,9 +492,9 @@ internal class SonyCameraController(
 
 private class SonyLocationChannel(
     owner: Any, private val control: SonyControl, private val session: SonyBleSession, private val selected: () -> Boolean
-) : CameraLocationChannel(owner, sony = true) {
+) : CameraLocationChannel(owner, SonyLocationProtocol.MAX_AGE_NANOS, "机身已暂停位置关联，请在机身确认后点「恢复同步」", periodSeconds = 10) {
     override fun isCurrent() = selected() && control.isCurrent(session)
-    override fun requested() = !session.locationSync.paused
+    override fun requested(manual: Boolean) = !session.locationSync.paused
     override suspend fun prepare(resume: Boolean) = session.locationSync.prepare(resume)
     override suspend fun send(fix: CameraLocationFix): String {
         session.locationSync.send(fix, ::isCurrent)

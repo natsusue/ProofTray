@@ -1,9 +1,14 @@
 package org.prooftray.app.camera
 
 import java.io.IOException
+import java.net.SocketTimeoutException
+
+internal class PtpTimeout(message: String) : SocketTimeoutException(message)
 
 internal class PtpResponseException(val operation: Int, val response: Int, val receivedBytes: Long = 0) :
     IOException(ptpFailureMessage(operation, response))
+
+internal fun Exception.busyBeforeData() = this is PtpResponseException && receivedBytes == 0L && response in setOf(0x2013, 0x2019)
 
 internal fun ptpFailureMessage(operation: Int, response: Int): String = when (response) {
     0x2009 -> "相机当前无法读取这张照片。请刷新导入列表，确认照片仍在卡上，再重试。"
