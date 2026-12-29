@@ -45,7 +45,7 @@ internal class NikonCameraController(
     private val state = host.camera
     private val mutableState = host.state
     override val camera get() = state
-    private val scanner = NikonBleScanner(host.scanner, settings.state, identities)
+    private val scanner = NikonBleScanner(host.scanner, settings.state, identities, host.visible)
     override val ble = NikonBle(context, scope, identities, scanner)
     private val nikonImports = NikonBluetoothAutomation(context, scope, settings, this, reports)
     private val bluetoothPairing: BluetoothPairingCoordinator by lazy {

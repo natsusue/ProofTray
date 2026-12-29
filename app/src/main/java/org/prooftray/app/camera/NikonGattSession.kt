@@ -27,6 +27,12 @@ internal fun nikonUuid(id: String): UUID = UUID.fromString("0000$id-3dd4-4255-8d
 
 internal val nikonServiceIds = listOf(nikonUuid("de00"), nikonUuid("de01"), UUID.fromString("6155bdb9-c76d-628d-5542-d43d01de0000"))
 
+private fun checkNikonAttribute(step: NikonGattStep, status: Int, operation: String) {
+    if (status == BluetoothGatt.GATT_SUCCESS) return
+    if (step.retry(status)) throw BleTransportException(status, operation, step)
+    error("尼康蓝牙$operation · ${bluetoothGattCode(status)}。 ${bluetoothGattReason(status)}")
+}
+
 /** SnapBridge sets notifications before indications, and waits for each CCCD acknowledgement before authentication. */
 internal suspend fun subscribeNikonProfile(present: (String) -> Boolean, subscribe: suspend (id: String, indication: Boolean) -> Int?) {
     var control = subscribe("2008", false)
@@ -39,13 +45,15 @@ internal suspend fun subscribeNikonProfile(present: (String) -> Boolean, subscri
             while (control == 0x81) poll()
         }
     }
-    check(control == 0) { control?.let { "尼康控制点（2008）订阅失败 · ${bluetoothGattCode(it)}。 ${bluetoothGattReason(it)}" }
-        ?: "未收到尼康控制点（2008）的订阅回调" }
+    checkNikonAttribute(NikonGattStep.SUBSCRIPTION, checkNotNull(control) { "未收到尼康控制点（2008）的订阅回调" }, "订阅 2008")
     for (id in listOf("200a", "2081")) {
-        if (present(id)) subscribe(id, false)?.let { check(it == 0) { "尼康特征 $id 订阅失败 · ${bluetoothGattCode(it)}。 ${bluetoothGattReason(it)}" } }
+        if (present(id)) subscribe(id, false)?.let { checkNikonAttribute(NikonGattStep.SUBSCRIPTION, it, "订阅 $id") }
     }
     // The reference waits for an indication descriptor callback. Identity is verified by the subsequent challenge exchange.
-    suspend fun indicate(id: String) { check(subscribe(id, true) != null) { "未收到尼康特征 $id 的指示订阅回调" } }
+    suspend fun indicate(id: String) {
+        val status = checkNotNull(subscribe(id, true)) { "未收到尼康特征 $id 的指示订阅回调" }
+        if (NikonGattStep.SUBSCRIPTION.retry(status)) throw BleTransportException(status, "订阅 $id", NikonGattStep.SUBSCRIPTION)
+    }
     indicate("2000")
     if (present("2020")) {
         indicate("2020")
@@ -105,7 +113,7 @@ internal class NikonGattSession(
             if (!gatt.discoverServices()) throw BleTransportException("Android 未能启动尼康服务发现")
         }
         val status = withTimeout(20_000) { discovered.await() }
-        if (status != BluetoothGatt.GATT_SUCCESS) throw BleTransportException(status, "服务发现失败")
+        if (status != BluetoothGatt.GATT_SUCCESS) throw BleTransportException(status, "服务发现失败", NikonGattStep.DISCOVERY)
         val profile = nikonServiceIds.asSequence().mapNotNull(gatt::getService).firstOrNull { it.getCharacteristic(nikonUuid("2000")) != null }
         modelNumber = gatt.getService(DEVICE_INFORMATION)?.getCharacteristic(MODEL_NUMBER)
         service = checkNotNull(profile) { "机身没有提供 Nikon 智能设备服务" }
@@ -168,6 +176,7 @@ internal class NikonGattSession(
             val descriptor = item.getDescriptor(CCCD) ?: return@subscribeNikonProfile null
             val value = if (indication) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
             val status = request(descriptor, true) { it.submitSubscription(descriptor, value, enable = true) }?.status
+                ?: throw BleTransportException("Android 未能提交尼康特征 $id 订阅", step = NikonGattStep.SUBSCRIPTION)
             Log.i("ProofTray.Bluetooth", "GATT subscribe characteristic=$id indication=$indication status=$status")
             status
         }
@@ -180,7 +189,7 @@ internal class NikonGattSession(
     private suspend fun readValue(id: String): ByteArray {
         val item = required(id)
         val result = request(item, false) { it.readCharacteristic(item) } ?: error("Android 未能发起尼康特征 $id 读取")
-        checkStatus(result.status, "读取 $id")
+        checkNikonAttribute(NikonGattStep.ATTRIBUTE, result.status, "读取 $id")
         return result.bytes
     }
 
@@ -192,23 +201,19 @@ internal class NikonGattSession(
             Log.i("ProofTray.Bluetooth", "Optional pairing write rejected: characteristic=$id status=$status")
             return@operation false
         }
-        checkStatus(status, "写入 $id")
+        checkNikonAttribute(if (id == "2000") NikonGattStep.AUTHENTICATION else NikonGattStep.ATTRIBUTE, status, "写入 $id")
         true
     }
 
     private suspend fun submitWrite(id: String, value: ByteArray): Int {
         val item = required(id)
-        return request(item, true) { it.submitValue(item, value, item.writeType) }?.status ?: error("Android 未能发起尼康特征 $id 写入")
+        val result = request(item, true) { it.submitValue(item, value, item.writeType) }
+        if (result != null) return result.status
+        if (id == "2000") throw BleTransportException("Android 未能提交尼康蓝牙认证请求", step = NikonGattStep.AUTHENTICATION)
+        error("Android 未能发起尼康特征 $id 写入")
     }
 
-    private suspend fun writeValue(id: String, value: ByteArray) = checkStatus(submitWrite(id, value), "写入 $id")
-
-    private fun checkStatus(status: Int, name: String) {
-        if (status == BluetoothGatt.GATT_SUCCESS) return
-        val detail = "尼康蓝牙$name · ${bluetoothGattCode(status)}。 ${bluetoothGattReason(status)}"
-        if (status == 133 || status == 147 || status == 257) throw BleTransportException(detail)
-        error(detail)
-    }
+    private suspend fun writeValue(id: String, value: ByteArray) = checkNikonAttribute(NikonGattStep.ATTRIBUTE, submitWrite(id, value), "写入 $id")
 
     suspend fun syncRequestedTime(currentTime: () -> ByteArray, allowed: () -> Boolean): Boolean = operation {
         syncNikonRequestedTime(currentTime, ::readValue, ::writeValue, allowed)

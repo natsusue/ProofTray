@@ -153,9 +153,9 @@ internal class NikonBluetoothAutomation(
             val retry = transferRetry.state()
             if (retry.exhausted) { report(false, retry.blockedReason ?: "蓝牙传输连续失败，请检查连接后手动重试"); return }
             delay(transferRetry.state().delayMillis(SystemClock.elapsedRealtime()))
-            report(true, "BLE 已断开，低功耗等待所选相机的待传广播")
+            report(true, "BLE 已断开，正在等待所选相机的待传广播")
             val camera = host.ble.scanner.awaitNikonTransfer(setOf(name), { issue ->
-                report(true, issue ?: "低功耗等待所选相机的待传广播")
+                report(true, issue ?: "正在等待所选相机的待传广播")
             }) { candidate ->
                 candidate.address.equals(target.controlAddress, true) || ((!sameName || target.serial.isNotBlank()) &&
                     others.none { it.controlAddress.equals(candidate.address, true) })

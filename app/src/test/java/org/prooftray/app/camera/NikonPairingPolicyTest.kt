@@ -12,6 +12,16 @@ class NikonPairingPolicyTest {
         }
     }
 
+    @Test fun retriesDistinguishLinkLossFromAnAttributeDenial() {
+        assertTrue(NikonGattStep.LINK.retry(8))
+        assertFalse(NikonGattStep.AUTHENTICATION.retry(8))
+        assertTrue(NikonGattStep.DISCOVERY.retry(2))
+        assertFalse(NikonGattStep.ATTRIBUTE.retry(2))
+        assertTrue(NikonGattStep.SUBSCRIPTION.retry(0x12))
+        assertFalse(NikonGattStep.SUBSCRIPTION.retry(5))
+        assertTrue(NikonGattStep.SUBSCRIPTION.retry(133))
+    }
+
     @Test fun clockIsNotWrittenMerelyBecauseAModernCameraExposesIt() {
         assertFalse(AppSettings().pairingTimeSync)
         for (name in listOf("Z_6_2_1234567", "Z 6_2_1234567", "Z6II", "Z9_123", "unknown")) {

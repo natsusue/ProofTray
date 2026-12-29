@@ -210,9 +210,9 @@ internal class CameraBleScanner(context: Context, private val scope: CoroutineSc
         return bluetooth.bondedDevices.firstOrNull { it.address.equals(address, ignoreCase = true) } ?: bluetooth.getRemoteDevice(address)
     }
 
-    fun latestAdvertisement(address: String): BleCamera? = advertisements[address]?.takeIf {
-        SystemClock.elapsedRealtime() - it.second < 30000
-    }?.first
+    fun latestAdvertisement(address: String, maxAgeMillis: Long) = advertisements[address]?.takeIf {
+        SystemClock.elapsedRealtime() - it.second <= maxAgeMillis
+    }
 
     fun forgetAdvertisement(address: String) { advertisements.remove(address) }
 

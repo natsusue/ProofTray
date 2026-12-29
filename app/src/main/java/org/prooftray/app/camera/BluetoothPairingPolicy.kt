@@ -3,9 +3,31 @@ package org.prooftray.app.camera
 import java.io.IOException
 import kotlinx.coroutines.TimeoutCancellationException
 
-internal class BleTransportException(message: String, val retryable: Boolean = true) : IOException(message) {
-    constructor(status: Int, phase: String = "通道断开") : this("BLE $phase · ${bluetoothGattCode(status)}。 ${bluetoothGattReason(status, true)}",
-        status in setOf(0, 8, 19, 62, 133, 147, 257))
+/** Connection callbacks carry controller reasons. ATT callbacks use the same numbers for unrelated denials. */
+internal enum class NikonGattStep {
+    LINK, DISCOVERY, SUBSCRIPTION, AUTHENTICATION, ATTRIBUTE;
+
+    fun retry(status: Int): Boolean {
+        if (status < 0 || status == 0x05 || status == 0x89) return false
+        return when (this) {
+            LINK -> status != 0x02 && status != 0x06 && status != 0x16
+            DISCOVERY -> status != 0
+            // Only a new client can repair a stale handle or service database during setup.
+            SUBSCRIPTION, AUTHENTICATION -> status == 0x01 || status == 0x0a || status == 0x12 || transportError(status)
+            ATTRIBUTE -> transportError(status)
+        }
+    }
+
+    private fun transportError(status: Int) = status == 0x85 || status == 0x8f || status == 0x93 || status == 0x101
+}
+
+internal class BleTransportException(
+    message: String, val retryable: Boolean = true, val step: NikonGattStep? = null, val status: Int? = null
+) : IOException(message) {
+    constructor(status: Int, phase: String = "通道断开", step: NikonGattStep = NikonGattStep.LINK) : this(
+        "BLE $phase · ${bluetoothGattCode(status)}。 ${bluetoothGattReason(status, step == NikonGattStep.LINK)}",
+        step.retry(status), step, status
+    )
 }
 
 internal fun retryableBleFailure(error: Throwable): Boolean =
