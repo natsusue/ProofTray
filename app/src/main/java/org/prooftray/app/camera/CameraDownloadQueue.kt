@@ -2,7 +2,9 @@ package org.prooftray.app.camera
 
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -431,8 +433,28 @@ internal class CameraDownloadQueue(
         }
     }
 
-    private suspend fun reserve(task: CameraDownload, payload: Long = 0L): CameraDownload = withTasks { tasks ->
-        val current = tasks.first { it.id == task.id }
+    /** Own the stream even if cancellation interrupts the dispatcher handoff after the journal update. */
+    private suspend fun writeOutput(
+        task: CameraDownload, payload: Long = 0L, write: suspend (CameraDownload, FileOutputStream) -> Unit
+    ): CameraDownload {
+        var output: FileOutputStream? = null
+        try {
+            val writer = withTasks { tasks ->
+                val current = tasks.first { it.id == task.id }
+                val reserved = reserve(tasks, current, task, payload)
+                val descriptor = outputs.openPending(reserved, creating = current.outputUri == null)
+                output = ParcelFileDescriptor.AutoCloseOutputStream(descriptor)
+                replaceTask(tasks, reserved)
+                reserved
+            }
+            currentCoroutineContext().ensureActive()
+            checkNotCancelled(writer.id)
+            write(writer, checkNotNull(output))
+            return writer
+        } finally { output?.close() }
+    }
+
+    private suspend fun reserve(tasks: List<CameraDownload>, current: CameraDownload, task: CameraDownload, payload: Long): CameraDownload {
         checkNotCancelled(task.id)
         check(current.status == DownloadStatus.RUNNING && !current.cancelRequested && !current.protectedOutput)
         if (current.outputUri != null && (task.portableFormat != current.portableFormat || task.variant != current.variant)) {
@@ -444,11 +466,9 @@ internal class CameraDownloadQueue(
         if (current.preparedBytes > 0 || cameraOutputAction(current, true, row.bytes) != CameraOutputAction.KEEP_PENDING) {
             throw CameraOutputException("待写入文件与断点记录不一致，文件已保留")
         }
-        val writer = current.copy(photo = task.photo, outputUri = row.uri.toString(), outputStamp = row.stamp,
+        return current.copy(photo = task.photo, outputUri = row.uri.toString(), outputStamp = row.stamp,
             variant = task.variant, portableFormat = task.portableFormat,
             preparedBytes = 0, payloadBytes = payload, message = if (payload == 0L) "正在接收原片" else "正在保存便携副本")
-        replaceTask(tasks, writer)
-        writer
     }
 
     private suspend fun saveCameraImage(task: CameraDownload, bytes: ByteArray, link: PtpLink? = null): String {
@@ -460,8 +480,10 @@ internal class CameraDownloadQueue(
             }
             else -> nikonDeliveredSize(task.variant, task.photo.asset.format, format)
         }
-        val writer = reserve(task.copy(portableFormat = format, variant = variant), bytes.size.toLong())
-        val size = portableSaver.write(writer, bytes, { task.id in cancelled }) {
+        val writer = writeOutput(task.copy(portableFormat = format, variant = variant), bytes.size.toLong()) { _, output ->
+            portableSaver.write(output, bytes) { task.id in cancelled }
+        }
+        val size = portableSaver.finish(writer, bytes, { task.id in cancelled }) {
             requests.withLock {
                 if (link != null && link.make == CameraMake.NIKON && source.isLive(link)) link.protocol.photoHeader(task.photo)
                 else null
@@ -514,11 +536,10 @@ internal class CameraDownloadQueue(
             check(photo.asset.sizeBytes > 0 && (link.make == CameraMake.SONY || photo.asset.sizeBytes != 0xffff_ffffL)) {
                 "机身未提供可验证的文件大小，暂不导入此文件"
             }
-            val writer = reserve(verified)
-            if (work.recovering && writer.received > 0L && link.supportsPartial(photo.asset.sizeBytes)) {
-                fileReceiver.confirmCheckpoint(writer, link) { checkNotCancelled(task.id) }
+            if (work.recovering && verified.syncedBytes > 0L && link.supportsPartial(photo.asset.sizeBytes)) {
+                fileReceiver.confirmCheckpoint(verified, link) { checkNotCancelled(task.id) }
             }
-            fileReceiver.receive(writer, link, object : CameraTransferProgress {
+            val progress = object : CameraTransferProgress {
                 override fun checkCancelled() = checkNotCancelled(task.id)
                 override fun received(bytes: Long) {
                     state.update { value -> value.copy(tasks = value.tasks.map { if (it.id == task.id) it.copy(received = bytes) else it }) }
@@ -527,7 +548,8 @@ internal class CameraDownloadQueue(
                     updateTask(task.id) { it.copy(received = bytes, syncedBytes = bytes, message = message) }
                 }
                 override suspend fun awaitResume() = awaitUnpaused(task.id, photo, link)
-            })
+            }
+            writeOutput(verified) { writer, output -> fileReceiver.receive(writer, output, link, progress) }
             return finishWriting(task.id, photo.asset.sizeBytes)
         } catch (error: Exception) {
             val lost = !source.isLive(link) || !state.value.connected || state.value.connecting || state.value.generation != work.session.generation

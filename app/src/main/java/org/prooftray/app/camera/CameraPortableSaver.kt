@@ -1,8 +1,8 @@
 package org.prooftray.app.camera
 
 import android.content.Context
-import android.os.ParcelFileDescriptor
 import androidx.exifinterface.media.ExifInterface
+import java.io.FileOutputStream
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -30,26 +30,27 @@ internal fun portableFormat(bytes: ByteArray): MediaFormat {
 internal class CameraPortableSaver(context: Context, private val outputs: CameraOutputStore) {
     private val repository = PhotoRepository.get(context)
 
-    suspend fun write(task: CameraDownload, bytes: ByteArray, cancelled: () -> Boolean,
+    suspend fun write(stream: FileOutputStream, bytes: ByteArray, cancelled: () -> Boolean) {
+        currentCoroutineContext().ensureActive()
+        if (cancelled()) throw CancellationException("已取消照片导入")
+        if (stream.channel.size() > 0) stream.channel.truncate(0)
+        var offset = 0
+        while (offset < bytes.size) {
+            currentCoroutineContext().ensureActive()
+            if (cancelled()) throw CancellationException("已取消照片导入")
+            val count = minOf(128 * 1024, bytes.size - offset)
+            stream.write(bytes, offset, count)
+            offset += count
+        }
+        stream.fd.sync()
+        check(stream.channel.size() == bytes.size.toLong()) { "照片尚未写入完整" }
+    }
+
+    suspend fun finish(task: CameraDownload, bytes: ByteArray, cancelled: () -> Boolean,
         readSourceGeometry: (suspend () -> SourceOrientation?)? = null): Long {
         currentCoroutineContext().ensureActive()
         if (cancelled()) throw CancellationException("已取消照片导入")
-        ParcelFileDescriptor.AutoCloseOutputStream(outputs.openPending(task)).use { stream ->
-            stream.channel.truncate(0)
-            stream.channel.position(0)
-            var offset = 0
-            while (offset < bytes.size) {
-                currentCoroutineContext().ensureActive()
-                if (cancelled()) throw CancellationException("已取消照片导入")
-                val count = minOf(128 * 1024, bytes.size - offset)
-                stream.write(bytes, offset, count)
-                offset += count
-            }
-            stream.fd.sync()
-        }
-        if (task.variant == DownloadVariant.ORIGINAL || task.portableFormat == MediaFormat.HEIF) return outputs.pending(task).bytes.also {
-            check(it == bytes.size.toLong()) { "照片尚未写入完整" }
-        }
+        if (task.variant == DownloadVariant.ORIGINAL || task.portableFormat == MediaFormat.HEIF) return bytes.size.toLong()
         val dimensions = checkNotNull(PreviewImageInfo.read(bytes)).dimensions
         var source = repository.recoverSourceOrientation(task.photo.asset)
         val own = runCatching { ExifInterface(bytes.inputStream()).orientationTag() }.getOrNull()

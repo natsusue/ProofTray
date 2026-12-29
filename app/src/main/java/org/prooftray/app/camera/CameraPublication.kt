@@ -1,8 +1,10 @@
 package org.prooftray.app.camera
 
 import android.content.Context
+import java.io.FileNotFoundException
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.DownloadVariant
@@ -46,8 +48,8 @@ internal class CameraPublication(context: Context, private val outputs: CameraOu
                             protectedOutput = false, message = "已取消")
                     }
                     allowPublish && task.preparedBytes > 0 && !task.cancelRequested -> {
-                        outputs.publish(task)
-                        record(task, outputs.inspect(task))
+                        outputs.publish(task, row)
+                        record(task, publishedOutput(task.copy(outputStamp = row.stamp)))
                     }
                     task.preparedBytes > 0 && !task.cancelRequested -> task.copy(status = DownloadStatus.WAITING, outputStamp = row.stamp,
                         protectedOutput = false, resumeOnConnect = false, message = "副本已写完，恢复队列后完成相册保存")
@@ -60,6 +62,18 @@ internal class CameraPublication(context: Context, private val outputs: CameraOu
         } catch (error: Exception) {
             protected(task, if (error is CameraOutputException) error.message.orEmpty() else "相册状态或导入记录暂时无法确认，文件已保留")
         }
+    }
+
+    /** Some providers expose the new name slightly after IS_PENDING was cleared. Retry only the read. */
+    private suspend fun publishedOutput(task: CameraDownload): CameraOutput {
+        try {
+            val row = outputs.inspect(task)
+            if (!row.pending && row.bytes != 0L) return row
+        } catch (failure: CameraOutputException) {
+            if (failure.cause !is FileNotFoundException) throw failure
+        }
+        delay(100)
+        return outputs.inspect(task)
     }
 
     private fun protected(task: CameraDownload, message: String): CameraDownload = task.copy(

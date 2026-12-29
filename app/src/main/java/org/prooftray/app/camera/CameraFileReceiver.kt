@@ -2,6 +2,7 @@ package org.prooftray.app.camera
 
 import android.os.ParcelFileDescriptor
 import java.io.ByteArrayOutputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -49,55 +50,52 @@ internal class CameraFileReceiver(private val outputs: CameraOutputStore, privat
         }
     }
 
-    suspend fun receive(task: CameraDownload, transferSession: PtpLink, progress: CameraTransferProgress) {
+    suspend fun receive(task: CameraDownload, stream: FileOutputStream, transferSession: PtpLink, progress: CameraTransferProgress) {
         val photo = task.photo
         val checkpoint = task.syncedBytes
-        val descriptor = outputs.openPending(task)
-        ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { stream ->
-            val partial = transferSession.supportsPartial(photo.asset.sizeBytes)
-            check(checkpoint in 0..minOf(stream.channel.size(), photo.asset.sizeBytes)) { "待传文件与保存的断点不匹配，已保留文件" }
-            var offset = if (partial) checkpoint else 0L
-            stream.channel.truncate(offset)
-            stream.channel.position(offset)
-            if (!partial) {
-                progress.checkpoint(0, "相机不支持分段读取；中断后会重传此文件")
-                var lastProgress = 0L
-                requests.withLock {
-                    check(active() === transferSession) { "相机会话已更换" }
-                    transferSession.original(photo.handle, stream, photo.asset.sizeBytes) { received ->
-                        progress.checkCancelled()
-                        val now = System.nanoTime()
-                        if (now - lastProgress > 100_000_000) {
-                            progress.received(received)
-                            lastProgress = now
-                        }
+        val partial = transferSession.supportsPartial(photo.asset.sizeBytes)
+        check(checkpoint in 0..minOf(stream.channel.size(), photo.asset.sizeBytes)) { "待传文件与保存的断点不匹配，已保留文件" }
+        var offset = if (partial) checkpoint else 0L
+        if (stream.channel.size() > offset) stream.channel.truncate(offset)
+        if (offset != 0L) stream.channel.position(offset)
+        if (!partial) {
+            progress.checkpoint(0, "相机不支持分段读取；中断后会重传此文件")
+            var lastProgress = 0L
+            requests.withLock {
+                check(active() === transferSession) { "相机会话已更换" }
+                transferSession.original(photo.handle, stream, photo.asset.sizeBytes) { received ->
+                    progress.checkCancelled()
+                    val now = System.nanoTime()
+                    if (now - lastProgress > 100_000_000) {
+                        progress.received(received)
+                        lastProgress = now
                     }
                 }
-                offset = stream.channel.position()
-                stream.fd.sync()
-            } else {
-                var firstRead = true
-                while (offset < photo.asset.sizeBytes) {
-                    currentCoroutineContext().ensureActive()
-                    progress.checkCancelled()
-                    progress.awaitResume()
-                    val start = offset
-                    val count = minOf(transferSession.chunkSize.toLong(), photo.asset.sizeBytes - offset).toInt()
-                    try {
-                        val received = requests.withLock {
-                            check(active() === transferSession) { "相机会话已更换" }
-                            transferSession.partial(photo.handle, start, count, stream, firstRead)
-                        }
-                        check(received > 0 && received <= count) { "相机返回了无效的分块长度" }
-                        offset += received
-                        firstRead = false
-                        stream.fd.sync()
-                    } catch (error: Exception) { stream.channel.truncate(start); stream.channel.position(start); throw error }
-                    progress.checkpoint(offset, "正在接收原片")
-                }
             }
-            check(offset == photo.asset.sizeBytes && stream.channel.size() == offset) { "原片长度与相机报告不一致" }
-            progress.checkpoint(offset, "正在完成保存")
+            offset = stream.channel.position()
+            stream.fd.sync()
+        } else {
+            var firstRead = true
+            while (offset < photo.asset.sizeBytes) {
+                currentCoroutineContext().ensureActive()
+                progress.checkCancelled()
+                progress.awaitResume()
+                val start = offset
+                val count = minOf(transferSession.chunkSize.toLong(), photo.asset.sizeBytes - offset).toInt()
+                try {
+                    val received = requests.withLock {
+                        check(active() === transferSession) { "相机会话已更换" }
+                        transferSession.partial(photo.handle, start, count, stream, firstRead)
+                    }
+                    check(received > 0 && received <= count) { "相机返回了无效的分块长度" }
+                    offset += received
+                    firstRead = false
+                    stream.fd.sync()
+                } catch (error: Exception) { stream.channel.truncate(start); stream.channel.position(start); throw error }
+                progress.checkpoint(offset, "正在接收原片")
+            }
         }
+        check(offset == photo.asset.sizeBytes && stream.channel.size() == offset) { "原片长度与相机报告不一致" }
+        progress.checkpoint(offset, "正在完成保存")
     }
 }
