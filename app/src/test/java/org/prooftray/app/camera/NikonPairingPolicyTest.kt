@@ -4,6 +4,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.prooftray.app.camera.nikon.BleTransportException
 import org.prooftray.app.camera.nikon.NikonGattStep
+import org.prooftray.app.camera.nikon.NikonOpening
+import org.prooftray.app.camera.nikon.NikonSearch
 import org.prooftray.app.camera.nikon.isNikonAttributeRejection
 import org.prooftray.app.camera.nikon.needsNikonControlAfterBond
 import org.prooftray.app.camera.nikon.nikonFeatures
@@ -22,10 +24,26 @@ class NikonPairingPolicyTest {
         }
     }
 
+    @Test fun phoneRegistrationAndControlDoNotShareRetryBudgets() {
+        val pairing = NikonOpening.PAIRING
+        val control = NikonOpening.CONTROL
+        assertEquals(11, pairing.attempts)
+        assertEquals(0L, pairing.rescanDelayMs)
+        assertTrue((0 until pairing.attempts).none(pairing::forceLe))
+        assertEquals(5, control.attempts)
+        assertEquals(1000L, control.rescanDelayMs)
+        assertFalse(control.forceLe(0))
+        assertTrue((1 until control.attempts).all(control::forceLe))
+        assertEquals(1, NikonSearch.PAIRING.rounds)
+        assertEquals(13, NikonSearch.CONTROL.rounds)
+        assertEquals(4000L, NikonSearch.RETRY.timeoutMs)
+    }
+
     @Test fun retriesDistinguishLinkLossFromAnAttributeDenial() {
         val opening = BleTransportException(0x16, step = NikonGattStep.LINK)
         assertTrue(retryableNikonOpening(opening))
         assertFalse(retryableBleFailure(opening))
+        assertTrue(retryableNikonOpening(BleTransportException("incomplete profile", step = NikonGattStep.DISCOVERY)))
         assertFalse(retryableNikonOpening(BleTransportException("not started", retryable = false)))
         assertFalse(retryableNikonOpening(BleTransportException(5, step = NikonGattStep.AUTHENTICATION)))
         assertFalse(retryableNikonOpening(kotlinx.coroutines.CancellationException("cancelled")))
@@ -49,6 +67,7 @@ class NikonPairingPolicyTest {
     @Test fun anIdleBondCanBeSavedBeforeControlIsNeeded() {
         assertFalse(needsNikonControlAfterBond(BleState(), AppSettings()))
         assertTrue(needsNikonControlAfterBond(BleState(wifiRequested = true), AppSettings()))
+        assertTrue(needsNikonControlAfterBond(BleState(imageTransferRequested = true), AppSettings()))
         assertTrue(needsNikonControlAfterBond(BleState(), AppSettings(autoDownload = true)))
     }
 

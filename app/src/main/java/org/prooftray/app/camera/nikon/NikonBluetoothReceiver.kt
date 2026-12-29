@@ -15,8 +15,9 @@ internal class NikonTransferPaused : Exception("导入队列已暂停，请先�
 
 /** Owns marked-file processing for one identified RFCOMM session, independently of radio handoff and idle timing. */
 internal class NikonBluetoothReceiver(
-    private val host: NikonTransferHost, private val link: BluetoothLssLink, private val address: String, private val source: String,
-    private val model: String, private val history: MutableSet<String>, private val transfers: NikonBluetoothTransfers, private val retryId: String?
+    private val host: NikonTransferHost, private val radio: NikonClassicControl, private val link: BluetoothLssLink,
+    private val address: String, private val source: String, private val model: String, private val history: MutableSet<String>,
+    private val transfers: NikonBluetoothTransfers, private val retryId: String?
 ) {
     data class Batch(val complete: Boolean, val empty: Boolean, val changed: Boolean, val busy: PtpResponseException?)
     private var recheckedWithoutProgress = false
@@ -24,6 +25,7 @@ internal class NikonBluetoothReceiver(
     init { transfers.includeDeliveredFallbacks(history) }
 
     suspend fun receive(preferred: DownloadVariant, progress: (String) -> Unit, saved: (String) -> Unit): Batch {
+        val revision = host.ble.transferRequest(radio)
         link.startAutomatic()
         val selection = link.pendingImages()
         val marked = selection.handles.toSet()
@@ -80,7 +82,7 @@ internal class NikonBluetoothReceiver(
         recheckedWithoutProgress = changed && !received
         if (!changed) {
             if (complete || link.transferStopped) link.finishAutomatic()
-            host.ble.acknowledgeTransferRequest()
+            host.ble.acknowledgeTransferRequest(radio, revision)
         }
         return Batch(complete, handles.isEmpty(), changed, busy)
     }

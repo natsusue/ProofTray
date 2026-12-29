@@ -39,6 +39,10 @@ import org.prooftray.app.domain.PowerProfile
 
 private const val NIKON_ADVERTISEMENT_MS = 60_000L
 
+internal enum class NikonSearch(val rounds: Int, val timeoutMs: Long) {
+    PAIRING(1, 10_000), CONTROL(13, 10_000), RETRY(1, 4000)
+}
+
 internal fun nikonStandbyMode(visible: Boolean, nearby: Boolean, profile: PowerProfile): Int = when {
     visible -> ScanSettings.SCAN_MODE_LOW_LATENCY
     nearby && profile == PowerProfile.RESPONSIVE -> ScanSettings.SCAN_MODE_BALANCED
@@ -80,25 +84,22 @@ internal class NikonBleScanner(
     fun registeredAdvertisement(camera: BleCamera): Boolean =
         identities.bleIdentity()?.let { camera.advertisedClientId == nikonClientId(it) } ?: false
 
-    suspend fun rediscoverNikon(names: Set<String>, previousAddress: String, expectedSerial: String? = null, registered: Boolean = true,
-        retryLastAddress: Boolean = false, knownId: String? = null): BleCamera {
+    suspend fun rediscoverNikon(
+        names: Set<String>, previousAddress: String, expectedSerial: String?, registered: Boolean, search: NikonSearch, knownId: String?
+    ): BleCamera {
         require(previousAddress.isNotBlank() || names.any(String::isNotBlank)) { "尚未记录相机，请先搜索并选择相机" }
         val clientId = if (registered) registeredClientId() else null
         val previousDevice = platform.cachedDevice(previousAddress)
         val others = settings.value.cameras.filter { it.make == CameraMake.NIKON && it.id != knownId }
-        val allowName = expectedSerial != null || ((registered || knownId == null) && others.none { matchesCameraName(it.name, names) })
+        val selectedAddress = search == NikonSearch.PAIRING && knownId == null
+        val allowName = !selectedAddress && (expectedSerial != null ||
+            ((registered || knownId == null) && others.none { matchesCameraName(it.name, names) }))
         fun target(item: BleCamera) = !item.classic && item.make == CameraMake.NIKON &&
             (item.address == previousAddress || (allowName && matchesCameraName(item.name, names) &&
                 others.none { it.controlAddress.equals(item.address, true) }))
         fun accepted(item: BleCamera) = target(item) && (clientId == null || item.advertisedClientId == clientId)
 
-        // A saved camera may still be asleep. Only a retry after a real link attempt may fall back to the last address.
-        val attempts = if (registered && !retryLastAddress) 13 else 1
-        val timeout = when {
-            retryLastAddress -> 4000L
-            registered -> 10_000L
-            else -> 20_000L
-        }
+        val attempts = search.rounds
         val caller = currentCoroutineContext()
         var previous: CameraScan? = null
         try {
@@ -112,7 +113,7 @@ internal class NikonBleScanner(
                 if (attempts > 1) state.update {
                     if (!platform.owns(scan)) it else it.record("正在寻找已登记的相机，请唤醒机身（$attempt/$attempts）")
                 }
-                val first = withTimeoutOrNull(timeout) {
+                val first = withTimeoutOrNull(search.timeoutMs) {
                     state.first { snapshot -> !platform.owns(scan) || !snapshot.scanning || snapshot.cameras.any { item ->
                         target(item) && (item.address == previousAddress || ((registered || expectedSerial != null) && accepted(item)))
                     } }
@@ -132,7 +133,8 @@ internal class NikonBleScanner(
                 matches.singleOrNull()?.let { return it }
                 check(!registered || result.cameras.none(::target)) { "请在机身「已配对设备」中选回这台手机；若登记已移除，请重新配对" }
             }
-            if (retryLastAddress && previousAddress.isNotBlank()) {
+            // Only retrying a real link attempt may fall back to the most recently verified address.
+            if (search == NikonSearch.RETRY && previousAddress.isNotBlank()) {
                 if (previousDevice != null) platform.rememberDevice(previousAddress, previousDevice)
                 return BleCamera(previousAddress, names.firstOrNull().orEmpty())
             }

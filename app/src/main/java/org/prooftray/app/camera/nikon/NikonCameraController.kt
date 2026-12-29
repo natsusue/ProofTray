@@ -245,7 +245,7 @@ internal class NikonCameraController(
             attempt.progress(ConnectionPhase.CAMERA_WIFI, "正在通过蓝牙开启机身 Wi-Fi 热点")
         }
         if (needsBluetoothHandoff(control.modelNumber)) {
-            ble.disconnectForHandoff(control.connectedAddress)
+            ble.disconnectForHandoff(control.connectedAddress, prepared)
             ble.connectionMessage("正在切换到相机 Wi-Fi")
         }
         return hotspot(wifi, saved.id, cameraSerial(control.serialNumber), control.classicAddress)

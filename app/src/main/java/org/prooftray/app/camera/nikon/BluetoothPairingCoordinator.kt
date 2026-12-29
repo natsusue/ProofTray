@@ -83,11 +83,11 @@ internal class BluetoothPairingCoordinator(
                 val (chosen, existing, otherClassic) = resolveBond(saved, camera, known, names, serial, initializePairing,
                     repairVerified = confirmRepair != null && serialVerified)
                 pairedAddress = existing?.address.orEmpty()
-                if (initializeCameraPairing(initializePairing, existing != null)) {
+                val atHandoff = if (initializeCameraPairing(initializePairing, existing != null)) {
                     if (known != null) ble.prepareSystemPairing(saved.pairingTimeSync).takeIf(String::isNotBlank)?.let(names::add)
-                    // Stage one ends on the registration link, including when Android already holds a classic bond.
-                    ble.disconnectForHandoff(control)
-                }
+                    // A transfer request may have arrived after identification but before the control channel was released.
+                    ble.disconnectForHandoff(control) ?: verified
+                } else verified
                 val paired = if (confirmRepair != null && existing != null && known != null) {
                     check(existing.address.equals(known.transferAddress, true) && existing.address !in otherClassic) {
                         "系统传图设备与已保存的机身地址不一致，请先核对设备"
@@ -123,7 +123,7 @@ internal class BluetoothPairingCoordinator(
                 // Commit the verified pair before a second radio search can time out. A bond never implies a live GATT.
                 if (initializePairing) {
                     val caller = currentCoroutineContext()
-                    val needsControl = needsNikonControlAfterBond(verified, settings.state.value)
+                    val needsControl = needsNikonControlAfterBond(atHandoff, settings.state.value)
                     synchronized(this@BluetoothPairingCoordinator) {
                         caller.ensureActive()
                         if (generation != token) throw CancellationException("相机选择已变化")
@@ -183,7 +183,7 @@ internal class BluetoothPairingCoordinator(
     private suspend fun restoreControl(
         initial: VerifiedControl, names: Set<String>, owner: SavedCamera?, registered: Boolean, progress: (String) -> Unit
     ): VerifiedControl {
-        val address = ble.scanner.rediscoverNikon(names, initial.address, initial.serial, registered, knownId = owner?.id).address
+        val address = ble.scanner.rediscoverNikon(names, initial.address, initial.serial, registered, NikonSearch.CONTROL, owner?.id).address
         val restored = ble.connectControl(address, names, initial.serial, registered, owner, progress = progress)
         val name = restored.cameraName.ifBlank { restored.serverName.ifBlank { initial.name } }
         return VerifiedControl(restored.connectedAddress, name, cameraSerial(restored.serialNumber) ?: initial.serial,
@@ -196,16 +196,19 @@ internal class BluetoothPairingCoordinator(
         val address = if (camera.classic) known?.controlAddress.orEmpty() else camera.address
         check(address.isNotBlank()) { "请先搜索并连接相机的 BLE 控制设备" }
         if (registered) known?.transferAddress?.takeIf(String::isNotBlank)?.let(ble::requireSystemBond)
-        val scan = rediscover || camera.classic || (registered && ble.scanner.latestAdvertisement(address) != camera)
+        val scan = initialize || rediscover || camera.classic || (registered && ble.scanner.latestAdvertisement(address) != camera)
         val names = if (scan && known != null) savedNames(known, address) else setOf(camera.name).filter(String::isNotBlank).toSet()
         val control = if (scan) {
             progress("正在重新发现相机当前的 BLE 地址")
-            ble.scanner.rediscoverNikon(names, address, expectedSerial, registered, knownId = known?.id).address
+            val search = if (initialize) NikonSearch.PAIRING else NikonSearch.CONTROL
+            ble.scanner.rediscoverNikon(names, address, expectedSerial, registered, search, known?.id).address
         } else {
             check(!registered || ble.scanner.registeredAdvertisement(camera)) { "机身广播未确认这台手机的登记，请在前台核对配对" }
             address
         }
-        return ble.connectControl(control, names, expectedSerial, registered, known, registerPhone = initialize && known == null, progress = progress)
+        val opening = if (initialize) NikonOpening.PAIRING else NikonOpening.CONTROL
+        return ble.connectControl(control, names, expectedSerial, registered, known, opening,
+            registerPhone = initialize && known == null, progress = progress)
     }
 
     private data class BondSelection(val chosen: BluetoothDevice?, val existing: BluetoothDevice?, val excluded: Set<String>)

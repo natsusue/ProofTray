@@ -16,16 +16,25 @@ import org.prooftray.app.camera.cameraSerial
 import org.prooftray.app.camera.cameraSerialMatches
 import org.prooftray.app.domain.SavedCamera
 
-/** Wake is a separate, unnumbered connection. Only the five authenticated attempts consume the control retry budget. */
+/** Initial phone registration and an ordinary control reconnect have different retry and transport policies. */
+internal enum class NikonOpening(val attempts: Int, val rescanDelayMs: Long) {
+    PAIRING(11, 0), CONTROL(5, 1000);
+
+    fun forceLe(attempt: Int) = this == CONTROL && attempt > 0
+}
+
+/** A sleep wake-up uses its own short link outside the normal connection budget. */
 internal suspend fun NikonBle.connectControl(
     address: String, names: Set<String>, expectedSerial: String?, registered: Boolean, known: SavedCamera?,
-    registerPhone: Boolean = false, progress: (String) -> Unit = { connectionMessage(it) }, checkOwner: () -> Unit = {}
+    opening: NikonOpening = NikonOpening.CONTROL, registerPhone: Boolean = false,
+    progress: (String) -> Unit = { connectionMessage(it) }, checkOwner: () -> Unit = {}
 ): BleState {
     var current = address
     suspend fun rescan() {
-        delay(1000)
+        if (opening.rescanDelayMs > 0) delay(opening.rescanDelayMs)
+        currentCoroutineContext().ensureActive()
         checkOwner()
-        current = scanner.rediscoverNikon(names, current, expectedSerial, registered, retryLastAddress = true, knownId = known?.id).address
+        current = scanner.rediscoverNikon(names, current, expectedSerial, registered, NikonSearch.RETRY, known?.id).address
     }
     currentCoroutineContext().ensureActive()
     checkOwner()
@@ -39,11 +48,11 @@ internal suspend fun NikonBle.connectControl(
         progress("正在重新发现已唤醒的相机")
         rescan()
     }
-    for (attempt in 0..4) {
+    for (attempt in 0 until opening.attempts) {
         currentCoroutineContext().ensureActive()
         checkOwner()
         try {
-            val result = connect(current, attempt, registerPhone, expectedSerial)
+            val result = connect(current, opening.forceLe(attempt), registerPhone, expectedSerial)
             if (known != null && !current.equals(known.controlAddress, true) && expectedSerial != null &&
                 cameraSerial(result.serialNumber) == null) {
                 disconnect()
@@ -52,8 +61,8 @@ internal suspend fun NikonBle.connectControl(
             return result
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            if (attempt == 4 || !retryableNikonOpening(error)) throw error
-            progress("控制连接中断，正在重试（${attempt + 2}/5）")
+            if (attempt + 1 == opening.attempts || !retryableNikonOpening(error)) throw error
+            progress("控制连接中断，正在重试（${attempt + 2}/${opening.attempts}）")
             rescan()
         }
     }

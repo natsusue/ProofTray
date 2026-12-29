@@ -345,41 +345,50 @@ internal class NikonBluetoothAutomation(
     ): String? = bluetoothTransfers.withLock {
         currentCoroutineContext().ensureActive()
         if (!manual && state.value.checking) return@withLock null
+        val intent = transferIntent.get()
+        val cameraId = settings.state.value.selectedCameraId
+        val generation = host.camera.value.generation
         host.imports.awaitReady()
+        currentCoroutineContext().ensureActive()
         check(!wifiHasPriority(host.ble.state.value.wifiRequested, host.camera.value.connecting, host.camera.value.connected)) {
             "Wi-Fi 正在连接或传输，请断开 Wi-Fi 会话后重试蓝牙"
         }
-        val control = host.ble.state.value
-        check(control.dataReady && control.connectedAddress == policy.control) { "所选相机的蓝牙控制连接尚未就绪" }
         check(policy.transfer.isNotBlank()) { "请先关联已配对的蓝牙传图设备" }
         if (host.camera.value.paused) throw NikonTransferPaused()
+        val radio = host.ble.classicControl(policy.control, policy.transfer, policy.role)
+        val control = radio.snapshot
         val power = context.getSystemService(PowerManager::class.java)
         val wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ProofTray:bluetooth-transfer")
-        wake.acquire(10 * 60 * 1000L)
-        val role = host.ble.transferRole(policy.role)
-        val canHold = !manual && policy.enabled && host.ble.supportsClassicCooperation()
-        val cameraId = settings.state.value.selectedCameraId
-        val connection = BluetoothLssLink(context, policy.transfer, role)
+        val canHold = !manual && policy.enabled && radio.cooperative
+        val connection = BluetoothLssLink(context, policy.transfer, radio.role)
         val active = ActiveTransfer(connection, manual)
         bluetooth.set(active)
-        val intent = transferIntent.get()
         val retryEpoch = retryVersion.get()
         setTransferring(true)
-        val releaseControl = needsBluetoothHandoff(control.modelNumber)
+        val releaseControl = radio.releaseControl
         var handedOff = false
         var downloaded = 0
         var lastImportedId: String? = null
+        fun current(): Boolean {
+            val session = host.camera.value
+            return transferIntent.get() == intent && bluetooth.get() === active && settings.state.value.selectedCameraId == cameraId &&
+                session.generation == generation && !wifiHasPriority(host.ble.state.value.wifiRequested, session.connecting, session.connected)
+        }
         try {
+            wake.acquire(10 * 60 * 1000L)
+            if (!current()) throw CancellationException("蓝牙传图请求已更换")
             progress("正在建立蓝牙数据通道并读取待传列表")
             connection.prepare()
+            currentCoroutineContext().ensureActive()
+            if (!current()) throw CancellationException("蓝牙数据通道已更换")
             // The peer may drop GATT immediately after it acknowledges the change of radio.
             if (releaseControl) bluetoothHandoff.value = BleControl(true, control.connectedAddress, false)
-            val sppLength = host.ble.requestBluetoothTransfer()
+            val sppLength = radio.request(::current)
             currentCoroutineContext().ensureActive()
             if (releaseControl) {
                 handedOff = true
                 Log.i("ProofTray.Bluetooth", "handing BLE control over to classic data connection")
-                host.ble.disconnectForHandoff(control.connectedAddress)
+                host.ble.disconnectForHandoff(control.connectedAddress, radio.link)
                 host.ble.connectionMessage("BLE 控制已释放，正在通过经典蓝牙传图")
             }
             connection.connect(host.clientIdentity(), sppLength)
@@ -390,13 +399,9 @@ internal class NikonBluetoothAutomation(
             val source = dataSerial?.let { "$model:$it" } ?: "bluetooth:${policy.transfer}"
             val owner = TransferOwner(CameraMake.NIKON, cameraId, source)
             check(retry == null || retry.owner.accepts(owner)) { "此任务属于另一台机身，请先切换到原相机再重试" }
-            val generation = host.camera.value.generation
-            val transfers = NikonBluetoothTransfers(host.imports, owner, generation, current = {
-                val state = host.camera.value
-                connection.live && bluetooth.get() === active && settings.state.value.selectedCameraId == cameraId &&
-                    state.generation == generation && !wifiHasPriority(host.ble.state.value.wifiRequested, state.connecting, state.connected)
-            }, cancelInput = connection::close)
-            val receiver = NikonBluetoothReceiver(host, connection, policy.transfer, source, model,
+            val transfers = NikonBluetoothTransfers(host.imports, owner, generation,
+                current = { connection.live && current() }, cancelInput = connection::close)
+            val receiver = NikonBluetoothReceiver(host, radio, connection, policy.transfer, source, model,
                 repository.importedKeys().toMutableSet(), transfers, retry?.id)
             var result: String
             while (true) {
@@ -446,20 +451,19 @@ internal class NikonBluetoothAutomation(
             if (retryVersion.get() == retryEpoch) transferRetry.failed(SystemClock.elapsedRealtime(), error)
             throw error
         } finally {
-            lastImportedId?.let { host.imports.announce(downloaded, it, automatic = false) }
-            if (!active.migrated.isCompleted) {
-                if (bluetooth.get() === active && currentCoroutineContext().isActive) connection.finishSession()
-                connection.close()
-            }
             try {
-                if (handedOff && currentCoroutineContext().isActive && bluetooth.get() === active && !host.ble.state.value.wifiRequested) {
+                if (!active.migrated.isCompleted) {
+                    try { if (bluetooth.get() === active && currentCoroutineContext().isActive) connection.finishSession() }
+                    finally { connection.close() }
+                }
+                if (handedOff && currentCoroutineContext().isActive && current()) {
                     progress("蓝牙数据通道已关闭，正在恢复 BLE 待机")
                     delay(600)
                     restoreBluetoothStandby(control, policy)
                     Log.i("ProofTray.Bluetooth", "BLE standby restored after data transfer")
                 }
                 // Closing RFCOMM ended the handed-off session. Releasing on the restored GATT link would disconnect standby again.
-                if (!active.migrated.isCompleted && !handedOff && host.wifiSession() == null) runCatching { host.ble.releaseBluetoothTransfer() }
+                if (!active.migrated.isCompleted && !handedOff && host.wifiSession() == null) radio.release()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { Log.w("ProofTray.Bluetooth", "BLE standby recovery failed", error) }
             finally {
@@ -467,6 +471,7 @@ internal class NikonBluetoothAutomation(
                 if (releaseControl) bluetoothHandoff.value = null
                 setTransferring(false)
                 if (wake.isHeld) wake.release()
+                lastImportedId?.let { host.imports.announce(downloaded, it, automatic = false) }
             }
         }
     }

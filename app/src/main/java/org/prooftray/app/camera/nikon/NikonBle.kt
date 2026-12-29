@@ -66,7 +66,7 @@ internal class NikonBle(
     private var previousRelease: GattRelease? = null
     private val settings = AppSettingsRepository.get(context)
     private val timeRequests = Channel<Unit>(Channel.CONFLATED)
-    private var timeRequestRevision = 0L
+    private var controlRevision = 0L
     private var wakeGatt: GattDisconnect? = null
     private var wakeReady: CompletableDeferred<Unit>? = null
     private var connectionJob: Job? = null
@@ -138,7 +138,7 @@ internal class NikonBle(
         val wake = synchronized(this) {
             operation.ensureActive()
             if (generation != token) throw CancellationException("唤醒操作已取消")
-            val gatt = device.openNikonGatt(context, callback, attempt = -1)
+            val gatt = device.openNikonGatt(context, callback, forceLe = false)
             wakeReady = connected
             GattDisconnect(gatt, "Nikon wake", NIKON_DISCONNECT_MS, disconnected).also { wakeGatt = it }
         }
@@ -152,11 +152,11 @@ internal class NikonBle(
         }
     }
 
-    suspend fun connect(address: String, attempt: Int, registerPhone: Boolean, expectedSerial: String?): BleState {
+    suspend fun connect(address: String, forceLe: Boolean, registerPhone: Boolean, expectedSerial: String?): BleState {
         val caller = currentCoroutineContext()
         val (pending, token) = synchronized(this) {
             caller.ensureActive()
-            startConnection(address, attempt, registerPhone, expectedSerial) to generation
+            startConnection(address, forceLe, registerPhone, expectedSerial) to generation
         }
         try { return pending.await() }
         finally {
@@ -164,7 +164,7 @@ internal class NikonBle(
         }
     }
 
-    private fun startConnection(address: String, attempt: Int, registerPhone: Boolean, expectedSerial: String?): Deferred<BleState> {
+    private fun startConnection(address: String, forceLe: Boolean, registerPhone: Boolean, expectedSerial: String?): Deferred<BleState> {
         check(scanner.refreshAdapterState()) { "请先打开手机蓝牙" }
         disconnect()
         val token = generation
@@ -184,7 +184,7 @@ internal class NikonBle(
                     controlPoint = { controlRequest(token, it) }, ended = { sessionEnded(token, it) }).also { session = it }
             }
             try {
-                connection.open(scanner.deviceForAddress(address), attempt)
+                connection.open(scanner.deviceForAddress(address), forceLe)
                 step(token, "已发现相机服务，正在订阅握手响应")
                 connection.subscribe()
                 val start = ByteArray(17).also { SecureRandom().nextBytes(it); it[0] = 1 }
@@ -258,7 +258,7 @@ internal class NikonBle(
         if (generation != token) return
         val control = NikonControlPoint.decode(bytes) ?: return
         val requested = control.connectionRequested
-        timeRequestRevision++
+        controlRevision++
         mutableState.update { it.copy(connectionRequested = requested, imageTransferRequested = requested && !it.wifiRequested,
             locationRequested = control.locationRequested, timeRequested = control.timeRequested) }
         Log.i("ProofTray.Bluetooth", "camera connection request=$requested wifiPreferred=${state.value.wifiRequested}")
@@ -274,14 +274,14 @@ internal class NikonBle(
     private suspend fun syncRequestedTime() {
         val (token, revision, connection) = synchronized(this) {
             if (!timeSyncAllowed() || session?.live != true) return
-            Triple(generation, timeRequestRevision, activeSession())
+            Triple(generation, controlRevision, activeSession())
         }
         try {
             val completed = connection.syncRequestedTime(::currentTime) {
                 generation == token && session === connection && connection.live && timeSyncAllowed()
             }
             synchronized(this) {
-                if (completed && generation == token && session === connection && timeRequestRevision == revision) {
+                if (completed && generation == token && session === connection && controlRevision == revision) {
                     mutableState.update { it.copy(timeRequested = false) }
                 }
             }
@@ -297,16 +297,22 @@ internal class NikonBle(
 
     suspend fun awaitRelease() = awaitPreviousRelease(synchronized(this) { previousRelease })
 
-    suspend fun disconnectForHandoff(address: String) {
+    suspend fun disconnectForHandoff(address: String, owner: NikonGattSession? = null): BleState? {
         val caller = currentCoroutineContext()
-        val previous = synchronized(this) {
+        val (previous, control) = synchronized(this) {
             caller.ensureActive()
-            val active = state.value.connectedAddress
-            check(active.isEmpty() || active.equals(address, true)) { "蓝牙控制设备已更换，切换已停止" }
+            if (owner != null && session !== owner) {
+                if (session != null) throw CancellationException("蓝牙控制连接已更换")
+                // The peer already dropped the original GATT. Do not cancel a replacement still waiting to open.
+                return@synchronized previousRelease to null
+            }
+            val active = state.value
+            check(active.connectedAddress.isEmpty() || active.connectedAddress.equals(address, true)) { "蓝牙控制设备已更换，切换已停止" }
             disconnect()
-            previousRelease
+            previousRelease to active.takeIf { it.authenticated && it.connectedAddress.equals(address, true) }
         }
         awaitPreviousRelease(previous)
+        return control
     }
 
     @Synchronized
@@ -468,13 +474,19 @@ internal class NikonBle(
         return generation
     }
 
-    fun supportsClassicCooperation(): Boolean = featureFlags and (1 shl 13) != 0
-
-    fun transferRole(preference: BluetoothRole): BluetoothRole {
-        val role = if (preference != BluetoothRole.AUTOMATIC) preference
-            else if (supportsClassicCooperation()) BluetoothRole.WAIT_FOR_CAMERA else BluetoothRole.CONNECT_TO_CAMERA
-        Log.i("ProofTray.Bluetooth", "Bluetooth role=$role; features=0x${featureFlags.toString(16)}")
-        return role
+    @Synchronized fun classicControl(address: String, transfer: String, preference: BluetoothRole): NikonClassicControl {
+        val control = state.value
+        check(control.dataReady && control.connectedAddress.equals(address, true) && control.classicAddress.equals(transfer, true)) {
+            "所选相机的蓝牙控制连接或系统配对已更换"
+        }
+        val token = generation
+        val link = activeSession()
+        scanner.stopScan()
+        return NikonClassicControl(link, control, featureFlags, preference) {
+            val current = state.value
+            generation == token && session === link && link.live && current.dataReady && !current.wifiRequested &&
+                current.connectedAddress.equals(address, true) && current.classicAddress.equals(transfer, true)
+        }
     }
 
     fun <T> receiveImage(address: String, read: (Boolean) -> T): T {
@@ -483,37 +495,16 @@ internal class NikonBle(
         finally { receivingFrom = null }
     }
 
-    suspend fun requestBluetoothTransfer(): Int {
-        check(state.value.authenticated) { "请先连接 BLE 控制通道" }
-        check(state.value.systemPaired) { "请先完成系统蓝牙配对" }
-        check(featureFlags == 0 || featureFlags and (1 shl 5) != 0) { "相机未报告蓝牙图片传输能力" }
-        scanner.stopScan()
-        val connection = activeSession()
-        acknowledgeConnectionRequest(connection) { !state.value.wifiRequested && !state.value.pairingInProgress }
-        if (connection.readable("2001")) connection.read("2001")
-        val configuration = connection.read("2004")
-        val maximum = try { nikonSppLength(configuration) } finally { configuration.fill(0) }
-        check(activeSession() === connection && connection.live) { "读取经典蓝牙配置时控制连接已变化" }
-        val handoff = needsBluetoothHandoff(state.value.modelNumber)
-        check(connection.write("2005", byteArrayOf(2), endsControlLink = handoff) {
-            val current = state.value
-            !current.wifiRequested && current.dataReady
-        }) { "正在配对或使用 Wi-Fi，蓝牙数据传输暂候" }
-        return maximum
-    }
-
     private suspend fun acknowledgeConnectionRequest(connection: NikonGattSession, allowed: () -> Boolean) {
         val token = generation
         connection.acknowledgeConnectionRequest { generation == token && session === connection && connection.live && allowed() }
     }
 
-    suspend fun releaseBluetoothTransfer() {
-        if (state.value.authenticated && featureFlags and (1 shl 10) != 0) {
-            activeSession().write("2005", byteArrayOf(0x80.toByte())) { !state.value.wifiRequested && !state.value.pairingInProgress }
-        }
-    }
+    @Synchronized fun transferRequest(control: NikonClassicControl) = controlRevision.takeIf { session === control.link }
 
-    fun acknowledgeTransferRequest() { mutableState.update { it.copy(imageTransferRequested = false) } }
+    @Synchronized fun acknowledgeTransferRequest(control: NikonClassicControl, revision: Long?) {
+        if (session === control.link && revision == controlRevision) mutableState.update { it.copy(imageTransferRequested = false) }
+    }
 
     suspend fun updateLocation(payload: ByteArray, expectedSession: Int) {
         require(payload.size == 41)

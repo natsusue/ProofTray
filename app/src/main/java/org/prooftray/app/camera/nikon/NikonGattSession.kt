@@ -65,11 +65,11 @@ internal suspend fun subscribeNikonProfile(present: (String) -> Boolean, subscri
     }
 }
 
-/** The wake-only link and the first control attempt use Android's transport selection. */
+/** Only control reconnect attempts force LE. Pairing and wake-up use Android's default transport. */
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
-internal fun BluetoothDevice.openNikonGatt(context: Context, callback: BluetoothGattCallback, attempt: Int): BluetoothGatt {
-    val client = if (attempt > 0) connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+internal fun BluetoothDevice.openNikonGatt(context: Context, callback: BluetoothGattCallback, forceLe: Boolean): BluetoothGatt {
+    val client = if (forceLe) connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         else connectGatt(context, false, callback)
     return client ?: throw BleTransportException("Android 未能启动尼康蓝牙连接", false)
 }
@@ -102,12 +102,12 @@ internal class NikonGattSession(
     }
     val live: Boolean get() = failure.get() == null && service != null
 
-    suspend fun open(device: BluetoothDevice, attempt: Int) = operation {
+    suspend fun open(device: BluetoothDevice, forceLe: Boolean) = operation {
         val caller = currentCoroutineContext()
         val gatt = synchronized(owner) {
             caller.ensureActive()
             failure.get()?.let { throw it }
-            device.openNikonGatt(context, this, attempt).also { client = it }
+            device.openNikonGatt(context, this, forceLe).also { client = it }
         }
         withTimeout(30_000) { linked.await() }
         discovering()
@@ -118,9 +118,12 @@ internal class NikonGattSession(
         }
         val status = withTimeout(20_000) { discovered.await() }
         if (status != BluetoothGatt.GATT_SUCCESS) throw BleTransportException(status, "服务发现失败", NikonGattStep.DISCOVERY)
-        val profile = nikonServiceIds.asSequence().mapNotNull(gatt::getService).firstOrNull { it.getCharacteristic(nikonUuid("2000")) != null }
+        // Android can complete discovery with an incomplete cached service. Retry the connection, never reuse a partial profile.
+        val required = listOf(nikonUuid("2000"), nikonUuid("2008"))
+        service = nikonServiceIds.asSequence().mapNotNull(gatt::getService).firstOrNull { candidate ->
+            required.all { candidate.getCharacteristic(it)?.getDescriptor(CCCD) != null }
+        } ?: throw BleTransportException("机身没有提供完整的尼康蓝牙控制服务，请确认智能设备连接模式", step = NikonGattStep.DISCOVERY)
         modelNumber = gatt.getService(DEVICE_INFORMATION)?.getCharacteristic(MODEL_NUMBER)
-        service = checkNotNull(profile) { "机身没有提供 Nikon 智能设备服务" }
     }
 
     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
