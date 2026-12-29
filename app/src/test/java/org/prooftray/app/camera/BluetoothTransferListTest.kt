@@ -4,6 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.prooftray.app.camera.nikon.bluetoothTransferHandles
 
 class BluetoothTransferListTest {
     @Test fun handlesAreUnsignedAndVideosAreExcluded() {

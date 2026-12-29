@@ -9,6 +9,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.camera.nikon.NikonControlPoint
+import org.prooftray.app.camera.nikon.syncNikonRequestedTime
 import org.prooftray.app.domain.AppSettings
 
 class NikonControlPointTest {

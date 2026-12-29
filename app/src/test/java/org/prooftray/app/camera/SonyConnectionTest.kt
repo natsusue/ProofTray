@@ -17,6 +17,18 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import org.prooftray.app.camera.sony.SonyDescription
+import org.prooftray.app.camera.sony.SonyDescriptionFile
+import org.prooftray.app.camera.sony.SonyEntry
+import org.prooftray.app.camera.sony.SonyFunction
+import org.prooftray.app.camera.sony.SonySocketLoop
+import org.prooftray.app.camera.sony.SonyWifiPairing
+import org.prooftray.app.camera.sony.SonyWifiRecovery
+import org.prooftray.app.camera.sony.SonyWifiRegistration
+import org.prooftray.app.camera.sony.selectSonyWifi
+import org.prooftray.app.camera.sony.sonyClientGuid
+import org.prooftray.app.camera.sony.sonyResponderId
+import org.prooftray.app.camera.sony.sonyWifiKey
 
 class SonyConnectionTest {
     private val id = UUID.fromString("00000000-0000-0000-0000-000000000123")

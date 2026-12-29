@@ -1,0 +1,232 @@
+package org.prooftray.app.camera.sony
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import org.json.JSONObject
+import org.prooftray.app.camera.thumbnailRequest
+import org.prooftray.app.util.sha256Hex
+
+internal const val SONY_DATES = 0x923b
+internal const val SONY_LIST = 0x923c
+internal const val SONY_FILE = 0x923d
+internal const val SONY_PREVIEW = 0x923e
+internal const val SONY_CONTENTS_CHANGED = 0xc234
+internal const val SONY_PROPERTIES_CHANGED = 0xc203
+internal const val SONY_TRANSFER_EVENT = 0xc20d
+internal const val SONY_TRANSFER_ENABLED = 0xd295
+internal const val SONY_SLOT_ONE = 0xd1d4
+internal const val SONY_SLOT_TWO = 0xd1d5
+internal const val SONY_CONTENT_VERSION = 0xe116
+internal const val SONY_CHUNK = 3 * 1024 * 1024
+internal const val SONY_THUMB_PROP = 0xd8b1
+internal const val SONY_SCREEN_PROP = 0xd8b0
+
+internal data class SonyFileRef(val slot: Int, val content: Long, val file: Int) {
+    init { require(slot in 1..2 && content in 0..0xffff_ffffL && file in 0..0xffff) }
+    val selector: Long get() = (slot.toLong() shl 24) or file.toLong()
+    val id: Long get() = (selector shl 32) or content
+    fun preview(detail: Boolean) = longArrayOf(content, selector, if (detail) 2 else 1)
+    fun chunk(offset: Long, count: Int, reportSize: Boolean): LongArray {
+        require(offset >= 0 && count in 1..SONY_CHUNK)
+        return longArrayOf(content, selector or (if (reportSize) 0x10000L else 0L), offset and 0xffff_ffffL, offset ushr 32, count.toLong())
+    }
+    fun finish() = longArrayOf(content, selector, 0, 0, 0x8000_0001L)
+}
+
+/** Contents uses file selectors. Older MTP bodies offer image properties and the standard thumbnail. */
+internal fun sonyPreviewRequests(handle: Long, ref: SonyFileRef?, detailed: Boolean, rejected: Set<Int>): List<Pair<Int, LongArray>> =
+    buildList {
+        if (ref != null) {
+            add(SONY_PREVIEW to ref.preview(detailed))
+            if (detailed) add(SONY_PREVIEW to ref.preview(false))
+        } else {
+            if (detailed) add(0x9803 to longArrayOf(handle, SONY_SCREEN_PROP.toLong()))
+            add(0x9803 to longArrayOf(handle, SONY_THUMB_PROP.toLong()))
+            add(thumbnailRequest(handle))
+        }
+    }.filterNot { it.first in rejected }
+
+private val ptpTime = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss", Locale.ROOT).withZone(ZoneOffset.UTC)
+
+/** Both Sony list formats carry the same 32-byte UMID. Unassigned fields must never collapse unrelated photos. */
+internal fun ByteBuffer.sonyMaterialId(): String? {
+    val bytes = ByteArray(32).also { get(it) }
+    return if (bytes.all { it == bytes[0] }) null else bytes.sha256Hex()
+}
+
+internal data class SonyMediaFile(
+    val ref: SonyFileRef, val path: String, val size: Long, val format: Long, val directory: Long,
+    val createdUtc: Long, val createdLocal: Long, val modifiedUtc: Long, val media: String, val width: Int, val height: Int,
+    val materialId: String? = null, val managementVersion: Int? = null
+) {
+    fun info(): JSONObject = JSONObject().apply {
+        put("name", path.substringAfterLast('/')); put("size", size); put("format", format); put("parent", directory)
+        put("storage", ref.slot); put("width", width); put("height", height)
+        put("captured", if (createdLocal > 0) ptpTime.format(Instant.ofEpochMilli(createdLocal)) else "")
+        if (createdUtc > 0) put("captureUtc", createdUtc)
+        put("mediaId", media); put("filePath", path); put("modifiedUtc", modifiedUtc)
+        put("selection", media.startsWith("selection:"))
+        // Keep the exact pre-migration namespace of Sony material keys, including the storage slot.
+        if (path.isNotEmpty()) materialId?.takeIf { it.isNotEmpty() }?.let { put("materialPath", "sony:${ref.slot}/$it/$path") }
+        managementVersion?.let { put("catalogVersion", it) }
+    }
+}
+
+internal data class SonyContentEntry(val localTime: Long, val utc: Long, val files: List<SonyMediaFile>)
+internal data class SonyContentPage(val media: String, val entries: List<SonyContentEntry>)
+
+private fun ByteBuffer.u32() = int.toLong() and 0xffff_ffffL
+private fun ByteBuffer.skipBytes(n: Int) { require(n in 0..remaining()) { "索尼目录记录不完整" }; position(position() + n) }
+private fun ByteBuffer.length(limit: Int): Int = u32().also { require(it <= limit) { "索尼目录字段长度无效" } }.toInt()
+private fun ByteBuffer.bytes(count: Int) = ByteArray(count).also { get(it) }
+
+internal data class SonyExtendedCodes(val properties: Set<Int> = emptySet(), val controls: Set<Int> = emptySet())
+
+internal fun sonyExtendedCodes(bytes: ByteArray): SonyExtendedCodes {
+    val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    require(b.remaining() >= 10) { "索尼扩展能力描述不完整" }
+    b.short // protocol version
+    val count = b.length((b.remaining() - 8) / 2)
+    val properties = buildSet { repeat(count) { add(b.short.toInt() and 0xffff) } }
+    val controlCount = b.length((b.remaining() - 4) / 2)
+    val controls = buildSet { repeat(controlCount) { add(b.short.toInt() and 0xffff) } }
+    return SonyExtendedCodes(properties, controls)
+}
+
+internal data class SonyScalar(val enabled: Int, val value: Long) {
+    // ContentsInfoListEnableStatus uses wire value 1 in the low byte; 3 is the official client's internal enum index.
+    val contentsReadable: Boolean get() = enabled in 1..2 && (value and 0xffL) == 1L
+    val supportsFileSizeReport: Boolean get() = enabled == 1 && (value and 0xffff_ffffL).toInt() >= 101
+}
+
+private fun ByteBuffer.readScalar(type: Int, enabled: Int): SonyScalar {
+    val width = 1 shl ((type - 1) / 2)
+    skipBytes(width) // default value precedes the current value
+    require(remaining() >= width) { "索尼属性值不完整" }
+    val value = when (type) {
+        1 -> get().toLong(); 2 -> get().toLong() and 255
+        3 -> short.toLong(); 4 -> short.toLong() and 0xffff
+        5 -> int.toLong(); 6 -> u32()
+        else -> long
+    }
+    return SonyScalar(enabled, value)
+}
+
+/** Retain scalar camera state across partial updates. Variable-size fields still need full descriptor validation. */
+internal fun sonyTransferProperties(bytes: ByteArray, controls: Set<Int>): Map<Int, SonyScalar> {
+    val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    require(b.remaining() >= 8) { "索尼属性表不完整" }
+    val count = b.long
+    require(count in 0..(b.remaining() / 7).toLong()) { "索尼属性表长度无效" }
+    val properties = mutableMapOf<Int, SonyScalar>()
+    repeat(count.toInt()) {
+        val code = b.short.toInt() and 0xffff
+        val type = b.short.toInt() and 0xffff
+        b.get()
+        val enabled = b.get().toInt() and 255
+        if (code in controls) {
+            b.skipBytes(5) // Four reserved bytes and the control descriptor's form flag.
+        } else {
+            if (type in 1..8) properties[code] = b.readScalar(type, enabled)
+            else repeat(2) { b.skipSonyValue(type) }
+            when (b.get().toInt() and 255) {
+                0 -> Unit
+                1 -> repeat(3) { b.skipSonyValue(type) }
+                2 -> repeat(2) { repeat(b.short.toInt() and 0xffff) { b.skipSonyValue(type) } }
+                else -> throw IllegalArgumentException("无法识别索尼属性描述格式")
+            }
+        }
+    }
+    require(!b.hasRemaining()) { "索尼属性表包含未解析的数据" }
+    return properties
+}
+
+internal fun ByteBuffer.skipSonyValue(type: Int) {
+    if (type == 0xffff) {
+        skipBytes((get().toInt() and 255) * 2)
+        return
+    }
+    val array = type in 0x4001..0x400a
+    val element = if (array) type - 0x4000 else type
+    require(element in 1..10) { "无法识别索尼属性数据类型" }
+    val width = 1 shl ((element - 1) / 2)
+    val count = if (array) u32() else 1L
+    require(count <= remaining() / width) { "索尼属性值不完整" }
+    skipBytes(count.toInt() * width)
+}
+
+internal fun validateSonyReadMetadata(params: LongArray, expectedSize: Long, previousStamp: Long, reportSize: Boolean): Long? {
+    if (params.size < 2) return null
+    fun longParam(index: Int) = params[index] or (params[index + 1] shl 32)
+    val stamp = longParam(0)
+    // A first-chunk size report validates the expected size; later replies validate the previous modification timestamp.
+    if (reportSize && params.size >= 4) {
+        check(longParam(2) == expectedSize) { "机身文件大小已变化，请刷新后重新选择原片" }
+    } else check(previousStamp <= 0 || stamp <= previousStamp) { "传输期间机身上的文件已修改，请刷新后重新选择原片" }
+    return stamp.takeIf { it > 0 }
+}
+
+internal fun sonyDates(data: ByteArray): List<Long> {
+    val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    require(buf.remaining() >= 4) { "索尼拍摄日期列表不完整" }
+    val n = buf.length(buf.remaining() / 8)
+    require(buf.remaining() >= n * 8) { "索尼拍摄日期列表不完整" }
+    return List(n) { buf.long }.distinct()
+}
+
+/** A page groups the files of a capture; JPEG and ARW may have the same content ID and different file IDs. */
+internal fun sonyContentPage(data: ByteArray, slot: Int): SonyContentPage {
+    val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+    require(b.remaining() >= 148) { "索尼照片目录不完整" }
+    val version = b.short.toInt() and 0xffff
+    b.skipBytes(10) // reserved bytes and database update time
+    val media = b.bytes(128).sha256Hex()
+    val reportedSlot = b.u32()
+    require(reportedSlot == 0L || reportedSlot == slot.toLong()) { "机身返回了另一卡槽的照片目录" }
+    return try {
+        val entries = List(b.length(100)) {
+            b.skipBytes(4)
+            val content = b.u32()
+            val directory = b.u32()
+            b.skipBytes(16) // file number, group type, group ID and representative flag
+            val utc = b.long
+            val modified = b.long
+            val local = b.long
+            b.skipBytes(16) // local modification time, rating and protection
+            val dummy = b.int != 0
+            b.skipBytes(b.length(b.remaining()))
+            val fileCount = b.length(4096)
+            val files = buildList {
+                repeat(fileCount) {
+                    val file = b.short.toInt() and 0xffff
+                    b.skipBytes(2)
+                    val path = b.bytes(b.length(minOf(16384, b.remaining()))).toString(Charsets.UTF_8).trimEnd('\u0000').replace('\\', '/')
+                    val format = b.u32()
+                    val size = b.long
+                    val material = b.sonyMaterialId()
+                    val image = b.int != 0
+                    val width = if (image) b.int else 0
+                    val height = if (image) b.int else 0
+                    if (b.int != 0) b.skipBytes(76)
+                    if (b.int != 0) b.skipBytes(16)
+                    if (!dummy && size >= 0 && path.substringAfterLast('/').isNotBlank()) {
+                        val ref = SonyFileRef(slot, content, file)
+                        add(SonyMediaFile(ref, path, size, format, directory, utc, local, modified, media, width, height, material, version))
+                    }
+                }
+            }
+            SonyContentEntry(local, utc, files)
+        }
+        SonyContentPage(media, entries)
+    } catch (failure: java.nio.BufferUnderflowException) { throw IllegalArgumentException("索尼照片目录记录被截断", failure) }
+}
+
+/** MTP object properties containing previews use an AUINT8 dataset: four-byte count, then exactly that many image bytes. */
+internal fun sonyPreviewProperty(data: ByteArray): ByteArray? {
+    if (data.size < 4 || ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).u32() != (data.size - 4).toLong()) return null
+    return data.copyOfRange(4, data.size)
+}

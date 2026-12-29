@@ -4,6 +4,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.nikon.BluetoothLinkFailure
+import org.prooftray.app.camera.nikon.BluetoothRetryBudget
 
 class BluetoothRetryBudgetTest {
     @Test fun communicationCanRetryTenTimesWithoutRetryingLocalStorageFailures() {

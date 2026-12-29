@@ -5,6 +5,14 @@ import java.nio.ByteOrder
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.camera.sony.SONY_DATES
+import org.prooftray.app.camera.sony.SONY_LIST
+import org.prooftray.app.camera.sony.SonyCatalogChanges
+import org.prooftray.app.camera.sony.SonyContentEntry
+import org.prooftray.app.camera.sony.SonyContentPage
+import org.prooftray.app.camera.sony.SonyContentsCatalog
+import org.prooftray.app.camera.sony.SonyFileRef
+import org.prooftray.app.camera.sony.SonyMediaFile
 
 class SonyContentsCatalogTest {
     private val day = 86_400_000L

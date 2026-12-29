@@ -1,6 +1,7 @@
 package org.prooftray.app.camera
 
 import java.util.UUID
+import org.prooftray.app.camera.sony.SonyAccess
 import org.prooftray.app.camera.task.TransferUiState
 import org.prooftray.app.domain.PhotoAsset
 

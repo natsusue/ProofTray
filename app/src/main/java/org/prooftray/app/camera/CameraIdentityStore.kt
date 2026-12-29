@@ -4,6 +4,8 @@ import android.content.Context
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
+import org.prooftray.app.camera.nikon.NikonIdentity
+import org.prooftray.app.camera.sony.SonyIdentity
 
 internal fun ptpClientGuid(identity: UUID, order: ByteOrder = ByteOrder.BIG_ENDIAN): ByteArray =
     ByteBuffer.allocate(16).order(order).putLong(identity.mostSignificantBits).putLong(identity.leastSignificantBits).array()

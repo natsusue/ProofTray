@@ -9,10 +9,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.prooftray.app.camera.CatalogRetry
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
-import org.prooftray.app.camera.SonySelectionSession
-import org.prooftray.app.camera.SonySelectionSignal
-import org.prooftray.app.camera.SonySelectionState
-import org.prooftray.app.camera.matchesOffer
 import org.prooftray.app.camera.runtime.Admission
 import org.prooftray.app.camera.runtime.ImportNotices
 import org.prooftray.app.camera.runtime.TransferTimers
@@ -21,8 +17,6 @@ import org.prooftray.app.camera.runtime.WifiTransfers
 import org.prooftray.app.camera.runtime.failed
 import org.prooftray.app.camera.runtime.original
 import org.prooftray.app.camera.runtime.portable
-import org.prooftray.app.camera.sony
-import org.prooftray.app.camera.sonyCatalogBusy
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.camera.task.TaskEdit
 import org.prooftray.app.camera.task.TransferExecution

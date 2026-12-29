@@ -23,6 +23,20 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.nikon.GET_LSS_IMAGE
+import org.prooftray.app.camera.nikon.nikon
+import org.prooftray.app.camera.nikon.nikonPtpLink
+import org.prooftray.app.camera.sony.SONY_CHUNK
+import org.prooftray.app.camera.sony.SONY_CONTROL_RESULT
+import org.prooftray.app.camera.sony.SONY_PROPERTIES_CHANGED
+import org.prooftray.app.camera.sony.SONY_RESOURCE_STATUS
+import org.prooftray.app.camera.sony.SONY_SELECT_EVENT
+import org.prooftray.app.camera.sony.SONY_SELECT_STATUS
+import org.prooftray.app.camera.sony.SONY_SLOT_ONE
+import org.prooftray.app.camera.sony.SonyDescription
+import org.prooftray.app.camera.sony.SonySelectionState
+import org.prooftray.app.camera.sony.sony
+import org.prooftray.app.camera.sony.sonyPtpLink
 
 /** Opt-in desktop test: both sockets and PTP commands use the same transport and JNI codec as the app. */
 class PtpLoopbackTest {

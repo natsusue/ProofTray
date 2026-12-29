@@ -9,6 +9,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.camera.sony.SonyControlData
+import org.prooftray.app.camera.sony.SonyHotspotStatus
 
 class SonyHotspotStatusTest {
     @Test fun initialSnapshotsChooseTheCommandByStateRegardlessOfError() {

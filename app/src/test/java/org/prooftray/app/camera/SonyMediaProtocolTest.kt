@@ -8,6 +8,15 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.sony.SONY_SLOT_ONE
+import org.prooftray.app.camera.sony.SONY_TRANSFER_ENABLED
+import org.prooftray.app.camera.sony.SonyDescription
+import org.prooftray.app.camera.sony.SonyExtendedCodes
+import org.prooftray.app.camera.sony.SonyScalar
+import org.prooftray.app.camera.sony.sonyDescription
+import org.prooftray.app.camera.sony.sonyExtendedCodes
+import org.prooftray.app.camera.sony.sonyTransferProperties
+import org.prooftray.app.camera.sony.validateSonyReadMetadata
 
 class SonyMediaProtocolTest {
     @Test fun sessionOpeningUsesTheMediaServerCapabilityAndTheServerVersion() {

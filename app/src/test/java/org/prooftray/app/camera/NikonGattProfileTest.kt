@@ -9,6 +9,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import org.prooftray.app.camera.nikon.BleTransportException
+import org.prooftray.app.camera.nikon.NikonWifiHandoff
+import org.prooftray.app.camera.nikon.NikonWifiTransport
+import org.prooftray.app.camera.nikon.prepareNikonWifi
+import org.prooftray.app.camera.nikon.retryableBleFailure
+import org.prooftray.app.camera.nikon.subscribeNikonProfile
 
 class NikonGattProfileTest {
     @Test fun fullProfileEnablesNotificationsBeforeIndications() = runBlocking {

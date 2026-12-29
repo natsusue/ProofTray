@@ -13,6 +13,14 @@ import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import org.prooftray.app.camera.nikon.NikonCameraController
+import org.prooftray.app.camera.nikon.NikonReports
+import org.prooftray.app.camera.nikon.nikonScanFilters
+import org.prooftray.app.camera.nikon.nikonScanResult
+import org.prooftray.app.camera.sony.SonyCameraController
+import org.prooftray.app.camera.sony.SonyReports
+import org.prooftray.app.camera.sony.sonyScanFilters
+import org.prooftray.app.camera.sony.sonyScanResult
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SortOrder
 

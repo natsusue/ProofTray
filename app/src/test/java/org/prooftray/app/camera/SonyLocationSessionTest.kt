@@ -3,6 +3,9 @@ package org.prooftray.app.camera
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.camera.sony.SonyLocationProtocol
+import org.prooftray.app.camera.sony.SonyLocationSession
+import org.prooftray.app.camera.sony.SonyLocationTransport
 
 class SonyLocationSessionTest {
     private class Transport : SonyLocationTransport {

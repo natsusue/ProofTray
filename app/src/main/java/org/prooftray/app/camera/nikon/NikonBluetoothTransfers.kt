@@ -2,16 +2,12 @@ package org.prooftray.app.camera.nikon
 
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
-import org.prooftray.app.camera.BluetoothLinkFailure
 import org.prooftray.app.camera.CameraOutputException
 import org.prooftray.app.camera.DownloadChannel
 import org.prooftray.app.camera.DownloadStatus
-import org.prooftray.app.camera.NikonReceivedImage
-import org.prooftray.app.camera.NikonTransferPaused
 import org.prooftray.app.camera.RemotePhoto
 import org.prooftray.app.camera.core.storage.outputAsset
 import org.prooftray.app.camera.core.transfer.portableFormat
-import org.prooftray.app.camera.nikonDeliveredSize
 import org.prooftray.app.camera.runtime.CameraImports
 import org.prooftray.app.camera.runtime.failed
 import org.prooftray.app.camera.task.ResumeAction

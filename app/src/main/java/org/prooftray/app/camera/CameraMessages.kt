@@ -4,6 +4,7 @@ import java.net.URI
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
+import org.prooftray.app.camera.sony.SonyAccess
 import org.prooftray.app.camera.task.TransferUiState
 import org.prooftray.app.data.RecordCodec
 import org.prooftray.app.domain.DownloadVariant

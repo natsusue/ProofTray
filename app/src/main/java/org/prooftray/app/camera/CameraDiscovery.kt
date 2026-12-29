@@ -8,6 +8,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import org.prooftray.app.camera.nikon.NikonStationDiscovery
+import org.prooftray.app.camera.sony.SonyDescription
+import org.prooftray.app.camera.sony.SonyStationDiscovery
 
 data class CameraEndpoint(
     val name: String, val host: String, val port: Int = 15740, val make: CameraMake = CameraMake.OTHER, val registration: Boolean = false,

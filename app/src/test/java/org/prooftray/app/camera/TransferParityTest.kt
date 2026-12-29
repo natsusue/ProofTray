@@ -10,6 +10,15 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.nikon.GET_LSS_IMAGE
+import org.prooftray.app.camera.nikon.GET_PARTIAL_SPECIFIC_THUMB
+import org.prooftray.app.camera.nikon.NikonImageProfile
+import org.prooftray.app.camera.nikon.nikonDeliveredSize
+import org.prooftray.app.camera.nikon.nikonWifiPolicy
+import org.prooftray.app.camera.nikon.supportsNikonWmu
+import org.prooftray.app.camera.sony.SonyTransferGate
+import org.prooftray.app.camera.sony.matchesOffer
+import org.prooftray.app.camera.sony.sonyOpeningTimeout
 import org.prooftray.app.camera.sony.sonyResumeAction
 import org.prooftray.app.camera.task.FileCheckpoint
 import org.prooftray.app.camera.task.ResumeAction

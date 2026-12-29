@@ -2,6 +2,16 @@ package org.prooftray.app.camera
 
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.camera.nikon.BleTransportException
+import org.prooftray.app.camera.nikon.NikonGattStep
+import org.prooftray.app.camera.nikon.isNikonAttributeRejection
+import org.prooftray.app.camera.nikon.needsNikonControlAfterBond
+import org.prooftray.app.camera.nikon.nikonFeatures
+import org.prooftray.app.camera.nikon.nikonPowerReported
+import org.prooftray.app.camera.nikon.nikonWifiSupported
+import org.prooftray.app.camera.nikon.retryableBleFailure
+import org.prooftray.app.camera.nikon.retryableNikonOpening
+import org.prooftray.app.camera.nikon.shouldSyncNikonPairingClock
 import org.prooftray.app.domain.AppSettings
 
 class NikonPairingPolicyTest {

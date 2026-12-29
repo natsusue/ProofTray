@@ -1,9 +1,15 @@
 package org.prooftray.app.camera
 
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import kotlinx.coroutines.CancellationException
+import org.prooftray.app.camera.nikon.BleTransportException
+import org.prooftray.app.camera.nikon.initializeCameraPairing
+import org.prooftray.app.camera.nikon.isNikonCameraName
+import org.prooftray.app.camera.nikon.matchesCameraName
+import org.prooftray.app.camera.nikon.needsBluetoothHandoff
+import org.prooftray.app.camera.nikon.retryableBleFailure
 
 class BluetoothPairingPolicyTest {
     @Test fun recognizesUnderscoreCameraNamesReturnedByClassicDiscovery() {

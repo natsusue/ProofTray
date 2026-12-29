@@ -4,6 +4,7 @@ import java.time.Instant
 import java.util.TimeZone
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.camera.sony.SonyLocationProtocol
 
 class SonyLocationProtocolTest {
     private val fix = CameraLocationFix(-1.00000009, 2.00000009, 123.0,

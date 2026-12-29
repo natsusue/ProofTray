@@ -4,6 +4,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.nikon.GET_FHD_PICTURE
+import org.prooftray.app.camera.nikon.GET_LARGE_THUMB
+import org.prooftray.app.camera.nikon.GET_LSS_IMAGE
+import org.prooftray.app.camera.nikon.GET_PARTIAL_SPECIFIC_THUMB
+import org.prooftray.app.camera.nikon.nikonPortableCommands
+import org.prooftray.app.camera.nikon.nikonPreviewCommands
+import org.prooftray.app.camera.sony.sonyPreviewRequests
 import org.prooftray.app.domain.PreviewDimensions
 
 class CameraPreviewPolicyTest {

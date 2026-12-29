@@ -12,6 +12,35 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.nikon.GET_PARTIAL_SPECIFIC_THUMB
+import org.prooftray.app.camera.nikon.NikonEvent
+import org.prooftray.app.camera.nikon.NikonImagePart
+import org.prooftray.app.camera.nikon.NikonInstruction
+import org.prooftray.app.camera.nikon.nikonCommandSeconds
+import org.prooftray.app.camera.nikon.nikonEventOperation
+import org.prooftray.app.camera.nikon.nikonEventRecords
+import org.prooftray.app.camera.nikon.nikonPartialImage
+import org.prooftray.app.camera.nikon.nikonSppLength
+import org.prooftray.app.camera.nikon.stationEndpoint
+import org.prooftray.app.camera.sony.SONY_CONTENT_VERSION
+import org.prooftray.app.camera.sony.SONY_CONTROL_RESULT
+import org.prooftray.app.camera.sony.SONY_PROPERTIES_CHANGED
+import org.prooftray.app.camera.sony.SONY_SELECT_EVENT
+import org.prooftray.app.camera.sony.SONY_SLOT_ONE
+import org.prooftray.app.camera.sony.SONY_SLOT_TWO
+import org.prooftray.app.camera.sony.SONY_TRANSFER_ENABLED
+import org.prooftray.app.camera.sony.SONY_VIRTUAL_MEDIA
+import org.prooftray.app.camera.sony.SonyCatalogNotReady
+import org.prooftray.app.camera.sony.SonyDescription
+import org.prooftray.app.camera.sony.SonyFileRef
+import org.prooftray.app.camera.sony.SonyImportSession
+import org.prooftray.app.camera.sony.SonyProbeSchedule
+import org.prooftray.app.camera.sony.SonyReply
+import org.prooftray.app.camera.sony.SonyScalar
+import org.prooftray.app.camera.sony.SonySelectionSession
+import org.prooftray.app.camera.sony.SonyVirtualMedia
+import org.prooftray.app.camera.sony.sonyClientGuid
+import org.prooftray.app.camera.sony.sonySelectedFiles
 
 class PtpSessionTest {
     @Test fun guidOrderIsSpecificToTheInitiatorProtocol() {

@@ -1,10 +1,14 @@
 package org.prooftray.app.camera
 
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.nikon.advertisementHasTransfers
+import org.prooftray.app.camera.nikon.advertisementNeedsWake
+import org.prooftray.app.camera.nikon.nikonAdvertisement
+import org.prooftray.app.camera.nikon.nikonClientId
 
 class BluetoothAdvertisementTest {
     @Test fun sleepingPendingCameraNeedsWakeButQuickWakeCameraDoesNot() {

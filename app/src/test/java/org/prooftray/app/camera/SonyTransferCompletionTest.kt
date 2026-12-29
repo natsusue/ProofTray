@@ -5,6 +5,8 @@ import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.camera.sony.SONY_FILE
+import org.prooftray.app.camera.sony.finishSonyPayload
 
 class SonyTransferCompletionTest {
     @Test fun completePayloadToleratesOnlyTheFinalAcknowledgementFailure() {
