@@ -113,6 +113,15 @@ class TransferParityTest {
         assertEquals(CameraConnection(), decodeConnection(JSONObject(encodeConnection(CameraConnection()).toString())))
     }
 
+    @Test fun repeatedConfirmationsHaveDistinctIdsAndDoNotSurviveDisconnect() {
+        val prompt = CameraConfirmation(CameraPrompt.NIKON_STATION, "0123")
+        val pending = CameraState(connecting = true, prompt = prompt)
+        val restored = decodeStatus(JSONObject(encodeStatus(pending).toString()))
+        assertEquals(prompt, restored.prompt)
+        assertFalse(prompt.id == CameraConfirmation(prompt.kind, prompt.target).id)
+        assertNull(restored.disconnected(1).prompt)
+    }
+
     @Test fun cameraProtocolPagesCommitAtomicallyAndRetainOnlySyncedBytesOnDisk() = runBlocking {
         val writer = CameraStatusWriter()
         val reader = CameraStatusReader()

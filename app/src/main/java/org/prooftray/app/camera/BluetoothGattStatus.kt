@@ -1,18 +1,21 @@
 package org.prooftray.app.camera
 
-import no.nordicsemi.android.ble.callback.FailCallback
+/** Android reports non-negative ATT/GATT statuses. Keep the app's local failure codes distinct. */
+internal object GattFailure {
+    const val DISCONNECTED = -1
+    const val MISSING_ATTRIBUTE = -3
+    const val NOT_STARTED = -4
+    const val TIMEOUT = -5
+}
 
 internal fun bluetoothGattCode(status: Int): String =
-    if (status < 0) "蓝牙库状态 $status" else "GATT $status（0x${status.toString(16).uppercase().padStart(2, '0')}）"
+    if (status < 0) "蓝牙请求状态 $status" else "GATT $status（0x${status.toString(16).uppercase().padStart(2, '0')}）"
 
 internal fun bluetoothGattReason(status: Int, connecting: Boolean = false): String = when (status) {
-    FailCallback.REASON_DEVICE_DISCONNECTED -> "蓝牙连接已断开"
-    FailCallback.REASON_BLUETOOTH_DISABLED -> "手机蓝牙已关闭"
-    FailCallback.REASON_DEVICE_NOT_SUPPORTED -> "机身未提供当前操作所需的蓝牙服务"
-    FailCallback.REASON_NULL_ATTRIBUTE -> "机身缺少此蓝牙特征或描述符"
-    FailCallback.REASON_REQUEST_FAILED -> "Android 未能执行这项蓝牙请求"
-    FailCallback.REASON_TIMEOUT, 0x93 -> "等待蓝牙响应超时"
-    FailCallback.REASON_CANCELLED -> "蓝牙请求已取消"
+    GattFailure.DISCONNECTED -> "蓝牙连接已断开"
+    GattFailure.MISSING_ATTRIBUTE -> "机身缺少此蓝牙特征或描述符"
+    GattFailure.NOT_STARTED -> "Android 未能执行这项蓝牙请求"
+    GattFailure.TIMEOUT, 0x93 -> "等待蓝牙响应超时"
     0 -> "蓝牙链路已结束"
     0x05, 0x89 -> "蓝牙身份验证失败，请核对手机和机身的配对状态"
     0x85 -> "Android 蓝牙通信失败，请确认机身仍在等待连接后重试"

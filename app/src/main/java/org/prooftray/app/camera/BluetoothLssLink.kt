@@ -1,27 +1,28 @@
 package org.prooftray.app.camera
 
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayOutputStream
-import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.Executors
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.ScheduledFuture
-import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import org.json.JSONObject
@@ -29,9 +30,12 @@ import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.MediaFormat
 
+private const val GET_LSS_CONNECTION_CONFIGURATION = 0x9532
+private const val MIGRATE_CONNECTION_PATH = 0x9533
+
 /** Classic Bluetooth data connection. BLE remains the separate, low-duty-cycle control channel. */
 @SuppressLint("MissingPermission")
-internal class BluetoothLssLink(context: Context, private val address: String, private val role: BluetoothRole) : Closeable {
+internal class BluetoothLssLink(context: Context, private val address: String, private val role: BluetoothRole) : NikonWifiTransport {
     private data class Frame(val magic: Int, val kind: Int, val flag: Int, val payload: ByteArray)
     private class Reply(val operation: Int, val transaction: Long) {
         val result = CompletableFuture<ByteArray>()
@@ -64,6 +68,7 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         private set
     @Volatile private var inBatch = false
     private var automaticOpen = false
+    private val wifiKey = AtomicReference<ByteArray?>(null)
     private val triggers = Channel<Boolean>(Channel.CONFLATED)
     val transferSignals: ReceiveChannel<Boolean> get() = triggers
     val live: Boolean get() = !closed && sessionOpened
@@ -86,7 +91,7 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         try {
             val connection = if (role == BluetoothRole.WAIT_FOR_CAMERA) {
                 val listener = server ?: error("蓝牙监听尚未准备好")
-                try { listener.accept(30_000) } finally { listener.close(); server = null }
+                try { acceptSelectedCamera(listener) } finally { listener.close(); server = null }
             } else {
                 clientSocket(adapter.getRemoteDevice(address)).also {
                     socket = it
@@ -104,7 +109,7 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
                 readAuthentication(2)
             }
             val response = NativePtp.pairReply(start, byteArrayOf(2) + challenge)
-            withSocketDeadline {
+            val confirmation = withSocketDeadline {
                 sendAuthentication(3, ByteArray(8) + response.copyOfRange(9, 17))
                 readAuthentication(4)
             }
@@ -118,6 +123,11 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
             sessionOpened = true
             transaction = 1
             operations = nikonOperations(operations) { op, params -> command(op, params) }
+            if (GET_LSS_CONNECTION_CONFIGURATION in operations && MIGRATE_CONNECTION_PATH in operations) {
+                val key = NativePtp.pairingKey(start, byteArrayOf(2) + challenge, byteArrayOf(4) + confirmation)
+                if (key.size == 8) wifiKey.set(key) else key.fill(0)
+                if (closed) wifiKey.getAndSet(null)?.fill(0)
+            }
             nikonEventOperation(operations, device.optString("model"))?.let { operation ->
                 events.observe {
                     if (sessionOpened && !closed) readEvents(operation)
@@ -131,6 +141,18 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
             }
             throw error
         }
+    }
+
+    private fun acceptSelectedCamera(listener: BluetoothServerSocket): BluetoothSocket {
+        val deadline = SystemClock.elapsedRealtime() + 30_000
+        while (!closed) {
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            val incoming = listener.accept(remaining.toInt())
+            if (address.equals(incoming.remoteDevice.address, ignoreCase = true)) return incoming
+            runCatching { incoming.close() }
+        }
+        throw SocketTimeoutException("等待已配对机身的蓝牙传图连接超时")
     }
 
     private inline fun <T> withSocketDeadline(block: () -> T): T {
@@ -202,6 +224,27 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
     }
 
     fun awaitNextBatch() { inBatch = false }
+
+    val canMigrate: Boolean get() = live && !inBatch && !transferStopped && !automaticOpen && wifiKey.get() != null
+
+    /** Claim the authenticated session once. Only the read-only preflight may fall back to BLE. */
+    @Synchronized override fun readWifiConfiguration(): CameraWifiSettings? {
+        if (!canMigrate) return null
+        val key = wifiKey.getAndSet(null) ?: return null
+        try {
+            val data = command(GET_LSS_CONNECTION_CONFIGURATION)
+            return decodeCameraWifiSettings(data) { NativePtp.decryptConnectionField(key, it) }
+        } finally { key.fill(0) }
+    }
+
+    @Synchronized override fun migrateToWifi() {
+        check(live && !inBatch && !automaticOpen && !transferStopped && MIGRATE_CONNECTION_PATH in operations) {
+            "蓝牙会话已变化，未请求切换到 Wi-Fi"
+        }
+        events.close()
+        command(MIGRATE_CONNECTION_PATH, longArrayOf(1))
+        sessionOpened = false
+    }
 
     fun finishAutomatic() {
         try { command(0x9520, longArrayOf(0x22)) } finally { inBatch = false; automaticOpen = false }
@@ -381,6 +424,7 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
 
     override fun close() {
         closed = true
+        wifiKey.getAndSet(null)?.fill(0)
         triggers.close()
         events.close()
         runCatching { server?.close() }

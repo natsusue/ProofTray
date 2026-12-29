@@ -172,9 +172,8 @@ private class CameraPeer(
             CameraCommand.RECEIVE_SELECTION -> check(receiveSonyInSession()) { "相机会话已结束，请重新连接" }
             CameraCommand.CANCEL_SELECTION -> cancelSonyBatch(generation(), data.getInt("version"))
             CameraCommand.RESUME_SONY_BATCH -> resumeSonyBatch(generation(), id())
-            CameraCommand.ANSWER_HOTSPOT -> answerSonyHotspot(generation(), flag(), data.getBoolean("remember"))
+            CameraCommand.ANSWER_PROMPT -> answerCameraPrompt(id(), flag(), data.getBoolean("remember"))
             CameraCommand.START_REGISTRATION -> beginRegistration()
-            CameraCommand.CONFIRM_REGISTRATION -> confirmRegistration(generation())
             CameraCommand.BLUETOOTH -> switchToNikonBluetooth()
             CameraCommand.CHECK_TRANSFERS -> checkBluetoothTransfers()
             CameraCommand.CHECK_WMU -> checkWmuTransfers(generation())

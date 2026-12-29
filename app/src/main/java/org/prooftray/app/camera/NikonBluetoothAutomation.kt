@@ -12,30 +12,29 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
-import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.prooftray.app.data.AppSettingsRepository
-import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.AutoDownloadKind
+import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.DownloadVariant
 
 /** Bluetooth checks pending images once on connection, then waits for camera notifications instead of polling. */
@@ -139,7 +138,7 @@ internal class NikonBluetoothAutomation(
         val others = saved.cameras.filter { it.make == CameraMake.NIKON && it.id != target.id }
         val sameName = others.any { matchesCameraName(it.name, setOf(name)) }
         if (cameraBluetoothName(name).isBlank()) { report(false, "请先连接所选相机以记录名称"); return }
-        if (host.ble.pairedDevices().none { it.address == settings.state.value.transferAddress }) {
+        if (host.ble.scanner.pairedDevices().none { it.address == settings.state.value.transferAddress }) {
             report(false, "系统配对已移除，请先手动配对相机")
             return
         }
@@ -148,7 +147,7 @@ internal class NikonBluetoothAutomation(
             if (retry.exhausted) { report(false, retry.blockedReason ?: "蓝牙传输连续失败，请检查连接后手动重试"); return }
             delay(transferRetry.state().delayMillis(SystemClock.elapsedRealtime()))
             report(true, "BLE 已断开，低功耗等待所选相机的待传广播")
-            val camera = host.ble.awaitTransferAdvertisement(setOf(name), { issue ->
+            val camera = host.ble.scanner.awaitNikonTransfer(setOf(name), { issue ->
                 report(true, issue ?: "低功耗等待所选相机的待传广播")
             }) { candidate ->
                 candidate.address.equals(target.controlAddress, true) || ((!sameName || target.serial.isNotBlank()) &&
@@ -355,7 +354,7 @@ internal class NikonBluetoothAutomation(
             val receiver = NikonBluetoothReceiver(host, connection, policy.transfer, source, model, repository.importedKeys().toMutableSet(),
                 retry = expectedSource != null)
             var result: String
-            do {
+            while (true) {
                 currentCoroutineContext().ensureActive()
                 if (!wake.isHeld) wake.acquire(10 * 60 * 1000L)
                 setTransferring(true)
@@ -377,7 +376,8 @@ internal class NikonBluetoothAutomation(
                 setTransferring(false)
                 if (wake.isHeld) wake.release()
                 report(true, "$result · 等待下一批，空闲两分钟后释放蓝牙数据连接")
-            } while (waitForClassicTransfer(connection, notifications))
+                if (!waitForClassicTransfer(connection, notifications)) break
+            }
             report(settings.state.value.autoDownload, result)
             result
         } catch (cancelled: CancellationException) { throw cancelled }
@@ -415,39 +415,27 @@ internal class NikonBluetoothAutomation(
     }
 
     private suspend fun restoreBluetoothStandby(previous: BleState, policy: Policy) {
-        var address = previous.connectedAddress
+        val saved = settings.state.value
+        val target = saved.selectedCamera ?: return
         val names = setOf(previous.cameraName, previous.serverName).filter(String::isNotBlank).toSet()
-        for (attempt in 0..4) {
-            try {
-                val wifi = host.camera.value
-                val saved = settings.state.value
-                val sameTarget = !saved.sonySelected && saved.controlAddress == policy.control && saved.transferAddress == policy.transfer
-                if (wifi.manuallyDisconnected || !sameTarget ||
-                    wifiHasPriority(host.ble.state.value.wifiRequested, wifi.connecting, wifi.connected)) {
-                    throw CancellationException("当前操作已结束蓝牙待机恢复")
-                }
-                val serial = cameraSerial(previous.serialNumber) ?: cameraSerial(saved.controlSerial)
-                val restored = host.ble.connect(address, preserveHistory = true, expectedSerial = serial).await()
-                if (address != policy.control && serial != null && cameraSerial(restored.serialNumber) == null) {
-                    host.ble.disconnect()
-                    error("机身地址已变化，未能确认蓝牙待机机身")
-                }
-                currentCoroutineContext().ensureActive()
-                if (address != policy.control) settings.update {
-                    if (it.sonySelected || it.controlAddress != policy.control || it.transferAddress != policy.transfer) {
-                        throw CancellationException("所选相机已变化")
-                    }
-                    val target = it.selectedCamera ?: throw CancellationException("所选相机已变化")
-                    it.withCamera(target.copy(controlAddress = address))
-                }
-                return
-            } catch (error: Exception) {
-                currentCoroutineContext().ensureActive()
-                if (attempt == 4 || names.isEmpty() || !retryableBleFailure(error)) throw error
-                delay(1000)
-                val id = settings.state.value.selectedCameraId
-                address = host.ble.rediscover(names, address, cameraSerial(previous.serialNumber), knownId = id).address
+        val serial = cameraSerial(previous.serialNumber) ?: cameraSerial(saved.controlSerial)
+        fun checkOwner() {
+            val wifi = host.camera.value
+            val latest = settings.state.value
+            if (wifi.manuallyDisconnected || latest.selectedCameraId != target.id || latest.sonySelected ||
+                latest.controlAddress != policy.control || latest.transferAddress != policy.transfer ||
+                wifiHasPriority(host.ble.state.value.wifiRequested, wifi.connecting, wifi.connected)) {
+                throw CancellationException("当前操作已结束蓝牙待机恢复")
             }
+        }
+        val restored = host.ble.connectControl(previous.connectedAddress, names, serial, registered = true, known = target, checkOwner = ::checkOwner)
+        currentCoroutineContext().ensureActive()
+        checkOwner()
+        if (restored.connectedAddress != policy.control) settings.update {
+            if (it.selectedCameraId != target.id || it.controlAddress != policy.control || it.transferAddress != policy.transfer) {
+                throw CancellationException("所选相机已变化")
+            }
+            it.withCamera(checkNotNull(it.selectedCamera).copy(controlAddress = restored.connectedAddress))
         }
     }
 

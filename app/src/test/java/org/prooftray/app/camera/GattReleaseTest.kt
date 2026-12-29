@@ -2,6 +2,7 @@ package org.prooftray.app.camera
 
 import java.io.Closeable
 import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
@@ -9,6 +10,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GattReleaseTest {
+    @Test fun rawGattWaitsForItsOwnDisconnectAndHandlesAnEarlyCallback() {
+        val old = CompletableDeferred<Unit>()
+        val current = CompletableDeferred<Unit>()
+        var closes = 0
+        val release = GattRelease({ closes++ }) { Closeable {} }
+        release.disconnect(current) { old.complete(Unit) }
+        assertFalse(release.closed.isCompleted)
+        current.complete(Unit)
+        assertEquals(1, closes)
+        assertTrue(release.closed.isCompleted)
+
+        val retired = GattRelease({ closes++ }) { Closeable {} }
+        retired.disconnect(old) { fail("The peer already disconnected") }
+        assertEquals(2, closes)
+        assertTrue(retired.closed.isCompleted)
+    }
+
     @Test fun queuedDisconnectHasAnOwnerDeadlineAndClosesBeforeReleasingWaiters() = runBlocking {
         var expired: (() -> Unit)? = null
         var callback: (() -> Unit)? = null

@@ -24,6 +24,18 @@ class SonyHotspotStatusTest {
         }
     }
 
+    @Test fun onlyAnOffHotspotStartedHereCanBeTurnedOffOnDisconnect() = runBlocking {
+        val active = SonyControlData.WifiStatus(2, 0)
+        SonyHotspotStatus().use { status ->
+            status.notified(active)
+            assertFalse(status.startAndWait { /* Reasserting CC08 does not own the existing AP. */ })
+        }
+        SonyHotspotStatus().use { status ->
+            status.notified(SonyControlData.WifiStatus(0, 0))
+            assertTrue(status.startAndWait { status.notified(active) })
+        }
+    }
+
     @Test fun initialTerminatingReadOrNotificationFailsBeforeAnyStartCommand() {
         for (notify in listOf(false, true)) {
             for (error in listOf(0, 1, 5)) {

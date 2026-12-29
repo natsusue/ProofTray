@@ -252,6 +252,9 @@ class CameraClient private constructor(private val app: Application) {
     fun stopBleScan() = post(CameraCommand.STOP_SCAN)
     fun connectBle(device: BleCamera) = postForSelection(CameraCommand.PAIR) { put("device", encodeDevice(device)) }
     fun repairSelectedCamera() = postForSelection(CameraCommand.REPAIR)
+    fun answerCameraPrompt(id: String, allow: Boolean, remember: Boolean) = postForSelection(CameraCommand.ANSWER_PROMPT) {
+        put("id", id); put("flag", allow); put("remember", remember)
+    }
     fun discoverClassic() = post(CameraCommand.DISCOVER_CLASSIC)
     suspend fun pairedDevices() = request(CameraCommand.PAIRED_DEVICES).getJSONArray("devices").values(::decodeDevice)
     fun assignBluetoothDevice(cameraId: String?, address: String, name: String, control: Boolean) = post(CameraCommand.ASSIGN_BLUETOOTH) {
@@ -270,11 +273,7 @@ class CameraClient private constructor(private val app: Application) {
     fun cancelSonyBatch(generation: Int, version: Int) = postForSelection(CameraCommand.CANCEL_SELECTION) {
         put("generation", generation); put("version", version)
     }
-    fun answerSonyHotspot(generation: Int, allow: Boolean, remember: Boolean) = postForSelection(CameraCommand.ANSWER_HOTSPOT) {
-        put("generation", generation); put("flag", allow); put("remember", remember)
-    }
     fun beginRegistration() = postForSelection(CameraCommand.START_REGISTRATION)
-    fun confirmRegistration(generation: Int) = postForSelection(CameraCommand.CONFIRM_REGISTRATION) { put("generation", generation) }
     fun switchToNikonBluetooth() = postForSelection(CameraCommand.BLUETOOTH)
     fun checkBluetoothTransfers() = postForSelection(CameraCommand.CHECK_TRANSFERS)
     fun checkWmuTransfers(generation: Int) = postForSelection(CameraCommand.CHECK_WMU) { put("generation", generation) }

@@ -12,17 +12,18 @@ import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.prooftray.app.data.AppSettingsRepository
+import org.prooftray.app.domain.AppSettings
 import org.prooftray.app.domain.SavedCamera
 
 /** BLE verifies the camera; BR/EDR pairing is a separate system-confirmed step, followed by reconnecting BLE control. */
@@ -33,17 +34,18 @@ internal class BluetoothPairingCoordinator(
 ) {
     private data class Event(val device: BluetoothDevice? = null, val bond: Int? = null, val discoveryFinished: Boolean = false)
     private val adapter = context.getSystemService(BluetoothManager::class.java).adapter
-    private var job: Job? = null
+    private var job: Deferred<Unit>? = null
     @Volatile private var generation = 0
 
     @Synchronized
-    fun connect(camera: BleCamera, known: SavedCamera?, rediscover: Boolean = false, initializePairing: Boolean = true): Job {
+    fun connect(camera: BleCamera, known: SavedCamera?, rediscover: Boolean = false, initializePairing: Boolean = true,
+        confirmRepair: (suspend (CameraPrompt, String) -> Unit)? = null): Deferred<Unit> {
         val previous = job
         previous?.cancel()
         val token = ++generation
         ble.pairingStatus("正在连接并检查系统配对", active = true, paired = false)
         ble.disconnect()
-        job = scope.launch {
+        job = scope.async {
             var pairedAddress = ""
             fun progress(message: String) {
                 synchronized(this@BluetoothPairingCoordinator) {
@@ -56,63 +58,60 @@ internal class BluetoothPairingCoordinator(
                 previous?.join()
                 beforeConnect()
                 val saved = settings.state.value
-                var control = if (camera.classic) known?.controlAddress.orEmpty() else camera.address
-                check(control.isNotBlank()) { "请先搜索并连接相机的 BLE 控制设备" }
-                val restoring = known != null
-                val registered = restoring && !initializePairing
-                val scanForTarget = rediscover || camera.classic || (registered && ble.latestAdvertisement(control) != camera)
-                val knownNames = if (scanForTarget && known != null) savedNames(known, control)
-                    else setOf(camera.name).filter(String::isNotBlank).toSet()
                 val expectedSerial = cameraSerial(known?.serial.orEmpty())
-                if (scanForTarget) {
-                    progress("正在重新发现相机当前的 BLE 地址")
-                    control = ble.rediscover(knownNames, control, expectedSerial, registered, knownId = known?.id).address
-                } else if (registered) {
-                    check(ble.registeredAdvertisement(camera)) { "机身广播未确认这台手机的登记，请在前台核对配对" }
-                }
-                val registerOnFirstLink = initializePairing && !restoring
-                val verified = connectControl(control, knownNames, ::progress, expectedSerial, registered, known, registerOnFirstLink)
-                control = verified.connectedAddress
+                val verified = identify(camera, known, initializePairing, rediscover, expectedSerial, ::progress)
+                var control = verified.connectedAddress
                 currentCoroutineContext().ensureActive()
                 val names = setOf(verified.cameraName, verified.serverName).filter(String::isNotBlank).toMutableSet()
                 var serial = cameraSerial(verified.serialNumber)
                 var savedName = verified.cameraName.ifBlank { verified.serverName }
-                val chosen = if (camera.classic) adapter.getRemoteDevice(camera.address) else null
-                check(chosen == null || matchesCameraName(chosen.name, names)) { "所选系统设备与蓝牙相机名称不一致，请重新选择" }
-                // Legacy transfer-only records can be completed when the selected body's verified classic address matches.
-                val otherClassic = saved.cameras.filter { it.make == CameraMake.NIKON && it.id != known?.id &&
-                    (known != null || it.controlAddress.isNotBlank() || !cameraSerialMatches(serial, cameraSerial(it.serial))) }
-                    .map { it.transferAddress }.toSet()
-                check(chosen == null || chosen.address !in otherClassic) { "该传图设备已关联其他机身，请重新选择" }
-                val matching = adapter.bondedDevices.filter {
-                    it.address !in otherClassic && it.type != BluetoothDevice.DEVICE_TYPE_LE && matchesCameraName(it.name, names)
-                }
-                val existing = if (chosen != null) chosen.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
-                    else matching.firstOrNull { it.address == known?.transferAddress } ?: matching.singleOrNull()?.takeIf {
-                        initializePairing || known?.transferAddress.isNullOrBlank()
-                    }
-                check(chosen != null || existing != null || matching.size <= 1) { "有多个同名配对记录，请在高级连接设置中选择传图设备" }
-                check(existing != null || initializePairing) { "系统传图配对未确认，请检查这台相机的系统配对；如已移除，请重新配对" }
+                val serialVerified = expectedSerial != null && serial != null && cameraSerialMatches(expectedSerial, serial)
+                val (chosen, existing, otherClassic) = resolveBond(saved, camera, known, names, serial, initializePairing,
+                    repairVerified = confirmRepair != null && serialVerified)
                 pairedAddress = existing?.address.orEmpty()
                 if (initializeCameraPairing(initializePairing, existing != null)) {
-                    if (!registerOnFirstLink) ble.prepareSystemPairing(saved.pairingTimeSync).takeIf(String::isNotBlank)?.let(names::add)
+                    if (known != null) ble.prepareSystemPairing(saved.pairingTimeSync).takeIf(String::isNotBlank)?.let(names::add)
                     // Stage one ends on the registration link, including when Android already holds a classic bond.
                     ble.disconnectForHandoff(control)
                 }
-                val paired = existing ?: run {
+                val paired = if (confirmRepair != null && existing != null && known != null) {
+                    check(existing.address.equals(known.transferAddress, true) && existing.address !in otherClassic) {
+                        "系统传图设备与已保存的机身地址不一致，请先核对设备"
+                    }
+                    check(control.equals(known.controlAddress, true) || serialVerified) {
+                        "无法确认变更地址后的机身身份，已保留系统配对"
+                    }
+                    progress("等待确认重建系统蓝牙配对")
+                    resetNikonBond(context, adapter, existing, confirm = { prompt, target ->
+                        confirmRepair(prompt, target)
+                        pairedAddress = ""
+                        progress("正在等待解除旧蓝牙配对")
+                    }) {
+                        val selected = settings.state.value.selectedCamera
+                        generation == token && selected != null && selected.id == known.id && selected.transferAddress.equals(existing.address, true)
+                    }
+                    progress("旧配对已解除，请在手机和机身上核对新的配对码")
+                    awaitSystemPairing(names, existing, otherClassic, ::progress)
+                } else existing ?: run {
                     check(chosen != null || names.isNotEmpty()) { "未读到相机名称，无法关联系统配对设备" }
                     // Complete the application exchange before leaving BLE and searching for the camera's classic address.
                     progress("身份验证已完成，正在搜索对应的系统配对设备")
                     awaitSystemPairing(names, chosen, otherClassic, ::progress)
                 }
                 currentCoroutineContext().ensureActive()
-                check(paired.bondState == BluetoothDevice.BOND_BONDED) { "系统尚未确认相机配对成功" }
+                // The broadcast can arrive just before Android publishes the replacement device in bondedDevices.
+                val published = withTimeoutOrNull(2100) {
+                    while (paired.bondState != BluetoothDevice.BOND_BONDED || paired !in adapter.bondedDevices) delay(100)
+                    true
+                }
+                check(published == true) { "系统尚未确认相机配对成功" }
                 pairedAddress = paired.address
                 if (!ble.state.value.authenticated || ble.state.value.connectedAddress != control) {
                     progress("系统配对已完成，正在重新发现 BLE 控制地址")
+                    val registered = known != null && !initializePairing
                     val savedNames = names + paired.name.orEmpty()
-                    control = ble.rediscover(savedNames, control, serial ?: expectedSerial, registered, knownId = known?.id).address
-                    val restored = connectControl(control, names, ::progress, serial ?: expectedSerial, registered, known)
+                    control = ble.scanner.rediscoverNikon(savedNames, control, serial ?: expectedSerial, registered, knownId = known?.id).address
+                    val restored = ble.connectControl(control, names, serial ?: expectedSerial, registered, known, progress = ::progress)
                     control = restored.connectedAddress
                     val restoredSerial = cameraSerial(restored.serialNumber)
                     serial = restoredSerial ?: serial
@@ -122,8 +121,8 @@ internal class BluetoothPairingCoordinator(
                 synchronized(this@BluetoothPairingCoordinator) {
                     if (generation != token) throw CancellationException("相机选择已变化")
                     ble.completePairing(control, paired.address) {
-                        val verifiedSerial = (serial ?: expectedSerial).orEmpty()
-                        settings.savePairedCamera(CameraMake.NIKON, savedName, control, paired.address, verifiedSerial, known?.id)
+                        val savedSerial = (serial ?: expectedSerial).orEmpty()
+                        settings.savePairedCamera(CameraMake.NIKON, savedName, control, paired.address, savedSerial, known?.id)
                     }
                 }
             } catch (error: Exception) {
@@ -137,9 +136,53 @@ internal class BluetoothPairingCoordinator(
                         ble.pairingStatus("$prefix：${reason ?: "请重新尝试"}", false, pairedAddress.isNotBlank(), pairedAddress)
                     }
                 }
+                if (error is TimeoutCancellationException) throw BleTransportException("等待机身或系统配对确认超时")
+                throw error
             }
         }
         return checkNotNull(job)
+    }
+
+    private suspend fun identify(camera: BleCamera, known: SavedCamera?, initialize: Boolean, rediscover: Boolean, expectedSerial: String?,
+        progress: (String) -> Unit): BleState {
+        val registered = known != null && !initialize
+        val address = if (camera.classic) known?.controlAddress.orEmpty() else camera.address
+        check(address.isNotBlank()) { "请先搜索并连接相机的 BLE 控制设备" }
+        if (registered) known?.transferAddress?.takeIf(String::isNotBlank)?.let(ble::requireSystemBond)
+        val scan = rediscover || camera.classic || (registered && ble.scanner.latestAdvertisement(address) != camera)
+        val names = if (scan && known != null) savedNames(known, address) else setOf(camera.name).filter(String::isNotBlank).toSet()
+        val control = if (scan) {
+            progress("正在重新发现相机当前的 BLE 地址")
+            ble.scanner.rediscoverNikon(names, address, expectedSerial, registered, knownId = known?.id).address
+        } else {
+            check(!registered || ble.scanner.registeredAdvertisement(camera)) { "机身广播未确认这台手机的登记，请在前台核对配对" }
+            address
+        }
+        return ble.connectControl(control, names, expectedSerial, registered, known, registerPhone = initialize && known == null, progress = progress)
+    }
+
+    private data class BondSelection(val chosen: BluetoothDevice?, val existing: BluetoothDevice?, val excluded: Set<String>)
+
+    /** Match the verified body against a single snapshot of system bonds, excluding other saved cameras. */
+    private fun resolveBond(saved: AppSettings, camera: BleCamera, known: SavedCamera?, names: Set<String>, serial: String?,
+        initialize: Boolean, repairVerified: Boolean): BondSelection {
+        val chosen = if (camera.classic) adapter.getRemoteDevice(camera.address) else null
+        check(chosen == null || matchesCameraName(chosen.name, names)) { "所选系统设备与蓝牙相机名称不一致，请重新选择" }
+        // Legacy transfer-only records may be completed when the selected body's verified classic address matches.
+        val excluded = saved.cameras.filter { it.make == CameraMake.NIKON && it.id != known?.id &&
+            (known != null || it.controlAddress.isNotBlank() || !cameraSerialMatches(serial, cameraSerial(it.serial))) }
+            .mapTo(mutableSetOf()) { it.transferAddress }
+        check(chosen == null || chosen.address !in excluded) { "该传图设备已关联其他机身，请重新选择" }
+        val available = adapter.bondedDevices.filter { it.address !in excluded && it.type != BluetoothDevice.DEVICE_TYPE_LE }
+        val matching = available.filter { matchesCameraName(it.name, names) }
+        val verified = if (repairVerified && known != null) available.singleOrNull { it.address.equals(known.transferAddress, true) } else null
+        val existing = if (chosen != null) chosen.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
+            else verified ?: matching.firstOrNull { it.address == known?.transferAddress } ?: matching.singleOrNull()?.takeIf {
+                initialize || known?.transferAddress.isNullOrBlank()
+            }
+        check(chosen != null || existing != null || matching.size <= 1) { "有多个同名配对记录，请在高级连接设置中选择传图设备" }
+        check(existing != null || initialize) { "系统传图配对未确认，请检查这台相机的系统配对；如已移除，请重新配对" }
+        return BondSelection(chosen, existing, excluded)
     }
 
     private fun savedNames(known: SavedCamera, control: String): Set<String> {
@@ -151,39 +194,6 @@ internal class BluetoothPairingCoordinator(
     suspend fun awaitCurrent() {
         val current = synchronized(this) { job }
         current?.join()
-    }
-
-    private suspend fun connectControl(address: String, names: Set<String>, progress: (String) -> Unit, expectedSerial: String?,
-        registered: Boolean, known: SavedCamera?, registerPhone: Boolean = false): BleState {
-        var current = address
-        var wakeAttempted = false
-        for (attempt in 0..4) {
-            try {
-                if (!wakeAttempted && names.isNotEmpty() && ble.latestAdvertisement(current)?.needsWakeConnection == true) {
-                    wakeAttempted = true
-                    progress("相机处于休眠，正在唤醒无线模块")
-                    ble.wakeSleepingCamera(current)
-                    delay(1000)
-                    progress("正在重新发现已唤醒的相机")
-                    current = ble.rediscover(names, current, expectedSerial, registered, retryLastAddress = true, knownId = known?.id).address
-                }
-                val result = ble.connect(current, preserveHistory = true, registerPhone = registerPhone, expectedSerial = expectedSerial).await()
-                if (known != null && !current.equals(known.controlAddress, true) && expectedSerial != null) {
-                    check(cameraSerial(result.serialNumber) != null) { "机身蓝牙地址已变化，未能核实序列号，请重新选择" }
-                }
-                return result
-            }
-            catch (error: Exception) {
-                currentCoroutineContext().ensureActive()
-                if (attempt == 4 || !retryableBleFailure(error)) throw error
-                progress("控制连接中断，正在重试（${attempt + 2}/5）")
-                delay(1000)
-                if (names.isNotEmpty()) {
-                    current = ble.rediscover(names, current, expectedSerial, registered, retryLastAddress = true, knownId = known?.id).address
-                }
-            }
-        }
-        error("BLE 控制连接未能建立")
     }
 
     @Synchronized
@@ -207,11 +217,14 @@ internal class BluetoothPairingCoordinator(
                 if (device.address in otherClassic || device.type == BluetoothDevice.DEVICE_TYPE_LE) return
                 if (intent.action == BluetoothDevice.ACTION_FOUND) {
                     if (isNikonCameraName(device.name.orEmpty()) || matchesCameraName(device.name, names)) {
-                        ble.offerClassicDevice(BleCamera(device.address, cameraBluetoothName(device.name).ifBlank { "Nikon 相机" }, true))
+                        ble.scanner.publishCamera(BleCamera(device.address, cameraBluetoothName(device.name).ifBlank { "Nikon 相机" }, true))
                     }
                     if (matchesCameraName(device.name, names)) events.trySend(Event(device))
                 } else if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
-                    events.trySend(Event(device, intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, device.bondState)))
+                    val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, device.bondState)
+                    val previous = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, BluetoothDevice.ERROR)
+                    // A delayed BONDED -> NONE belongs to the old registration, not the current pairing attempt.
+                    if (state != BluetoothDevice.BOND_NONE || previous == BluetoothDevice.BOND_BONDING) events.trySend(Event(device, state))
                 }
             }
         }
@@ -246,17 +259,19 @@ internal class BluetoothPairingCoordinator(
                 }
             }
             val device = target ?: error("未找到对应相机的系统配对设备；请保持机身在开始配对界面后重试")
+            currentCoroutineContext().ensureActive()
             adapter.cancelDiscovery()
             ownsDiscovery = false
             if (device.bondState == BluetoothDevice.BOND_BONDED) return device
             progress("已找到相机，请核对手机和机身的配对码并确认")
             if (device.bondState != BluetoothDevice.BOND_BONDING) {
-                check(device.createBond() || device.bondState == BluetoothDevice.BOND_BONDING) { "系统未接受配对请求，请稍后重试" }
+                currentCoroutineContext().ensureActive()
+                check(device.createBond() || device.bondState != BluetoothDevice.BOND_NONE) { "系统未接受配对请求，请稍后重试" }
             }
             return withTimeout(120000) {
                 while (true) {
                     if (device.bondState == BluetoothDevice.BOND_BONDED) return@withTimeout device
-                    val event = events.receive()
+                    val event = withTimeoutOrNull(1000) { events.receive() } ?: continue
                     if (event.device?.address != device.address) continue
                     Log.i("ProofTray.Bluetooth", "classic target bond state=${event.bond}")
                     if (event.bond == BluetoothDevice.BOND_BONDED) return@withTimeout device

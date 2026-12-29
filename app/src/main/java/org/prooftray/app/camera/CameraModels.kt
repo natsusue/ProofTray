@@ -1,8 +1,9 @@
 package org.prooftray.app.camera
 
-import org.prooftray.app.domain.PhotoAsset
+import java.util.UUID
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.MediaFormat
+import org.prooftray.app.domain.PhotoAsset
 
 enum class CameraMode { AP, STA }
 enum class CameraMake { NIKON, SONY, OTHER }
@@ -16,6 +17,11 @@ internal fun ptpCameraMake(manufacturer: String, vendor: Int): CameraMake = when
 }
 
 enum class ConnectionPhase { IDLE, BLUETOOTH, CAMERA_WIFI, PHONE_WIFI, PTP, READY, DISCONNECTING, FAILED }
+enum class CameraPrompt { NIKON_RESET_BOND, NIKON_BLUETOOTH_SETTINGS, NIKON_STATION, SONY_WIFI_PAIRING, SONY_HOTSPOT }
+data class CameraConfirmation(val kind: CameraPrompt, val target: String, val id: String = UUID.randomUUID().toString()) {
+    override fun toString(): String = "CameraConfirmation(kind=$kind)"
+}
+
 data class CameraConnection(
     val mode: CameraMode = CameraMode.AP, val host: String = "", val port: Int = 15740, val ssid: String = "", val password: String = "",
     val security: CameraWifiSecurity = if (password.isEmpty()) CameraWifiSecurity.OPEN else CameraWifiSecurity.WPA2,
@@ -30,7 +36,7 @@ data class CameraState(
     val connected: Boolean = false, val busy: Boolean = false, val cameraName: String = "",
     val stage: String = "相机未连接", val indexed: Int = 0, val total: Int = 0,
     val message: String? = null, val tasks: List<CameraDownload> = emptyList(), val paused: Boolean = false,
-    val pairingCode: String? = null, val sourceId: String = "", val generation: Int = 0,
+    val sourceId: String = "", val generation: Int = 0,
     val catalogBatchSize: Int? = CatalogBatchSize.DEFAULT, val hasMore: Boolean = false, val catalogIds: Set<String> = emptySet(),
     val catalogStopped: Boolean = false, val catalogError: String? = null, val catalogReadId: Long = 0,
     val catalogDates: List<SonyCaptureDay> = emptyList(), val catalogStartDay: SonyCaptureDay? = null, val transmissionPaused: Boolean = false,
@@ -38,11 +44,11 @@ data class CameraState(
     val connectionTrail: List<ConnectionPhase> = emptyList(), val connectionMake: CameraMake = CameraMake.OTHER,
     val make: CameraMake = CameraMake.OTHER, val protocolDiagnostic: String? = null, val manuallyDisconnected: Boolean = false,
     val sonyControlConnected: Boolean = false, val pairingTarget: BleCamera? = null, val activeCameraId: String? = null,
-    val sonyHotspotPrompt: Boolean = false, val sonyTransferReady: Boolean = false, val sonyNearby: Boolean = false,
+    val sonyTransferReady: Boolean = false, val sonyNearby: Boolean = false,
     val sonySelectionOnce: Boolean = false, val sonyNotificationsActive: Boolean = false, val standbyIssue: String? = null,
     val wifiMode: CameraMode? = null, val recovering: Boolean = false, val sonyBatch: Int? = null,
     val lastDisconnect: String? = null, val sessionDetails: String? = null, val sonyPtpReady: Boolean = false,
-    val nikonWmu: Boolean = false
+    val nikonWmu: Boolean = false, val prompt: CameraConfirmation? = null
 ) {
     val selectionOffered: Boolean get() = sonyTransferReady || sonyPtpReady
     val canConnect: Boolean get() = !connecting

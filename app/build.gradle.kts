@@ -116,7 +116,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")
     implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    implementation("no.nordicsemi.android:ble-ktx:2.11.0")
     implementation("com.github.mwiede:jsch:2.28.8")
     implementation("com.squareup.okio:okio:3.16.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

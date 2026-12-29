@@ -27,16 +27,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import no.nordicsemi.android.ble.callback.FailCallback
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 @SuppressLint("MissingPermission")
 internal class SonyControl(private val context: Context, private val deviceForAddress: (String) -> BluetoothDevice,
     private val report: (Boolean, Boolean, Boolean) -> Unit) {
     private var current: SonyBleSession? = null
+    private var retiring: SonyBleSession? = null
+    private var generation = 0
     private val connections = Mutex()
     private data class SeenCamera(val address: String, val supportsBackground: Boolean, val time: Long)
     @Volatile private var seen: SeenCamera? = null
@@ -126,27 +127,33 @@ internal class SonyControl(private val context: Context, private val deviceForAd
         device: BluetoothDevice, forPairing: Boolean = false, allowed: () -> Boolean = { true }
     ): SonyBleSession = connections.withLock {
         val caller = currentCoroutineContext()
-        val (previous, session) = synchronized(this) {
+        val (token, previous) = synchronized(this) {
             caller.ensureActive()
             if (!allowed()) throw CancellationException("索尼蓝牙待机目标已变化")
-            val previous = current
-            val reusable = previous?.takeIf { it.live && it.bluetoothDevice == device }
+            val reusable = current?.takeIf { it.live && it.bluetoothDevice == device }
             if (reusable != null && (forPairing || reusable.controlReady)) return@withLock reusable
+            generation to detach()
+        }
+        // A cancelled waiter must leave the release visible to the next caller, including a pairing-to-control switch.
+        previous?.close()
+        previous?.awaitRelease()
+        val session = synchronized(this) {
+            caller.ensureActive()
+            if (generation != token || !allowed()) throw CancellationException("索尼蓝牙连接已取消或目标已变化")
+            retiring = null
             val background = seen?.takeIf { it.address == device.address && SystemClock.elapsedRealtime() - it.time in 0..30_000L }
                 ?.supportsBackground == true
             val next = SonyBleSession(context, forPairing, background, ::controlState) { locationRevision.update { it + 1 } }
             current = next
-            report(false, false, false)
-            previous to next
+            next
         }
-        previous?.close()
         try {
             caller.ensureActive()
             session.open(device)
             if (!forPairing) session.confirmControl(device)
             synchronized(this) { check(current === session) { "索尼蓝牙连接已更换" } }
         } catch (failure: Exception) {
-            synchronized(this) { if (current === session) { current = null; report(false, false, false) } }
+            synchronized(this) { if (current === session) detach() }
             session.close()
             throw failure
         }
@@ -159,16 +166,22 @@ internal class SonyControl(private val context: Context, private val deviceForAd
         report(confirmed, confirmed && session.transferReady, confirmed && session.transferObserved)
     }
 
+    private fun detach(): SonyBleSession? {
+        val previous = current ?: return retiring
+        current = null
+        retiring = previous
+        report(false, false, false)
+        return previous
+    }
+
     fun close(allowed: () -> Boolean = { true }) {
         val old = synchronized(this) {
             if (!allowed()) return
+            generation++
             seen = null
-            val session = current ?: return
-            current = null
-            report(false, false, false)
-            session
+            detach()
         }
-        old.close()
+        old?.close()
     }
 }
 
@@ -248,6 +261,7 @@ internal class SonyBleSession(
     }
 
     fun close() = client.close()
+    suspend fun awaitRelease() = client.awaitRelease()
 
     suspend fun open(device: BluetoothDevice) {
         bluetoothDevice = device
@@ -269,7 +283,7 @@ internal class SonyBleSession(
 
     suspend fun confirmControl(device: BluetoothDevice): String {
         check(device.bondState == BluetoothDevice.BOND_BONDED) { "手机与这台机身的系统配对尚未确认" }
-        val service = control ?: throw sonyGattFailure("读取机身控制服务", FailCallback.REASON_NULL_ATTRIBUTE)
+        val service = control ?: throw sonyGattFailure("读取机身控制服务", GattFailure.MISSING_ATTRIBUTE)
         verified?.takeIf { live && it.first === service }?.let { return it.second }
         check(read(required(0xcc0a)).isNotEmpty()) { "机身返回的固件信息为空（CC0A）" }
         val model = read(required(0xcc0b)).toString(Charsets.US_ASCII).trimEnd('\u0000').trim()
@@ -286,18 +300,18 @@ internal class SonyBleSession(
         observeCameraStatus()
         verified = service to model
         if (!live || !verifiedControl || device.bondState != BluetoothDevice.BOND_BONDED) {
-            throw sonyGattFailure("确认蓝牙控制连接", FailCallback.REASON_DEVICE_DISCONNECTED)
+            throw sonyGattFailure("确认蓝牙控制连接", GattFailure.DISCONNECTED)
         }
         report(this, true)
         return model
     }
 
     private suspend fun readFunctions(): Set<Int>? {
-        val service = control ?: throw sonyGattFailure("读取机身控制服务", FailCallback.REASON_NULL_ATTRIBUTE)
+        val service = control ?: throw sonyGattFailure("读取机身控制服务", GattFailure.MISSING_ATTRIBUTE)
         functions?.takeIf { it.first === service }?.let { return it.second }
         val characteristic = service.find(0xcc0d) ?: return null
         val supported = SonyControlData.supportedFunctions(read(characteristic))
-        if (control !== service) throw sonyGattFailure("读取机身功能列表（CC0D）", FailCallback.REASON_DEVICE_DISCONNECTED)
+        if (control !== service) throw sonyGattFailure("读取机身功能列表（CC0D）", GattFailure.DISCONNECTED)
         functions = service to supported
         return supported
     }
@@ -329,7 +343,7 @@ internal class SonyBleSession(
                             progress("正在发送配对请求，请在手机和机身上确认")
                             try { write(command, byteArrayOf(6, 8, 1, 0, 0, 0, 0), 30_000) }
                             catch (error: SonyBluetoothFailure) {
-                                if (error.gattStatus != FailCallback.REASON_DEVICE_DISCONNECTED || !result.isCompleted ||
+                                if (error.gattStatus != GattFailure.DISCONNECTED || !result.isCompleted ||
                                     result.await().failure != null) throw error
                             }
                         }
@@ -361,7 +375,7 @@ internal class SonyBleSession(
     private suspend fun optionalPairingRequest(block: suspend () -> Unit): Boolean = try { block(); true }
         catch (error: SonyBluetoothFailure) {
             currentCoroutineContext().ensureActive()
-            if (!live || (!error.attributeRejected && error.gattStatus != FailCallback.REASON_REQUEST_FAILED)) throw error
+            if (!live || (!error.attributeRejected && error.gattStatus != GattFailure.NOT_STARTED)) throw error
             Log.i("ProofTray.Bluetooth", "Optional Sony pairing request skipped: ${error.diagnostic}")
             false
         }
@@ -415,23 +429,30 @@ internal class SonyBleSession(
         }
     }
 
-    private suspend fun observeCameraStatus() {
+    private suspend fun observeCameraStatus(forHotspot: Boolean = false) {
         val status = control.find(0xcc09) ?: return
         try {
             client.observe(status, "订阅机身状态（CC09）", 30_000) { data ->
                 updateStatus(SonyControlData.cameraStatus(data))
             }
-            if (status.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) {
-                updateStatus(SonyControlData.cameraStatus(read(status, 30_000)), initial = true)
-            }
-            wifiObserved = true
+        } catch (error: SonyBluetoothFailure) {
+            if (!live || forHotspot) throw error
+            Log.i("ProofTray.Bluetooth", "Sony camera status subscription unavailable: ${error.diagnostic}")
+            return
+        }
+        // The descriptor has been acknowledged. Even if the optional snapshot fails, notifications can drive Wi-Fi startup.
+        synchronized(this) { wifiObserved = live && control.find(0xcc09) === status }
+        if (status.properties and BluetoothGattCharacteristic.PROPERTY_READ == 0) return
+        try {
+            updateStatus(SonyControlData.cameraStatus(read(status, 30_000)), initial = true)
         } catch (error: SonyBluetoothFailure) {
             if (!live) throw error
-            Log.i("ProofTray.Bluetooth", "Sony camera status unavailable: ${error.diagnostic}")
+            Log.i("ProofTray.Bluetooth", "Sony initial status unavailable: ${error.diagnostic}")
         }
     }
 
     @Synchronized private fun updateStatus(status: SonyControlData.CameraStatus, initial: Boolean = false) {
+        if (!live) return
         // A notification can arrive before the initial read completes. Merge independently reported fields by age.
         cameraStatus = if (initial) status.merge(cameraStatus) else cameraStatus.merge(status)
         if (!initial) status.wifi?.let { hotspotStatus?.notified(it) }
@@ -501,6 +522,7 @@ internal class SonyBleSession(
     }
 
     private suspend fun hotspot(): CameraConnection = hotspotRequests.withLock {
+        if (!wifiObserved) observeCameraStatus(forHotspot = true)
         check(wifiObserved) { "未能订阅索尼机身状态（CC09），请重新连接蓝牙" }
         val watch = SonyHotspotStatus()
         synchronized(this) {
@@ -518,7 +540,7 @@ internal class SonyBleSession(
                     val bssid = control.find(0xcc0c)?.takeIf { it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 }?.let {
                         try { SonyControlData.bssid(read(it, 15_000)) }
                         catch (failure: SonyBluetoothFailure) {
-                            if (failure.gattStatus != FailCallback.REASON_REQUEST_FAILED || !live) throw failure
+                            if (failure.gattStatus != GattFailure.NOT_STARTED || !live) throw failure
                             null // Android could not start the optional read. A returned ATT error still ends the exchange.
                         }
                     }
@@ -556,7 +578,7 @@ internal class SonyBleSession(
     }
 
     private fun required(id: Int) = control.find(id) ?: throw sonyGattFailure("查找机身特征（${id.toString(16).uppercase()}）",
-        FailCallback.REASON_NULL_ATTRIBUTE)
+        GattFailure.MISSING_ATTRIBUTE)
     private fun requiredLocation(id: Int) = requireNotNull(location.find(id)) { "机身位置关联服务已失效" }
 
     private fun BluetoothGattService?.find(id: Int): BluetoothGattCharacteristic? =

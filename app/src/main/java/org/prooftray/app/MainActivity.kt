@@ -209,8 +209,7 @@ class MainActivity : ComponentActivity() {
                     onRemoveFromLibrary = model::removeFromLibrary,
                     onDeletePhotos = deletePhotos,
                     onBeginRegistration = model.camera::beginRegistration,
-                    onConfirmRegistration = model.camera::confirmRegistration,
-                    onSonyHotspot = model.camera::answerSonyHotspot,
+                    onAnswerCameraPrompt = model.camera::answerCameraPrompt,
                     onSetSonyImports = { id, value ->
                         val before = state.settings.sonyOptions
                         if ((value.notifications && !before.notifications) || (value.difference && !before.difference)) {
@@ -256,7 +255,10 @@ class MainActivity : ComponentActivity() {
                     onDisconnectControl = model.camera::disconnectControl,
                     onCheckWmuTransfers = model.camera::checkWmuTransfers,
                     onCheckBluetoothTransfers = { access.withPermissions(true, scanning = true) { model.camera.checkBluetoothTransfers() } },
-                    onOpenBluetoothSettings = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
+                    onOpenBluetoothSettings = {
+                        runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                            .onFailure { model.showError("无法直接打开蓝牙设置，请从手机设置中进入蓝牙设备列表") }
+                    },
                     onOpenAppSettings = { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) },
                     onImportColor = { colorPicker.launch(arrayOf("*/*")) },
                     onSetLutDefault = model::setLutDefault,

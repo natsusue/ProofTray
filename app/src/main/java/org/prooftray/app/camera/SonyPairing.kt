@@ -17,7 +17,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
-import no.nordicsemi.android.ble.callback.FailCallback
 
 internal fun usesSonySystemPairing(sdk: Int, manufacturer: String): Boolean =
     sdk >= 37 || listOf("OPPO", "OnePlus", "realme").any { manufacturer.contains(it, ignoreCase = true) }
@@ -88,7 +87,7 @@ internal suspend fun awaitSonyDiscoveryGrace(context: Context, adapter: Bluetoot
 internal class SonyBluetoothFailure(message: String, val diagnostic: String, val gattStatus: Int? = null, cause: Exception? = null) :
     IOException(message, cause) {
     val attributeRejected: Boolean get() = gattStatus != null && (gattStatus in 0x01..0x13 || gattStatus == 0x9d ||
-        gattStatus == FailCallback.REASON_NULL_ATTRIBUTE)
+        gattStatus == GattFailure.MISSING_ATTRIBUTE)
 }
 
 /** A new Android bond may become usable on a fresh GATT link. A camera rejection from EE03 always ends the attempt. */
@@ -96,7 +95,7 @@ internal fun canReconnectSonyPairing(status: Int?, confirmed: Boolean, newBond: 
     if (!confirmed && !newBond) return false
     return when (status) {
         0x9d -> newBond
-        FailCallback.REASON_DEVICE_DISCONNECTED, FailCallback.REASON_TIMEOUT, FailCallback.REASON_NULL_ATTRIBUTE, 0x01, 0x0a, 0x12, 0x85, 0x93 -> true
+        GattFailure.DISCONNECTED, GattFailure.TIMEOUT, GattFailure.MISSING_ATTRIBUTE, 0x01, 0x0a, 0x12, 0x85, 0x93 -> true
         else -> false
     }
 }

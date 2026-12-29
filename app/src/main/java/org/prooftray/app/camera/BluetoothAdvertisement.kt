@@ -24,3 +24,25 @@ internal fun nikonAdvertisement(payloads: List<ByteArray>): NikonAdvertisement? 
 internal fun advertisementHasTransfers(flags: Int?): Boolean = flags != null && flags and 2 != 0
 
 internal fun advertisementNeedsWake(flags: Int?): Boolean = flags != null && flags and 1 != 0 && flags and 8 == 0
+
+data class BleCamera(
+    val address: String, val name: String, val classic: Boolean = false, val advertisementFlags: Int? = null,
+    val make: CameraMake = CameraMake.NIKON, val pairingAvailable: Boolean = true, val advertisedClientId: Int? = null,
+    val sonyBackgroundTransfer: Boolean? = null
+) {
+    val needsWakeConnection: Boolean get() = advertisementNeedsWake(advertisementFlags)
+}
+
+data class BleState(
+    val cameras: List<BleCamera> = emptyList(), val scanning: Boolean = false,
+    val authenticated: Boolean = false, val message: String = "蓝牙未连接", val connectedAddress: String = "",
+    val imageTransferRequested: Boolean = false, val locationRequested: Boolean = false, val timeRequested: Boolean = false,
+    val serialNumber: String = "", val modelNumber: String = "",
+    val history: List<String> = emptyList(), val cameraName: String = "", val serverName: String = "",
+    val pairingInProgress: Boolean = false, val systemPaired: Boolean = false, val classicAddress: String = "",
+    val wifiRequested: Boolean = false, val connectionRequested: Boolean = false, val clientName: String = "", val adapterEnabled: Boolean = true,
+    val scanError: String? = null
+)
+
+internal fun BleState.record(message: String): BleState = copy(message = message,
+    history = if (history.lastOrNull() == message) history else (history + message).takeLast(12))

@@ -9,7 +9,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import no.nordicsemi.android.ble.observer.ConnectionObserver
 
 class NikonGattProfileTest {
     @Test fun fullProfileEnablesNotificationsBeforeIndications() = runBlocking {
@@ -68,12 +67,20 @@ class NikonGattProfileTest {
         assertEquals(listOf("2008"), packets)
     }
 
-    @Test fun connectionReasonsDoNotBorrowGattRetrySemantics() {
-        assertTrue(retryableBleFailure(nikonDisconnectFailure(ConnectionObserver.REASON_TIMEOUT)))
-        assertTrue(retryableBleFailure(nikonDisconnectFailure(ConnectionObserver.REASON_TERMINATE_PEER_USER)))
-        assertFalse(retryableBleFailure(nikonDisconnectFailure(ConnectionObserver.REASON_CANCELLED)))
-        assertFalse(retryableBleFailure(nikonDisconnectFailure(ConnectionObserver.REASON_NOT_SUPPORTED)))
-        assertFalse(retryableBleFailure(BleTransportException(2)))
+    @Test fun onlyTransientFailuresRestartTheWifiPreparationOnce() = runBlocking {
+        val calls = mutableListOf<String>()
+        val result = prepareNikonWifi(reset = { calls += "reset" }) {
+            calls += "prepare"
+            if (calls.size == 1) throw BleTransportException(133)
+            "ready"
+        }
+        assertEquals("ready", result)
+        assertEquals(listOf("prepare", "reset", "prepare"), calls)
+        for (status in listOf(2, 5, 22)) assertFalse(retryableBleFailure(BleTransportException(status)))
+        assertThrows(BleTransportException::class.java) {
+            runBlocking { prepareNikonWifi<Unit>(reset = { calls += "retry" }) { throw BleTransportException(62) } }
+        }
+        assertEquals(1, calls.count { it == "retry" })
     }
 
     @Test fun optionalNotificationCanBeAbsentButAuthenticationDescriptorMustComplete() {

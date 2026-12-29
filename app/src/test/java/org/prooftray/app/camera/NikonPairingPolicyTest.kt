@@ -1,6 +1,5 @@
 package org.prooftray.app.camera
 
-import no.nordicsemi.android.ble.callback.FailCallback
 import org.junit.Assert.*
 import org.junit.Test
 import org.prooftray.app.domain.AppSettings
@@ -8,7 +7,7 @@ import org.prooftray.app.domain.AppSettings
 class NikonPairingPolicyTest {
     @Test fun onlyAttributeRejectionsMayBeIgnoredForOptionalPairingWrites() {
         for (status in listOf(3, 5, 8, 13, 19)) assertTrue(isNikonAttributeRejection(status))
-        for (status in listOf(0, 133, 257, FailCallback.REASON_TIMEOUT, FailCallback.REASON_DEVICE_DISCONNECTED)) {
+        for (status in listOf(0, 133, 257, GattFailure.TIMEOUT, GattFailure.DISCONNECTED)) {
             assertFalse(isNikonAttributeRejection(status))
         }
     }

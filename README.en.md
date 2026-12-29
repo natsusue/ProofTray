@@ -98,7 +98,9 @@ ProofTray keeps UI, permissions, and platform services in Kotlin on Android whil
 
 - **Camera Connectivity**
   - **Nikon**: BLE GATT with Blowfish challenge-response pairing and encrypted Wi-Fi credential decryption, PTP/IP over Wi-Fi AP or LAN, Classic Bluetooth RFCOMM (SPP) auto-transfer, and 41-byte WGS-84 UTC location/clock sync packets.
-  - **Sony**: Nordic BLE pairing and hotspot wake-up, PTP/IP command and event channels tunneled over **JSch SSH** across Wi-Fi AP or LAN (strict SHA-256 host key verification, in-memory credentials only), Contents Transfer v4.0+ (dual-slot capture dates and chunked reads) with MTP fallback, and a DD00 BLE location sync state machine.
+  - **Sony** uses Android GATT for pairing and hotspot wake-up. PTP/IP command and event channels run over a camera hotspot or LAN.
+    Cameras with access authentication use **JSch SSH** with SHA-256 host key verification and in-memory credentials.
+    Imports support Contents Transfer v4.0+, dual-slot capture dates, chunked reads and legacy MTP. Location sync uses DD00 over BLE.
   - **Storage & resumable transfers**: Persistent download queues with validated byte-offset checkpoints and `fsync`. Camera originals are written byte-for-byte to MediaStore; phone photos are referenced via persisted SAF URIs without copying; file deletion always requires explicit in-app confirmation.
 - **Imaging & Color Pipeline**
   - **RAW decoding & default rendering**: Powered by **LibRaw** (including Sony `ILCE-7M5` / ARW6 and Nikon HE support) with FD-backed streaming reads. Default SDR presentation adapts the **Adobe DNG SDK** matrix reference pipeline (linear sRGB → ProPhoto D50 → exposure/highlight shoulder → ACR3 tone curve → sRGB), without bundling proprietary vendor DCP profiles.

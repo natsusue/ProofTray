@@ -55,8 +55,9 @@ class CameraController private constructor(private val context: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + errors)
     private val identities = CameraIdentityStore(context)
     private val network = CameraNetwork(context, scope, identities)
-    internal val ble = NikonBle(context, scope, identities)
-    private val sony = SonyControl(context, ble::deviceForAddress) { ready, transfer, notifications ->
+    private val scanner = CameraBleScanner(context, scope, identities)
+    internal val ble = NikonBle(context, scope, identities, scanner)
+    private val sony = SonyControl(context, scanner::deviceForAddress) { ready, transfer, notifications ->
         mutableState.update { it.copy(sonyControlConnected = ready, sonyTransferReady = transfer, sonyNotificationsActive = notifications) }
     }
     internal val sonyLocationChanges = sony.locationChanges
@@ -88,8 +89,8 @@ class CameraController private constructor(private val context: Application) {
                                 val station: CameraEndpoint? = null, val sonySelectionOnce: Boolean = false,
                                 val cameraSelection: Boolean = false)
     private data class WifiTarget(val plan: WifiPlan, val route: Network, val host: String, val description: SonyDescription?)
-    private var hotspotAnswer: CompletableDeferred<Boolean>? = null
-    private var registrationAnswer: CompletableDeferred<Unit>? = null
+    private var promptAnswer: CompletableDeferred<Unit>? = null
+    private var manualRegistration: Job? = null
     private var retryWifi: (() -> Unit)? = null
     private var repairingCameraId: String? = null
     @Volatile private var changingSelection = false
@@ -163,7 +164,7 @@ class CameraController private constructor(private val context: Application) {
                     !matchesCameraName(camera.name, setOf(target.name))) {
                     throw CancellationException("相机或连接意图已变化")
                 }
-                check(ble.pairedDevices().any { it.classic && it.address == settings.state.value.transferAddress }) {
+                check(scanner.pairedDevices().any { it.classic && it.address == settings.state.value.transferAddress }) {
                     "系统配对已移除，请在前台重新配对相机"
                 }
                 CameraService.start(context)
@@ -426,7 +427,7 @@ class CameraController private constructor(private val context: Application) {
                         ensureGeneration(generation)
                         network.release()
                     }
-                    confirmSonyHotspot(generation)
+                    confirmConnection(generation, CameraPrompt.SONY_HOTSPOT, "")
                     progress(ConnectionPhase.CAMERA_WIFI, "局域网未找到机身，正在切换到索尼热点")
                     val control = sony.transfer(camera.controlAddress, cameraSelection = plan.cameraSelection)
                     plan = plan.copy(connection = control.connection(), route = null, station = null, sonyId = null)
@@ -446,31 +447,49 @@ class CameraController private constructor(private val context: Application) {
         }
     }
 
-    private suspend fun confirmSonyHotspot(generation: Int) {
+    /** Replies name one dialog, even if the same type of confirmation reappears during this session. */
+    private suspend fun confirmConnection(generation: Int, kind: CameraPrompt, target: String) {
         val caller = currentCoroutineContext()
-        if (browsingPreferences.getBoolean("skipSonyHotspotNotice", false)) return
-        val answer = CompletableDeferred<Boolean>()
+        val answer = CompletableDeferred<Unit>()
+        val prompt = CameraConfirmation(kind, target)
         synchronized(this) {
             caller.ensureActive()
             ensureGeneration(generation)
-            hotspotAnswer = answer
-            mutableState.update { it.copy(sonyHotspotPrompt = true, stage = "等待确认切换到机身热点") }
+            if (kind == CameraPrompt.SONY_HOTSPOT && browsingPreferences.getBoolean("skipSonyHotspotNotice", false)) return
+            val camera = state.value
+            val manual = kind == CameraPrompt.NIKON_STATION && camera.connected && !camera.connecting
+            check(promptAnswer == null && (manual || camera.connecting)) { "当前连接已结束或正在等待确认" }
+            val stage = when (kind) {
+                CameraPrompt.NIKON_STATION -> if (manual) camera.stage else "等待核对尼康机身配对码"
+                CameraPrompt.SONY_HOTSPOT -> "等待确认切换到机身热点"
+                else -> "等待确认相机配对"
+            }
+            promptAnswer = answer
+            mutableState.update { it.copy(prompt = prompt, stage = stage) }
         }
-        try {
-            if (!answer.await()) throw CancellationException("已取消热点连接")
-        } finally {
+        try { answer.await() }
+        finally {
             synchronized(this) {
-                if (hotspotAnswer === answer) {
-                    hotspotAnswer = null
-                    mutableState.update { it.copy(sonyHotspotPrompt = false) }
+                if (answer === promptAnswer) {
+                    promptAnswer = null
+                    mutableState.update { it.copy(prompt = null) }
                 }
             }
         }
+        caller.ensureActive()
+        ensureGeneration(generation)
     }
 
-    @Synchronized fun answerSonyHotspot(generation: Int, allow: Boolean, remember: Boolean) {
-        if (connectionGeneration != generation || !state.value.sonyHotspotPrompt) return
-        if (hotspotAnswer?.complete(allow) == true && allow && remember) {
+    @Synchronized fun answerCameraPrompt(id: String, allow: Boolean, remember: Boolean) {
+        val prompt = state.value.prompt?.takeIf { it.id == id } ?: return
+        val pending = promptAnswer?.takeIf { it.isActive } ?: return
+        if (!allow) {
+            when (prompt.kind) {
+                CameraPrompt.NIKON_STATION -> endConnection(all = true)
+                CameraPrompt.SONY_HOTSPOT -> pending.cancel(CancellationException("已取消热点连接"))
+                else -> disconnectNow()
+            }
+        } else if (pending.complete(Unit) && remember && prompt.kind == CameraPrompt.SONY_HOTSPOT) {
             browsingPreferences.edit().putBoolean("skipSonyHotspotNotice", true).apply()
         }
     }
@@ -588,10 +607,10 @@ class CameraController private constructor(private val context: Application) {
         wmuJob = null
         backgroundRelease?.cancel()
         connectionGeneration++
-        registrationAnswer?.cancel()
-        registrationAnswer = null
-        hotspotAnswer?.cancel()
-        hotspotAnswer = null
+        manualRegistration?.cancel()
+        manualRegistration = null
+        promptAnswer?.cancel()
+        promptAnswer = null
         connectionJob?.cancel()
         if (state.value.connecting) when (state.value.pairingTarget?.make) {
             CameraMake.NIKON -> { bluetoothPairing.cancel(); ble.disconnect() }
@@ -618,12 +637,12 @@ class CameraController private constructor(private val context: Application) {
         clearManualDisconnect()
         CameraService.start(context)
         nikonImports.cancelActiveBluetooth()
-        ble.scan(includeSony = true)
+        scanner.scan(includeSony = true)
     }
 
     @Synchronized
     fun stopBleScan() {
-        ble.stopScan()
+        scanner.stopScan()
         ble.connectionMessage(if (ble.state.value.authenticated) "已停止搜索，蓝牙控制仍连接" else "已停止搜索")
     }
 
@@ -634,7 +653,7 @@ class CameraController private constructor(private val context: Application) {
         val exact = saved.cameras.firstOrNull { it.make == camera.make &&
             (if (camera.classic) it.transferAddress else it.controlAddress).equals(camera.address, true) }
             ?: saved.selectedCamera?.takeIf { camera.classic && it.make == CameraMake.NIKON }
-        val registered = exact == null && camera.make == CameraMake.NIKON && !camera.classic && ble.registeredAdvertisement(camera)
+        val registered = exact == null && camera.make == CameraMake.NIKON && !camera.classic && scanner.registeredAdvertisement(camera)
         val candidates = if (registered) saved.cameras.filter {
             it.hasScanRegistration && it.make == camera.make && matchesCameraName(camera.name, setOf(it.name))
         } else emptyList()
@@ -689,9 +708,12 @@ class CameraController private constructor(private val context: Application) {
                     val pairing = synchronized(this@CameraController) {
                         ensureGeneration(generation)
                         val initialize = repair || known?.hasScanRegistration != true || camera.classic
-                        bluetoothPairing.connect(camera, known, rediscover = repair, initializePairing = initialize)
+                        val confirm: (suspend (CameraPrompt, String) -> Unit)? = if (repair) {
+                            { prompt, target -> confirmConnection(generation, prompt, target) }
+                        } else null
+                        bluetoothPairing.connect(camera, known, rediscover = repair, initializePairing = initialize, confirmRepair = confirm)
                     }
-                    pairing.join()
+                    pairing.await()
                     val control = ble.state.value
                     check(control.dataReady) { control.message }
                     null
@@ -708,8 +730,9 @@ class CameraController private constructor(private val context: Application) {
                         pairingTarget = null, stage = "相机已配对，蓝牙控制已连接", message = null) }
                     restoreVisibleStandby()
                 }
-            } catch (stop: CancellationException) { throw stop }
-            catch (error: Exception) {
+            } catch (error: Exception) {
+                // A retired BLE client may cancel its own operation while this foreground request is still active.
+                currentCoroutineContext().ensureActive()
                 synchronized(this@CameraController) {
                     if (generation != connectionGeneration) return@launch
                     if (pairingSony) sony.close()
@@ -787,7 +810,7 @@ class CameraController private constructor(private val context: Application) {
                 val config = control.connection(CameraConnection(mode = CameraMode.STA))
                 return WifiPlan(config, route = route, sonyId = id, cameraId = camera.id)
             }
-            confirmSonyHotspot(connectionGeneration)
+            confirmConnection(connectionGeneration, CameraPrompt.SONY_HOTSPOT, "")
         }
         progress(ConnectionPhase.CAMERA_WIFI, "正在通过蓝牙开启索尼 Wi-Fi")
         return WifiPlan(control.connection(), cameraId = camera.id)
@@ -807,11 +830,15 @@ class CameraController private constructor(private val context: Application) {
                 check(settings.state.value.selectedCameraId == saved.selectedCameraId) { "所选相机已更换" }
                 bluetoothPairing.connect(BleCamera(saved.controlAddress, saved.controlName), saved.selectedCamera,
                     rediscover = true, initializePairing = false)
-            }.join()
+            }.await()
         }
         currentCoroutineContext().ensureActive()
         val control = ble.state.value
         check(control.dataReady) { control.message }
+        val latest = settings.state.value
+        check(latest.selectedCameraId == saved.selectedCameraId && latest.controlAddress.equals(control.connectedAddress, true) &&
+            latest.transferAddress.equals(control.classicAddress, true)) { "所选相机或系统配对已更换，请重新连接" }
+        ble.requireSystemBond(control.classicAddress)
         return control
     }
 
@@ -896,6 +923,7 @@ class CameraController private constructor(private val context: Application) {
 
     @Synchronized private fun endConnection(all: Boolean, onBackground: Boolean = false, afterDisconnect: (() -> Unit)? = null) {
         if (state.value.connectionPhase == ConnectionPhase.DISCONNECTING) return
+        manualRegistration?.cancel()
         if (all) {
             browsingPreferences.edit().putBoolean("disconnected", true).apply()
             retryWifi = null
@@ -987,7 +1015,7 @@ class CameraController private constructor(private val context: Application) {
     }
 
     fun discoverSta() { network.discover() }
-    fun pairedDevices(): List<BleCamera> = ble.pairedDevices()
+    fun pairedDevices(): List<BleCamera> = scanner.pairedDevices()
 
     @Synchronized
     fun disconnectControl() {
@@ -1120,7 +1148,7 @@ class CameraController private constructor(private val context: Application) {
         val options = settings.state.value
         if (!foreground || changingSelection || state.value.manuallyDisconnected || !SonyBleStandby.canScan(context)) return
         try {
-            ble.refreshAdapterState()
+            scanner.refreshAdapterState()
             if (suspendedByService) {
                 suspendedByService = false
                 nikonImports.allowStandbyReconnect(true)
@@ -1158,68 +1186,42 @@ class CameraController private constructor(private val context: Application) {
         clearManualDisconnect()
     }
 
-    fun beginRegistration() = registerPhone(confirm = false)
-
-    @Synchronized fun confirmRegistration(generation: Int) {
-        if (generation != connectionGeneration || state.value.pairingCode == null) return
-        val pending = registrationAnswer
-        if (pending != null) pending.complete(Unit) else registerPhone(confirm = true)
-    }
-
-    /** An NSPP endpoint must complete registration before exposing the connection to the catalog or automation. */
-    private suspend fun registerStation(endpoint: CameraEndpoint, ptp: PtpLink, generation: Int) {
-        val serial = cameraSerial(ptp.device.optString("serial"))
-        check(cameraSerialMatches(serial, identities.stationSerial(endpoint))) { "局域网机身与已登记的相机不同" }
-        val code = requests.withLock { ptp.registrationCode() }
-        if (code.isEmpty() && identities.registered(endpoint)) return
-        check(code.isNotEmpty()) { "机身没有返回配对码，请在相机上重新开始登记" }
-        val answer = CompletableDeferred<Unit>()
-        synchronized(this) {
-            ensureGeneration(generation)
-            registrationAnswer = answer
-            mutableState.update { it.copy(pairingCode = code, stage = "等待核对尼康机身配对码") }
-        }
-        try {
-            answer.await()
-            requests.withLock {
-                ensureGeneration(generation)
-                ptp.confirmRegistration()
-            }
-            synchronized(this) {
-                ensureGeneration(generation)
-                if (endpoint.guid != null) identities.register(endpoint, serial)
-            }
-        } finally {
-            synchronized(this) {
-                if (registrationAnswer === answer) {
-                    registrationAnswer = null
-                    mutableState.update { it.copy(pairingCode = null) }
-                }
-            }
-        }
-    }
-
-    @Synchronized
-    private fun registerPhone(confirm: Boolean) {
+    @Synchronized fun beginRegistration() {
         val session = browseSession() ?: return
-        if (changingSelection) return
-        scope.launch {
+        if (changingSelection || manualRegistration?.isActive == true || session.link.make != CameraMake.NIKON) return
+        manualRegistration = scope.launch {
             try {
-                val code = requests.withLock {
-                    ensureGeneration(session.generation)
-                    if (confirm) { session.link.confirmRegistration(); null }
-                    else session.link.registrationCode().also { check(it.isNotEmpty()) { "机身未提供配对码，请确认是否已登记" } }
-                }
+                registerStation(null, session.link, session.generation)
                 synchronized(this@CameraController) {
                     ensureGeneration(session.generation)
-                    val message = if (confirm) "相机已确认主机登记，身份会在后续连接中复用" else "请核对机身上的配对码，并在机身确认主机"
-                    mutableState.update { it.copy(pairingCode = code, message = message) }
-                    if (confirm) refresh()
+                    mutableState.update { it.copy(message = "相机已确认主机登记，身份会在后续连接中复用") }
+                    refresh()
                 }
             } catch (stop: CancellationException) { throw stop }
             catch (error: Exception) {
                 mutableState.update { if (it.generation == session.generation) it.copy(message = error.message) else it }
             }
+        }
+    }
+
+    /** Manual registration and the automatic NSPP flow require the same user confirmation before sending CompletePairing. */
+    private suspend fun registerStation(endpoint: CameraEndpoint?, ptp: PtpLink, generation: Int) {
+        val serial = cameraSerial(ptp.device.optString("serial"))
+        if (endpoint != null) check(cameraSerialMatches(serial, identities.stationSerial(endpoint))) { "局域网机身与已登记的相机不同" }
+        val code = requests.withLock {
+            ensureGeneration(generation)
+            ptp.registrationCode()
+        }
+        if (code.isEmpty() && endpoint != null && identities.registered(endpoint)) return
+        check(code.isNotEmpty()) { "机身未提供配对码，请确认是否已登记或在相机上重新开始登记" }
+        confirmConnection(generation, CameraPrompt.NIKON_STATION, code)
+        requests.withLock {
+            ensureGeneration(generation)
+            ptp.confirmRegistration()
+        }
+        if (endpoint?.guid != null) synchronized(this) {
+            ensureGeneration(generation)
+            identities.register(endpoint, serial)
         }
     }
 

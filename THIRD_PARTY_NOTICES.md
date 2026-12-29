@@ -69,7 +69,7 @@ This product includes DNG technology under license by Adobe Systems Incorporated
 
 ## Sony connectivity
 
-Nordic's Android BLE Library 2.11.0 supplies the Android GATT request queue and coroutine bindings, under BSD-3-Clause.
+Earlier releases used Nordic's Android BLE Library 2.11.0 (BSD-3-Clause). The current clients use Android GATT directly.
 The APK includes `assets/licenses/Nordic-BLE-BSD.txt`. [Upstream license](https://github.com/nordicsemi/Android-BLE-Library/blob/2.11.0/LICENSE)
 
 JSch 2.28.8 provides SSH authentication and direct TCP channels. Its BSD license and the notices for JZlib and jBCrypt are included in

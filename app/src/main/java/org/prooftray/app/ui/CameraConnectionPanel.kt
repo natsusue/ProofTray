@@ -23,7 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.prooftray.app.camera.CameraConfirmation
 import org.prooftray.app.camera.CameraMake
+import org.prooftray.app.camera.CameraPrompt
 
 @Composable
 internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, onOpen: (CameraPanel?) -> Unit) {
@@ -104,6 +106,10 @@ internal fun LibraryErrorNotice(state: LibraryUiState, actions: LibraryActions) 
 @Composable
 internal fun CameraRegistrationDialogs(state: LibraryUiState, actions: LibraryActions, registering: Boolean, onClose: () -> Unit) {
     val camera = state.camera
+    camera.prompt?.let {
+        ConnectionConfirmationDialog(it, actions)
+        return
+    }
     val dismissed = rememberSaveable(state.settings.selectedCameraId, camera.selectionOffered) { mutableStateOf(false) }
     val available = !camera.connected || (camera.activeCameraId == state.settings.selectedCameraId && !state.settings.sonyTransferNotifications)
     if (state.settings.sonySelected && camera.selectionOffered && available && !camera.connecting &&
@@ -117,7 +123,7 @@ internal fun CameraRegistrationDialogs(state: LibraryUiState, actions: LibraryAc
         }
     }
     if (camera.connected && !camera.connecting && !camera.paused && !camera.selectionOffered && camera.sonyBatch == null &&
-        camera.make == CameraMake.SONY && !registering && camera.pairingCode == null) {
+        camera.make == CameraMake.SONY && !registering) {
         val waiting = camera.tasks.filter { it.confirmResume && it.pending && !it.protectedOutput && it.photo.cameraIdentity == camera.sourceId }
         waiting.firstOrNull()?.batchId?.let { batch ->
             val later = rememberSaveable(camera.generation, batch) { mutableStateOf(false) }
@@ -133,34 +139,42 @@ internal fun CameraRegistrationDialogs(state: LibraryUiState, actions: LibraryAc
             }
         }
     }
-    if (state.camera.sonyHotspotPrompt) {
-        val generation = state.camera.generation
-        val skip = rememberSaveable(generation) { mutableStateOf(false) }
-        val cancel = { actions.onSonyHotspot(generation, false, false) }
-        AlertDialog(onDismissRequest = cancel, title = { Text("改用相机热点") }, text = {
-            Column {
-                Text("未能通过当前 Wi-Fi 连接相机。改用机身热点时，手机可能暂时无法上网。")
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = skip.value, onCheckedChange = { skip.value = it })
-                    Text("下次直接切换")
-                }
-            }
-        }, confirmButton = {
-            TextButton(onClick = { actions.onSonyHotspot(generation, true, skip.value) }) { Text("切换") }
-        }, dismissButton = { TextButton(onClick = cancel) { Text("取消") } })
-    }
     if (registering) AlertDialog(onDismissRequest = onClose, title = { Text("登记当前手机") },
         text = { Text("首次 STA 连接可能需要登记手机。开始后请核对机身配对码。") },
         confirmButton = { TextButton(onClick = { onClose(); actions.onBeginRegistration() }) { Text("开始登记") } },
         dismissButton = { TextButton(onClick = onClose) { Text("取消") } })
-    state.camera.pairingCode?.let { code ->
-        AlertDialog(onDismissRequest = {}, title = { Text("核对机身配对码") },
-            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(code, style = MaterialTheme.typography.headlineLarge)
-                Text("与相机显示一致，并在机身确认后继续。")
-            } }, confirmButton = {
-                TextButton(onClick = { actions.onConfirmRegistration(state.camera.generation) }) { Text("已核对，完成登记") }
-            },
-            dismissButton = { TextButton(onClick = actions.onDisconnectCamera) { Text("取消并断开") } })
+}
+
+@Composable
+private fun ConnectionConfirmationDialog(prompt: CameraConfirmation, actions: LibraryActions) {
+    val skip = rememberSaveable(prompt.id) { mutableStateOf(false) }
+    val target = prompt.target
+    val station = prompt.kind == CameraPrompt.NIKON_STATION
+    val hotspot = prompt.kind == CameraPrompt.SONY_HOTSPOT
+    val (title, text, action) = when (prompt.kind) {
+        CameraPrompt.NIKON_RESET_BOND -> Triple("重建系统蓝牙配对？",
+            "将解除手机与 $target 的旧蓝牙配对，再请求新的配对码。重配失败时可能需要手动配对。照片和导入记录会保留。", "解除并重配")
+        CameraPrompt.NIKON_BLUETOOTH_SETTINGS -> Triple("在系统中取消旧配对",
+            "手机未能自动解除旧配对。请在蓝牙设置中只取消 $target 的配对，回到应用后继续核对新配对码。", "打开蓝牙设置")
+        CameraPrompt.NIKON_STATION -> Triple("核对机身配对码", "与相机显示一致，并在机身确认后继续。", "已核对，完成登记")
+        CameraPrompt.SONY_WIFI_PAIRING -> Triple("登记这台手机",
+            "$target 要求单独进行 Wi-Fi 配对。请确认机身名称，继续后在相机上允许这台手机连接。", "开始 Wi-Fi 配对")
+        CameraPrompt.SONY_HOTSPOT -> Triple("改用相机热点", "未能通过当前 Wi-Fi 连接相机。改用机身热点时，手机可能暂时无法上网。", "切换")
     }
+    val cancel = { actions.onAnswerCameraPrompt(prompt.id, false, false) }
+    AlertDialog(onDismissRequest = { if (!station) cancel() }, title = { Text(title) }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (station) Text(target, style = MaterialTheme.typography.headlineLarge)
+            Text(text)
+            if (hotspot) Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = skip.value, onCheckedChange = { skip.value = it })
+                Text("下次直接切换")
+            }
+        }
+    }, confirmButton = {
+        TextButton(onClick = {
+            if (prompt.kind == CameraPrompt.NIKON_BLUETOOTH_SETTINGS) actions.onOpenBluetoothSettings()
+            actions.onAnswerCameraPrompt(prompt.id, true, hotspot && skip.value)
+        }) { Text(action) }
+    }, dismissButton = { TextButton(onClick = cancel) { Text(if (station) "取消并断开" else "取消") } })
 }

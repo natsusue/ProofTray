@@ -9,7 +9,7 @@ import org.json.JSONObject
 internal enum class CameraCommand {
     VISIBLE, SYNC, CONNECT, WAKE, RETRY_CONNECTION, DISCONNECT, DISCONNECT_WIFI, DISCONNECT_CONTROL,
     DISCOVER_STA, SCAN, STOP_SCAN, PAIR, REPAIR, DISCOVER_CLASSIC, PAIRED_DEVICES, ASSIGN_BLUETOOTH, SELECT, REMOVE,
-    RECEIVE_SELECTION, CANCEL_SELECTION, RESUME_SONY_BATCH, ANSWER_HOTSPOT, START_REGISTRATION, CONFIRM_REGISTRATION,
+    RECEIVE_SELECTION, CANCEL_SELECTION, RESUME_SONY_BATCH, ANSWER_PROMPT, START_REGISTRATION,
     BLUETOOTH, CHECK_TRANSFERS, CHECK_WMU, RESUME_AUTO, REFRESH, DIAGNOSTICS, SORT, BATCH_SIZE, LOAD, AUTO_LOAD,
     STOP_READING, JUMP, PREVIEW, END_PREVIEW, ENQUEUE, PAUSE, RETRY, CANCEL, CLEAR_TASKS, CLEAR_HISTORY, CLEAR_LIST, HIDE
 }
@@ -98,14 +98,15 @@ internal fun decodeDay(data: JSONObject) = SonyCaptureDay(data.getInt("slot"), d
 internal fun encodeStatus(value: CameraState) = JSONObject().apply {
     put("connected", value.connected); put("busy", value.busy); put("cameraName", value.cameraName); put("stage", value.stage)
     put("indexed", value.indexed); put("total", value.total); put("message", value.message); put("paused", value.paused)
-    put("code", value.pairingCode); put("sourceId", value.sourceId); put("generation", value.generation)
+    put("sourceId", value.sourceId); put("generation", value.generation)
+    value.prompt?.let { put("prompt", JSONObject().put("kind", it.kind.name).put("target", it.target).put("id", it.id)) }
     put("size", value.catalogBatchSize); put("hasMore", value.hasMore); put("stopped", value.catalogStopped)
     put("catalogError", value.catalogError); put("readId", value.catalogReadId); put("day", value.catalogStartDay?.let(::encodeDay))
     put("held", value.transmissionPaused); put("connecting", value.connecting); put("phase", value.connectionPhase.name)
     put("assisted", value.bluetoothAssisted); put("trail", JSONArray(value.connectionTrail.map { it.name }))
     put("brand", value.connectionMake.name); put("make", value.make.name); put("diagnostic", value.protocolDiagnostic)
     put("disconnected", value.manuallyDisconnected); put("sony", value.sonyControlConnected)
-    put("pairing", value.pairingTarget?.let(::encodeDevice)); put("active", value.activeCameraId); put("hotspot", value.sonyHotspotPrompt)
+    put("pairing", value.pairingTarget?.let(::encodeDevice)); put("active", value.activeCameraId)
     put("ready", value.sonyTransferReady); put("nearby", value.sonyNearby); put("once", value.sonySelectionOnce)
     put("ptpReady", value.sonyPtpReady); put("wmu", value.nikonWmu)
     put("notifications", value.sonyNotificationsActive); put("issue", value.standbyIssue); put("mode", value.wifiMode?.name)
@@ -115,7 +116,10 @@ internal fun encodeStatus(value: CameraState) = JSONObject().apply {
 internal fun decodeStatus(data: JSONObject) = with(data) {
     CameraState(connected = getBoolean("connected"), busy = getBoolean("busy"), cameraName = getString("cameraName"), stage = getString("stage"),
         indexed = getInt("indexed"), total = getInt("total"), message = optional("message"), paused = getBoolean("paused"),
-        pairingCode = optional("code"), sourceId = getString("sourceId"), generation = getInt("generation"),
+        sourceId = getString("sourceId"), generation = getInt("generation"),
+        prompt = optJSONObject("prompt")?.let {
+            CameraConfirmation(CameraPrompt.valueOf(it.getString("kind")), it.getString("target"), it.getString("id"))
+        },
         catalogBatchSize = if (has("size")) getInt("size") else null, hasMore = getBoolean("hasMore"), catalogStopped = getBoolean("stopped"),
         catalogError = optional("catalogError"), catalogReadId = getLong("readId"), catalogStartDay = optJSONObject("day")?.let(::decodeDay),
         transmissionPaused = getBoolean("held"), connecting = getBoolean("connecting"), connectionPhase = ConnectionPhase.valueOf(getString("phase")),
@@ -124,7 +128,7 @@ internal fun decodeStatus(data: JSONObject) = with(data) {
         protocolDiagnostic = optional("diagnostic"), sonyPtpReady = getBoolean("ptpReady"), nikonWmu = getBoolean("wmu"),
         manuallyDisconnected = getBoolean("disconnected"), sonyControlConnected = getBoolean("sony"),
         pairingTarget = optJSONObject("pairing")?.let(::decodeDevice),
-        activeCameraId = optional("active"), sonyHotspotPrompt = getBoolean("hotspot"), sonyTransferReady = getBoolean("ready"),
+        activeCameraId = optional("active"), sonyTransferReady = getBoolean("ready"),
         sonyNearby = getBoolean("nearby"), sonySelectionOnce = getBoolean("once"), sonyNotificationsActive = getBoolean("notifications"),
         standbyIssue = optional("issue"), wifiMode = optional("mode")?.let(CameraMode::valueOf), recovering = getBoolean("recovering"),
         sonyBatch = if (has("batch")) getInt("batch") else null, lastDisconnect = optional("last"), sessionDetails = optional("details"))

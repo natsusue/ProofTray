@@ -1,6 +1,11 @@
 package org.prooftray.app.camera
 
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothGatt
+import android.util.Log
 import java.io.Closeable
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
@@ -9,6 +14,29 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+private val releaseTimer by lazy {
+    ScheduledThreadPoolExecutor(1) { job -> Thread(job, "ProofTray-BLE-close").apply { isDaemon = true } }
+        .apply { removeOnCancelPolicy = true }
+}
+
+internal fun timedGattRelease(name: String, timeoutMillis: Long, close: () -> Unit) = GattRelease(close) { finished ->
+    val timer = releaseTimer.schedule(Runnable {
+        Log.w("ProofTray.Bluetooth", "Closing $name GATT after disconnect timeout")
+        finished()
+    }, timeoutMillis, TimeUnit.MILLISECONDS)
+    Closeable { timer.cancel(false) }
+}
+
+/** The disconnect callback belongs to the old Android client even after its logical session has ended. */
+@SuppressLint("MissingPermission")
+internal class GattDisconnect(
+    val gatt: BluetoothGatt, name: String, timeoutMillis: Long, val disconnected: CompletableDeferred<Unit> = CompletableDeferred()
+) {
+    val release = timedGattRelease(name, timeoutMillis, gatt::close)
+
+    fun begin() = release.disconnect(disconnected, gatt::disconnect)
+}
 
 /** Only the retiring owner releases its barrier, after its own transport is closed. The deadline includes queue waiting. */
 internal class GattRelease(private val closeTransport: () -> Unit, private val schedule: (() -> Unit) -> Closeable) {
@@ -19,6 +47,11 @@ internal class GattRelease(private val closeTransport: () -> Unit, private val s
     private val deadline = AtomicReference<Closeable?>()
     private val recovery = Mutex()
     private var recovered = false
+
+    fun disconnect(disconnected: Deferred<Unit>, request: () -> Unit) = begin { finished ->
+        if (!disconnected.isCompleted) request()
+        disconnected.invokeOnCompletion { finished() }
+    }
 
     suspend fun awaitClosed(reportFailure: (Exception) -> Unit) {
         try { closed.await() }

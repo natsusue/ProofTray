@@ -50,6 +50,24 @@ internal class SonyHotspotStatus : Closeable {
         return current?.let { it.ready || it.terminated } == true
     }
 
+    /** A repeat launch request on an already running hotspot does not confer ownership at disconnect. */
+    suspend fun startAndWait(request: suspend () -> Unit): Boolean {
+        val initial = synchronized(this) { beginStart() to current }
+        var sent = initial.first
+        var startedHere = initial.second?.terminated == true
+        if (sent) request()
+        checkFailure()
+        while (latest()?.ready != true) {
+            if (!sent && latest()?.terminated == true) {
+                request()
+                sent = true
+                startedHere = true
+            } else awaitChange()
+            checkFailure()
+        }
+        return startedHere
+    }
+
     @Synchronized fun failed(error: Exception) {
         if (closed || problem != null) return
         problem = error

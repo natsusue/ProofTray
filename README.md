@@ -98,7 +98,9 @@ ProofTray 将界面交互、权限与系统服务保留在 Android Kotlin 层，
 
 - **相机通信**
   - **Nikon**：BLE GATT 结合 Blowfish 挑战-响应完成配对与加密 Wi-Fi 凭据读取，Wi-Fi AP / 局域网使用 PTP/IP；支持 Classic Bluetooth RFCOMM（SPP）自动传图，以及 41 字节 WGS-84 UTC 定位/对时报文。
-  - **Sony**：通过 Nordic BLE 完成配对与热点唤醒，Wi-Fi AP / 局域网经 **JSch SSH 隧道**承载 PTP/IP 命令与事件双通道（校验 SHA-256 主机指纹，凭据仅驻留内存）；同时支持 Contents Transfer v4.0+（双卡槽日期目录与分片拉取）及 MTP 回退，定位同步使用 DD00 BLE 状态机。
+  - **Sony** 使用 Android GATT 配对和唤醒热点，通过 Wi-Fi 热点或局域网建立 PTP/IP 命令与事件通道。
+    启用访问认证时使用 **JSch SSH 隧道**，校验机身 SHA-256 指纹，凭据仅驻留内存。
+    支持 Contents Transfer v4.0+、双卡槽日期目录、分片拉取、旧式 MTP 和 DD00 蓝牙定位同步。
   - **存储与续传**：下载队列持久化校验偏移并 `fsync`；相机原片按原始字节写入相册，手机本地照片仅保存 SAF 持久化 URI 引用，文件删除必须由用户在应用内显式确认。
 - **影像与色彩管线**
   - **RAW 解码与默认呈现**：基于 **LibRaw**（含 Sony `ILCE-7M5` / ARW6 与 Nikon HE 解码），通过授权 FD 流式读取；默认 SDR 呈现移植自 **Adobe DNG SDK** 矩阵参考管线（线性 sRGB → ProPhoto D50 → 曝光/高光肩部 → ACR3 色调曲线 → sRGB），不捆绑厂商私有 DCP 配置。
