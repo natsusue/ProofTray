@@ -29,8 +29,9 @@ internal val LibraryUiState.hasSelectedNikon: Boolean get() = camera.pairingTarg
 internal fun cameraConnectionSummary(state: LibraryUiState): CameraConnectionSummary {
     val camera = state.camera
     val ble = state.ble
-    val ready = state.hasSelectedNikon && ble.authenticated && ble.systemPaired && !ble.pairingInProgress &&
-        ble.connectedAddress.equals(state.settings.controlAddress, true)
+    val paired = state.hasSelectedNikon && ble.systemPaired && ble.classicAddress.isNotBlank() &&
+        ble.classicAddress.equals(state.settings.transferAddress, true)
+    val ready = paired && ble.authenticated && !ble.pairingInProgress && ble.connectedAddress.equals(state.settings.controlAddress, true)
     return when {
         camera.connectionPhase == ConnectionPhase.DISCONNECTING -> CameraConnectionSummary("正在断开相机", "", true, false)
         camera.pairingTarget != null -> {
@@ -57,10 +58,14 @@ internal fun cameraConnectionSummary(state: LibraryUiState): CameraConnectionSum
         ble.pairingInProgress -> CameraConnectionSummary("正在连接蓝牙", ble.message, true, false)
         state.automatic.checking -> CameraConnectionSummary("正在检查待传照片", state.automatic.message, true, ready)
         state.automatic.transferring -> CameraConnectionSummary("蓝牙传图中", state.automatic.message, false, ready)
-        ready -> CameraConnectionSummary("蓝牙已就绪", if (state.settings.autoDownload) state.automatic.message
-            else "可接收便携副本，或连接 Wi-Fi 浏览原片", false, true)
+        ready -> CameraConnectionSummary("蓝牙已就绪", when {
+            state.settings.autoDownload -> state.automatic.message
+            state.settings.selectedCamera?.nikonWifiSupported == false -> "可接收蓝牙便携副本，机身未提供蓝牙开启 Wi-Fi 功能"
+            else -> "可接收便携副本，或连接 Wi-Fi 浏览原片"
+        }, false, true)
         state.automatic.watching && state.settings.autoKind == AutoDownloadKind.CAMERA_JPEG ->
             CameraConnectionSummary("蓝牙待机监听", state.automatic.message, false, false)
+        paired -> CameraConnectionSummary("已配对 · 蓝牙控制未连接", ble.message, false, false)
         state.settings.selectedCamera != null -> CameraConnectionSummary("已保存相机", ble.message, false, false)
         state.settings.cameras.isNotEmpty() -> CameraConnectionSummary("请选择相机", "", false, false)
         else -> CameraConnectionSummary("还未添加相机", "先配对一次，再选择蓝牙便携图或 Wi-Fi 原片", false, false)
@@ -89,6 +94,8 @@ internal fun cameraPrimaryAction(
         failed && camera.pairingTarget != null -> CameraPrimaryAction(CameraAction.RETRY, "重试配对", AppGlyph.REFRESH)
         state.settings.sonySelected && camera.sonyTransferReady ->
             CameraPrimaryAction(CameraAction.RECEIVE_SELECTION, "接收机身选片", AppGlyph.WIFI)
+        state.hasSelectedNikon && state.settings.selectedCamera?.nikonWifiSupported == false ->
+            CameraPrimaryAction(CameraAction.MANUAL, "手动连接 Wi-Fi", AppGlyph.WIFI)
         state.hasSelectedNikon -> CameraPrimaryAction(CameraAction.WAKE_WIFI, "切换到 Wi-Fi", AppGlyph.WIFI)
         failed -> CameraPrimaryAction(CameraAction.RETRY, "重试连接", AppGlyph.REFRESH)
         saved && camera.manuallyDisconnected -> CameraPrimaryAction(CameraAction.WAKE_WIFI, "重新连接相机", AppGlyph.WIFI)

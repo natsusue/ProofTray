@@ -30,6 +30,7 @@ internal fun encodeCameras(cameras: List<SavedCamera>): String = JSONArray().app
             .put("controlAddress", camera.controlAddress).put("transferAddress", camera.transferAddress).put("serial", camera.serial)
             .put("alias", camera.alias).put("lastConnectedAt", camera.lastConnectedAt).put("wifiSourceId", camera.wifiSourceId)
             .apply {
+                if (camera.make == CameraMake.NIKON) camera.nikonWifiSupported?.let { put("nikonWifi", it) }
                 if (camera.make == CameraMake.SONY) {
                     val options = camera.sonyImports
                     put("sonyImports", JSONObject().put("notify", options.notifications).put("difference", options.difference)
@@ -59,13 +60,14 @@ internal fun decodeCameras(encoded: String): List<SavedCamera> {
         SavedCamera(id = item.getString("id"), make = CameraMake.valueOf(item.getString("make")), name = item.optString("name"),
             controlAddress = item.optString("controlAddress"), transferAddress = item.optString("transferAddress"),
             serial = item.optString("serial"), alias = item.optString("alias"), lastConnectedAt = item.optLong("lastConnectedAt").takeIf { it > 0 },
-            wifiSourceId = item.optString("wifiSourceId"), sonyImports = sonyImports(item.optJSONObject("sonyImports")))
+            wifiSourceId = item.optString("wifiSourceId"), sonyImports = sonyImports(item.optJSONObject("sonyImports")),
+            nikonWifiSupported = item.opt("nikonWifi") as? Boolean)
     }
 }
 
 /** A BLE address can change. A verified body serial or a saved transport address can identify a record, a model name cannot. */
 internal fun AppSettings.withPairedCamera(make: CameraMake, name: String, controlAddress: String, transferAddress: String,
-    serial: String, knownId: String?, connectedAt: Long): AppSettings {
+    serial: String, knownId: String?, connectedAt: Long, nikonWifiSupported: Boolean? = null): AppSettings {
     require(controlAddress.isNotBlank())
     val verifiedSerial = cameraSerial(serial)
     val candidates = cameras.filter { camera ->
@@ -82,5 +84,6 @@ internal fun AppSettings.withPairedCamera(make: CameraMake, name: String, contro
     check(cameraSerialMatches(verifiedSerial, cameraSerial(existing?.serial.orEmpty()))) { "机身序列号与已保存相机不符，请重新选择相机" }
     val camera = existing ?: SavedCamera(make = make, name = name, controlAddress = controlAddress)
     return withCamera(camera.copy(name = name.ifBlank { camera.name }, controlAddress = controlAddress, lastConnectedAt = connectedAt,
-        transferAddress = transferAddress.ifBlank { camera.transferAddress }, serial = verifiedSerial ?: camera.serial))
+        transferAddress = transferAddress.ifBlank { camera.transferAddress }, serial = verifiedSerial ?: camera.serial,
+        nikonWifiSupported = nikonWifiSupported ?: camera.nikonWifiSupported))
 }

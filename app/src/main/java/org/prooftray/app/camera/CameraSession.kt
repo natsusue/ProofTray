@@ -110,11 +110,11 @@ internal class CameraSession(
         host.state.update { if (it.generation == generation) it.copy(prompt = null) else it }
     }
 
-    fun paired() = locked {
+    fun paired(stage: String = "相机已配对，蓝牙控制已连接") = locked {
         host.retry = null
         onRetire = {}
         host.state.update { it.copy(connecting = false, busy = false, connectionPhase = ConnectionPhase.IDLE,
-            pairingTarget = null, stage = "相机已配对，蓝牙控制已连接", message = null) }
+            pairingTarget = null, stage = stage, message = null) }
     }
 
     fun pairingFailed(error: Throwable, diagnostic: String? = null, message: String? = error.message) = locked {

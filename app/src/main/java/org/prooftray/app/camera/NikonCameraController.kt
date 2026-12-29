@@ -115,9 +115,13 @@ internal class NikonCameraController(
             pairing.await()
             currentCoroutineContext().ensureActive()
             attempt.locked {
-                check(ble.state.value.dataReady) { ble.state.value.message }
+                val status = ble.state.value
+                val selected = settings.state.value.selectedCamera
+                check(status.systemPaired && selected?.make == CameraMake.NIKON &&
+                    status.classicAddress.equals(selected.transferAddress, true)) { status.message }
+                ble.requireSystemBond(status.classicAddress)
                 nikonImports.allowStandbyReconnect(true)
-                attempt.paired()
+                attempt.paired(status.message)
                 runCatching { restoreVisibleStandby() }.onFailure { Log.w("ProofTray.Camera", "Standby unavailable", it) }
             }
         }
@@ -144,7 +148,7 @@ internal class NikonCameraController(
         if (reuse(null, null)) return
         val selected = settings.state.value
         nikonImports.allowStandbyReconnect(true)
-        val handoff = selected.selectedCamera?.let(nikonImports::takeWifiHandoff)
+        val handoff = selected.selectedCamera?.takeUnless { it.nikonWifiSupported == false }?.let(nikonImports::takeWifiHandoff)
         try { start(null, handoff = handoff) }
         catch (error: Exception) { handoff?.close(); throw error }
     }
@@ -180,6 +184,9 @@ internal class NikonCameraController(
 
     private suspend fun prepareWifi(attempt: CameraSession, selected: AppSettings, handoff: NikonWifiHandoff?): NikonWifiPlan {
         val saved = checkNotNull(selected.selectedCamera) { "请先搜索并配对相机，再连接相机 Wi-Fi" }
+        if (saved.nikonWifiSupported == false && ble.wifiSupport(saved.controlAddress) != true) {
+            error("机身未报告蓝牙开启 Wi-Fi 的能力，请使用手动连接")
+        }
         if (handoff != null) handoff.use {
             attempt.progress(ConnectionPhase.BLUETOOTH, "正在通过已连接的经典蓝牙切换到机身 Wi-Fi")
             val wifi = handoff.migrate { wifiSettings ->
@@ -200,7 +207,8 @@ internal class NikonCameraController(
         }) {
             attempt.checkCurrent()
             val ready = awaitSavedControl("请先搜索并配对相机，再连接相机 Wi-Fi")
-            ready to ble.prepareCameraHotspot(ready)
+            val confirmed = checkNotNull(settings.state.value.selectedCamera?.takeIf { it.id == saved.id }) { "所选相机已更换" }
+            ready to ble.prepareCameraHotspot(ready, confirmed.nikonWifiSupported)
         }
         attempt.progress(ConnectionPhase.CAMERA_WIFI, "蓝牙已就绪，正在读取相机热点配置")
         val wifi = ble.startCameraHotspot(prepared) {
@@ -349,7 +357,7 @@ internal class NikonCameraController(
             check(latest.cameras.none { it.id != cameraId &&
                 (address.equals(it.controlAddress, true) || address.equals(it.transferAddress, true)) }) { "该设备已关联其他机身" }
             val current = latest.selectedCamera ?: SavedCamera(make = CameraMake.NIKON, name = name, controlAddress = "")
-            latest.withCamera(if (control) current.copy(controlAddress = address, name = name.ifBlank { current.name })
+            latest.withCamera(if (control) current.copy(controlAddress = address, name = name.ifBlank { current.name }, nikonWifiSupported = null)
                 else current.copy(transferAddress = address))
         }
     }

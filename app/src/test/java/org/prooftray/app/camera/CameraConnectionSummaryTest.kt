@@ -4,14 +4,26 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.domain.AppSettings
+import org.prooftray.app.domain.SavedCamera
+import org.prooftray.app.ui.CameraAction
 import org.prooftray.app.ui.LibraryUiState
 import org.prooftray.app.ui.cameraConnectionSummary
+import org.prooftray.app.ui.cameraPrimaryAction
 
 class CameraConnectionSummaryTest {
     @Test fun bondAloneDoesNotClaimAWorkingTransferLink() {
         val summary = cameraConnectionSummary(LibraryUiState(ble = BleState(systemPaired = true)))
         assertFalse(summary.bluetoothReady)
         assertFalse(summary.title.contains("就绪"))
+    }
+
+    @Test fun savedNikonBondDoesNotOfferAnUnsupportedHotspotWake() {
+        val body = SavedCamera(make = CameraMake.NIKON, name = "Nikon", controlAddress = "ble", transferAddress = "btc", nikonWifiSupported = false)
+        val state = LibraryUiState(settings = AppSettings().withCamera(body), ble = BleState(systemPaired = true, classicAddress = "btc"))
+        assertFalse(cameraConnectionSummary(state).bluetoothReady)
+        assertTrue(cameraConnectionSummary(state).title.contains("已配对"))
+        assertEquals(CameraAction.MANUAL, cameraPrimaryAction(state).action)
     }
 
     @Test fun wifiSetupRemainsBusyUntilPtpSessionSucceeds() {

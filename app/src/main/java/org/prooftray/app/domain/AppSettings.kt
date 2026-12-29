@@ -22,7 +22,7 @@ data class SonyImportOptions(
 data class SavedCamera(
     val id: String = UUID.randomUUID().toString(), val make: CameraMake, val name: String, val controlAddress: String,
     val transferAddress: String = "", val serial: String = "", val alias: String = "", val lastConnectedAt: Long? = null,
-    val wifiSourceId: String = "", val sonyImports: SonyImportOptions = SonyImportOptions()
+    val wifiSourceId: String = "", val sonyImports: SonyImportOptions = SonyImportOptions(), val nikonWifiSupported: Boolean? = null
 ) {
     /** An address set manually for a single Nikon channel still needs the first pairing exchange. */
     val hasScanRegistration: Boolean get() = controlAddress.isNotBlank() &&

@@ -13,8 +13,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.util.Log
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneId
@@ -62,7 +60,8 @@ internal class NikonBle(
     private var wakeReady: CompletableDeferred<Unit>? = null
     private var connectionJob: Job? = null
     @Volatile private var generation = 0
-    @Volatile private var featureFlags = 0
+    @Volatile private var featureReport: Int? = null
+    private val featureFlags get() = featureReport ?: 0
     @Volatile private var sessionKey: ByteArray? = null
     @Volatile private var transportFailure: Pair<Int, BleTransportException>? = null
     private val interruptedImages = ConcurrentHashMap.newKeySet<String>()
@@ -205,12 +204,10 @@ internal class NikonBle(
                 val serverName = if (registerPhone) prepareSystemPairing(connection, token, settings.state.value.pairingTimeSync)
                     else connection.readOptional("2003", "") { it.toString(Charsets.UTF_8).substringBefore('\u0000').trim() }
                 step(token, "正在读取蓝牙能力与相机信息")
-                val features = connection.readOptional("2009", 0) {
-                    if (it.size >= 4) ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).int else 0
-                }
+                val features = connection.readOptional("2009", null, ::nikonFeatures)
                 synchronized(this@NikonBle) {
                     if (generation != token || !connection.live) throw endedSession(token)
-                    featureFlags = features
+                    featureReport = features
                 }
                 val modelNumber = connection.readOptional("2a24", "") { cameraBluetoothName(it.toString(Charsets.UTF_8)) }
                 val serial = connection.readOptional("200b", "") { cameraSerial(it.toString(Charsets.UTF_8)).orEmpty() }
@@ -310,7 +307,7 @@ internal class NikonBle(
         session = null
         sessionKey?.fill(0)
         sessionKey = null
-        featureFlags = 0
+        featureReport = null
         mutableState.update { it.copy(authenticated = false, connectedAddress = "", serialNumber = "", modelNumber = "",
             imageTransferRequested = false, connectionRequested = false, locationRequested = false, timeRequested = false)
             .record("蓝牙连接已结束：${error.message ?: "操作未完成"}") }
@@ -329,9 +326,10 @@ internal class NikonBle(
 
     @Synchronized
     fun completePairing(expectedControl: String, classic: String, save: () -> Unit) {
-        check(state.value.authenticated && session?.live == true && state.value.connectedAddress == expectedControl) {
-            "系统配对已保留，但蓝牙控制连接已结束，请重新连接"
+        if (!state.value.authenticated || session?.live != true) {
+            throw BleTransportException("系统配对已保留，但蓝牙控制连接已结束，请重新连接")
         }
+        check(state.value.connectedAddress == expectedControl) { "蓝牙控制机身已更换，请重新连接" }
         save()
         mutableState.update { it.copy(pairingInProgress = false, systemPaired = true, classicAddress = classic)
             .record("系统已配对，蓝牙控制已连接") }
@@ -388,12 +386,17 @@ internal class NikonBle(
         timeRequests.trySend(Unit)
     }
 
+    @Synchronized fun wifiSupport(address: String): Boolean? {
+        if (state.value.connectedAddress != address || session?.live != true) return null
+        return featureReport?.let(::nikonWifiSupported)
+    }
+
     private fun ownsWifi(connection: NikonGattSession): Boolean {
         val control = state.value
         return session === connection && connection.live && control.wifiRequested && control.dataReady
     }
 
-    suspend fun prepareCameraHotspot(control: BleState): NikonGattSession {
+    suspend fun prepareCameraHotspot(control: BleState, savedSupport: Boolean?): NikonGattSession {
         val connection = synchronized(this) {
             if (!state.value.wifiRequested) throw CancellationException("已停止切换热点")
             if (!state.value.dataReady) throw BleTransportException("准备热点前蓝牙已断开")
@@ -402,6 +405,9 @@ internal class NikonBle(
             }
             session?.takeIf(::ownsWifi) ?: throw BleTransportException("蓝牙控制已断开")
         }
+        val support = wifiSupport(control.connectedAddress) ?: savedSupport
+        if (support == false) error("机身未报告蓝牙开启 Wi-Fi 的能力，请使用手动连接")
+        if (support == null) throw BleTransportException("尚未读到机身的 Wi-Fi 能力，请唤醒机身后重试")
         try { acknowledgeConnectionRequest(connection) { ownsWifi(connection) } }
         catch (error: IllegalStateException) {
             currentCoroutineContext().ensureActive()
@@ -409,13 +415,12 @@ internal class NikonBle(
             Log.i("ProofTray.Bluetooth", "Camera did not acknowledge the pending data request")
         }
         requireSystemBond(control.classicAddress)
-        if (connection.readable("2001")) {
-            val power = try { connection.read("2001") } catch (error: IllegalStateException) {
-                currentCoroutineContext().ensureActive()
-                throw BleTransportException("机身电源状态暂不可用，请唤醒机身后重试")
-            }
-            if (power.isEmpty()) throw BleTransportException("相机尚未就绪，请唤醒机身后重试")
+        if (!connection.readable("2001")) throw BleTransportException("机身电源状态不可读，请唤醒机身后重试")
+        val power = try { connection.read("2001") } catch (error: IllegalStateException) {
+            currentCoroutineContext().ensureActive()
+            throw BleTransportException("机身电源状态暂不可用，请唤醒机身后重试")
         }
+        if (!nikonPowerReported(power)) throw BleTransportException("机身没有返回有效电源状态，请唤醒机身后重试")
         if (!ownsWifi(connection)) throw BleTransportException("准备热点时蓝牙连接已断开")
         return connection
     }
@@ -510,7 +515,7 @@ internal class NikonBle(
     fun disconnect() {
         generation++
         transportFailure = null
-        featureFlags = 0
+        featureReport = null
         sessionKey?.fill(0)
         sessionKey = null
         connectionJob?.cancel()

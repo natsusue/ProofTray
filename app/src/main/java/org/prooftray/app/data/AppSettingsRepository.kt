@@ -145,8 +145,8 @@ class AppSettingsRepository private constructor(private val app: Application) {
     }
 
     fun savePairedCamera(make: CameraMake, name: String, controlAddress: String, transferAddress: String = "",
-        serial: String = "", knownId: String? = null) = update { value ->
-        value.withPairedCamera(make, name, controlAddress, transferAddress, serial, knownId, System.currentTimeMillis())
+        serial: String = "", knownId: String? = null, nikonWifiSupported: Boolean? = null) = update { value ->
+        value.withPairedCamera(make, name, controlAddress, transferAddress, serial, knownId, System.currentTimeMillis(), nikonWifiSupported)
     }
 
     companion object {

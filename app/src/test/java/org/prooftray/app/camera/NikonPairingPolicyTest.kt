@@ -22,6 +22,20 @@ class NikonPairingPolicyTest {
         assertTrue(NikonGattStep.SUBSCRIPTION.retry(133))
     }
 
+    @Test fun missingCapabilitiesAreDistinctFromAReportedNegative() {
+        assertNull(nikonFeatures(byteArrayOf(16)))
+        assertFalse(nikonWifiSupported(requireNotNull(nikonFeatures(ByteArray(4)))))
+        assertTrue(nikonWifiSupported(requireNotNull(nikonFeatures(byteArrayOf(16, 0, 0, 0)))))
+        assertTrue(nikonPowerReported(byteArrayOf(2)))
+        assertFalse(nikonPowerReported(byteArrayOf()))
+    }
+
+    @Test fun anIdleBondCanBeSavedBeforeControlIsNeeded() {
+        assertFalse(needsNikonControlAfterBond(BleState(), AppSettings()))
+        assertTrue(needsNikonControlAfterBond(BleState(wifiRequested = true), AppSettings()))
+        assertTrue(needsNikonControlAfterBond(BleState(), AppSettings(autoDownload = true)))
+    }
+
     @Test fun clockIsNotWrittenMerelyBecauseAModernCameraExposesIt() {
         assertFalse(AppSettings().pairingTimeSync)
         for (name in listOf("Z_6_2_1234567", "Z 6_2_1234567", "Z6II", "Z9_123", "unknown")) {
