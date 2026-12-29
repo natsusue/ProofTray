@@ -1,0 +1,69 @@
+package org.prooftray.app.camera.runtime
+
+import kotlinx.coroutines.flow.StateFlow
+import org.prooftray.app.camera.DownloadStatus
+import org.prooftray.app.camera.core.storage.PhotoPublication
+import org.prooftray.app.camera.task.ResumeAction
+import org.prooftray.app.camera.task.TaskEdit
+import org.prooftray.app.camera.task.TransferStore
+import org.prooftray.app.camera.task.TransferTask
+
+/** Local, camera-independent work. Never starts a radio, scans for a device or issues a transfer command. */
+internal class TaskMaintenance(
+    private val store: TransferStore, private val publication: PhotoPublication,
+    private val catalog: ImportCatalogAccess, private val paused: StateFlow<Boolean>
+) {
+    suspend fun restore() {
+        for (task in store.tasks.value) {
+            if (task.status == DownloadStatus.COMPLETED) continue
+            if (task.output.uri != null || task.output.offset > 0 || task.output.review) reconcile(task)
+        }
+    }
+
+    suspend fun resumePublication() {
+        for (task in store.tasks.value) {
+            if (paused.value) return
+            if (task.status == DownloadStatus.WAITING && task.needsPublication && !task.output.review) reconcile(task)
+        }
+    }
+
+    suspend fun cancel(id: String) {
+        val task = store.cancel(id) ?: return
+        reconcile(task, cleanup = true)
+    }
+
+    /** Resolve published rows first. Return an original-source request only if bytes are still missing. */
+    suspend fun retry(id: String): TransferTask? {
+        val task = store.tasks.value.firstOrNull { it.id == id } ?: return null
+        if (task.status != DownloadStatus.WAITING && task.status != DownloadStatus.CANCELLED) return null
+        val checked = reconcile(task) ?: return null
+        if (checked.status == DownloadStatus.COMPLETED || checked.output.review || checked.output.prepared > 0L ||
+            (checked.status == DownloadStatus.CANCELLED && checked.output.uri != null)) return null
+        return catalog.admit { records ->
+            if (records.none { it == checked }) return@admit TaskEdit(records, null)
+            val offer = checked.onDisconnect == ResumeAction.NEW_OFFER
+            val ready = checked.copy(status = DownloadStatus.WAITING, cancelRequested = false,
+                resume = if (offer) ResumeAction.NEW_OFFER else ResumeAction.RECONNECT,
+                message = if (offer) "请在机身重新发送本批选片" else "等待原机身重新确认相机文件")
+            TaskEdit(records.map { if (it.id == id) ready else it }, ready)
+        }
+    }
+
+    private suspend fun reconcile(expected: TransferTask, cleanup: Boolean = false): TransferTask? {
+        val result = store.execute(expected, 0, local = true) { work ->
+            val task = work.task
+            val checked = when {
+                cleanup -> publication.cleanupConfirmed(task)
+                task.needsPublication && !paused.value -> {
+                    work.preparePublication(task)
+                    publication.publishPrepared(task)
+                }
+                else -> publication.inspect(task)
+            }
+            work.finish(checked)
+            checked
+        }
+        if (result != null && !result.pending && (cleanup || expected != result)) catalog.settled(result)
+        return result
+    }
+}

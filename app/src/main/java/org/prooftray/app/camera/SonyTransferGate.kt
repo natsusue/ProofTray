@@ -2,6 +2,7 @@ package org.prooftray.app.camera
 
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.sync.Mutex
+import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.domain.DownloadVariant
 
 /** One lease per phone selection. A pending camera push waits through busy replies and the last file of that batch. */
@@ -34,14 +35,17 @@ internal class SonyTransferGate {
         if (queuedPull.getAndSet(false)) wakeDownloads()
     }
 
-    fun accepts(task: CameraDownload): Boolean {
-        if (task.photo.selectionStamp == null) return !selecting && (pulling == null || pulling == task.batchId)
+    fun accepts(task: CameraDownload) = accepts(task.photo, task.variant, task.batchId)
+    fun accepts(task: TransferTask) = accepts(task.photo, task.requested, task.batchId)
+
+    private fun accepts(photo: RemotePhoto, size: DownloadVariant, batch: String): Boolean {
+        if (photo.selectionStamp == null) return !selecting && (pulling == null || pulling == batch)
         val current = offer ?: return false
-        return selecting && current.size == task.variant && current.photo.asset.id == task.photo.asset.id &&
-            current.photo.selectionStamp == task.photo.selectionStamp && current.photo.handle == task.photo.handle
+        return selecting && current.size == size && current.photo.asset.id == photo.asset.id &&
+            current.photo.selectionStamp == photo.selectionStamp && current.photo.handle == photo.handle
     }
 
-    /** Only the entry just read from this live camera list can be claimed by the shared download worker. */
+    /** Only the entry just read from this live camera list can claim the push transfer. */
     suspend fun <T> offer(photo: RemotePhoto, variant: DownloadVariant, receive: suspend () -> T): T {
         check(selecting && offer == null && photo.selectionStamp != null)
         offer = Offer(photo, variant)
