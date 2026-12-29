@@ -38,7 +38,7 @@ internal class SonyControl(private val context: Context, private val deviceForAd
     private var retiring: SonyBleSession? = null
     private var generation = 0
     private val connections = Mutex()
-    private data class SeenCamera(val address: String, val supportsBackground: Boolean, val time: Long)
+    private data class SeenCamera(val address: String, val report: SonyControlData.Advertisement, val time: Long)
     @Volatile private var seen: SeenCamera? = null
     val standbyAllowed = reports.standbyAllowed
     val canScan: Boolean get() = canScanCameras(context)
@@ -46,7 +46,7 @@ internal class SonyControl(private val context: Context, private val deviceForAd
 
     suspend fun pair(target: BleCamera, restoreOnly: Boolean, progress: (String) -> Unit): String {
         val device = deviceForAddress(target.address)
-        rememberAdvertisement(device, target.sonyBackgroundTransfer)
+        rememberAdvertisement(device, SonyControlData.Advertisement(target.sonyPowered, target.sonyBackgroundTransfer))
         check(!restoreOnly || device.bondState != BluetoothDevice.BOND_NONE) { "系统配对已移除，请重新配对这台相机" }
         check(target.pairingAvailable || device.bondState == BluetoothDevice.BOND_BONDED) { "请在机身打开「智能手机连接」，再选择这台相机" }
         val systemPairing = usesSonySystemPairing(Build.VERSION.SDK_INT, Build.MANUFACTURER)
@@ -85,9 +85,9 @@ internal class SonyControl(private val context: Context, private val deviceForAd
         return session(device).also { if (!cameraSelection) it.checkImportAvailable() }
     }
 
-    fun rememberAdvertisement(device: BluetoothDevice, supportsBackground: Boolean?) {
+    fun rememberAdvertisement(device: BluetoothDevice, advertisement: SonyControlData.Advertisement) {
         // Each valid advertisement replaces the previous capability report, including a missing background-transfer flag.
-        seen = SeenCamera(device.address, supportsBackground == true, SystemClock.elapsedRealtime())
+        seen = SeenCamera(device.address, advertisement, SystemClock.elapsedRealtime())
     }
 
     suspend fun standby(device: BluetoothDevice, allowed: () -> Boolean) {
@@ -128,9 +128,8 @@ internal class SonyControl(private val context: Context, private val deviceForAd
             caller.ensureActive()
             if (generation != token || !allowed()) throw CancellationException("索尼蓝牙连接已取消或目标已变化")
             retiring = null
-            val background = seen?.takeIf { it.address == device.address && SystemClock.elapsedRealtime() - it.time in 0..30_000L }
-                ?.supportsBackground == true
-            val next = SonyBleSession(context, forPairing, background, ::controlState) { locationRevision.update { it + 1 } }
+            val report = seen?.takeIf { it.address == device.address && SystemClock.elapsedRealtime() - it.time in 0..30_000L }?.report
+            val next = SonyBleSession(context, forPairing, report, ::controlState) { locationRevision.update { it + 1 } }
             current = next
             next
         }
@@ -179,7 +178,7 @@ internal class SonyControl(private val context: Context, private val deviceForAd
 /** Foreground control session for the camera selected by the user. */
 @SuppressLint("MissingPermission")
 internal class SonyBleSession(
-    private val context: Context, private val forPairing: Boolean, private val backgroundTransfer: Boolean,
+    private val context: Context, private val forPairing: Boolean, advertisement: SonyControlData.Advertisement?,
     private val report: (SonyBleSession, Boolean) -> Unit, locationChanged: () -> Unit
 ) {
     @Volatile private var control: BluetoothGattService? = null
@@ -200,7 +199,8 @@ internal class SonyBleSession(
     private var cameraStatus = SonyControlData.CameraStatus()
     @Volatile private var wifiSubscribed = false
     @Volatile private var lanConfirmation: CompletableDeferred<Boolean>? = null
-    private val client = SonyGattClient(context, forPairing, ::bindServices, ::onServicesInvalidated)
+    private val backgroundTransfer = advertisement?.backgroundTransfer == true
+    private val client = SonyGattClient(context, forPairing, advertisement?.powered, ::bindServices, ::onServicesInvalidated)
     @Volatile var bluetoothDevice: BluetoothDevice? = null
         private set
     val live: Boolean get() = client.ready

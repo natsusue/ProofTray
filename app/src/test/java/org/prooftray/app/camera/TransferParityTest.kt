@@ -128,7 +128,11 @@ class TransferParityTest {
     }
 
     @Test fun controlAndStandbyStateCrossTheProcessBoundaryWithoutLosingSelectionIdentity() {
-        val camera = BleCamera("one", "Synthetic", make = CameraMake.SONY, sonyBackgroundTransfer = true)
+        val camera = BleCamera("one", "Synthetic", make = CameraMake.SONY, sonyBackgroundTransfer = true, sonyPowered = true)
+        assertEquals(30_000L, sonyOpeningTimeout(false, camera.sonyPowered))
+        assertEquals(30_000L, sonyOpeningTimeout(true, null))
+        assertEquals(60_000L, sonyOpeningTimeout(false, false))
+        assertEquals(60_000L, sonyOpeningTimeout(false, null))
         val ble = BleState(listOf(camera), authenticated = true, connectedAddress = camera.address, imageTransferRequested = true,
             modelNumber = "Test", history = listOf("scan", "open"), systemPaired = true, locationRequested = true)
         assertEquals(ble, decodeBle(JSONObject(encodeBle(ble).toString())))

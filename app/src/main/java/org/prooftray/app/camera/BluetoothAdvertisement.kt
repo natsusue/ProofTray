@@ -28,7 +28,7 @@ internal fun advertisementNeedsWake(flags: Int?): Boolean = flags != null && fla
 data class BleCamera(
     val address: String, val name: String, val classic: Boolean = false, val advertisementFlags: Int? = null,
     val make: CameraMake = CameraMake.NIKON, val pairingAvailable: Boolean = true, val advertisedClientId: Int? = null,
-    val sonyBackgroundTransfer: Boolean? = null
+    val sonyBackgroundTransfer: Boolean? = null, val sonyPowered: Boolean? = null
 ) {
     val needsWakeConnection: Boolean get() = advertisementNeedsWake(advertisementFlags)
 }

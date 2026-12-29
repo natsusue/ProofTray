@@ -77,12 +77,14 @@ internal class SonyAutomation(
         val link = session.link
         val failed = hashSetOf<String>()
         val busy = CatalogRetry()
+        val incomplete = CatalogRetry()
         var refreshProperties = false
         var refreshedAt = link.userRefresh
         while (link.connected) {
             currentCoroutineContext().ensureActive()
             if (refreshedAt != link.userRefresh) {
                 failed.clear()
+                incomplete.reset()
                 refreshedAt = link.userRefresh
             }
             val observed = link.catalogSequence
@@ -110,11 +112,12 @@ internal class SonyAutomation(
             if (revision != link.catalogRevision) continue
             val selected = files.mapNotNull { file ->
                 val photo = cameraPhoto(file.info(), file.ref.id, session) { null }
-                photo?.takeIf { file.size > 0 && it.asset.format in policy.formats }?.let { file.media to it }
+                photo?.takeIf { it.asset.format in policy.formats }?.let { file.media to it }
             }
             val history = repository.importedKeys()
-            val pending = selected.map { it.second }.filterNot { policy.imported(it.asset, history) || it.asset.id in failed }
-                .distinctBy { policy.key(it.asset) ?: it.asset.id }
+            val pending = selected.map { it.second }.filter {
+                it.asset.sizeBytes > 0 && it.asset.id !in failed && !policy.imported(it.asset, history)
+            }.distinctBy { policy.key(it.asset) ?: it.asset.id }
             if (pending.isNotEmpty()) {
                 differenceStatus(true, "正在接收索尼差量照片")
                 // One snapshot, one batch. The queue releases the mode only after this whole set finishes.
@@ -132,15 +135,23 @@ internal class SonyAutomation(
             val saved = repository.importedKeys()
             failed.clear()
             for ((media, card) in selected.groupBy({ it.first }, { it.second })) {
-                val missing = card.filterNot { policy.imported(it.asset, saved) }
-                missing.mapTo(failed) { it.asset.id }
-                val firstFailure = missing.mapNotNull { it.asset.capturedAtMillis }.minOrNull() ?: Long.MAX_VALUE
+                // An unfinished RAW can share its timestamp with a JPEG that was already transferred.
+                val missing = card.filter { it.asset.sizeBytes == 0L || !policy.imported(it.asset, saved) }
+                missing.filter { it.asset.sizeBytes > 0 }.mapTo(failed) { it.asset.id }
+                val firstFailure = missing.minOfOrNull { it.asset.capturedAtMillis ?: Long.MIN_VALUE } ?: Long.MAX_VALUE
                 card.mapNotNull { it.asset.capturedAtMillis }.lastOrNull { it < firstFailure }?.let {
                     settings.completeSonyDifference(owner, media, it)
                 }
             }
-            differenceStatus(true, if (failed.isEmpty()) "差量导入已完成，等待机身通知" else "部分照片尚未保存，可刷新目录或重试")
-            link.awaitCatalogChange(observed, null)
+            if (selected.any { it.second.asset.sizeBytes == 0L }) {
+                val wait = incomplete.next()
+                differenceStatus(true, if (wait == null) "机身仍在写入照片，等待通知或刷新" else "等待机身写完照片后补查")
+                link.awaitCatalogChange(observed, wait)
+            } else {
+                incomplete.reset()
+                differenceStatus(true, if (failed.isEmpty()) "差量导入已完成，等待机身通知" else "部分照片尚未保存，可刷新目录或重试")
+                link.awaitCatalogChange(observed, null)
+            }
         }
     }
 }

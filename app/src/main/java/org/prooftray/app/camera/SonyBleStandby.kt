@@ -132,7 +132,7 @@ internal class SonyBleStandby(
                 if (result.isCompleted || scan.device != device || !current(target)) return
                 val raw = scan.scanRecord?.getManufacturerSpecificData(SonyControlData.COMPANY_ID)
                 val advertisement = SonyControlData.advertisement(raw) ?: return
-                control.rememberAdvertisement(device, advertisement.backgroundTransfer)
+                control.rememberAdvertisement(device, advertisement)
                 if (advertisement.powered == true) result.complete(device) else {
                     expiry?.cancel()
                     found(true)
@@ -172,8 +172,9 @@ internal fun sonyScanResult(result: ScanResult): BleCamera? {
     val pairingService = result.scanRecord?.serviceUuids?.contains(ParcelUuid(SonyControlData.pairingService)) == true
     if ((sony != null && sony.size >= 2 && sony[0].toInt() == 3 && sony[1].toInt() == 0) || pairingService) {
         val available = result.device.bondState == BluetoothDevice.BOND_BONDED || SonyControlData.advertisesPairing(sony, pairingService)
+        val capabilities = SonyControlData.advertisement(sony)
         return BleCamera(result.device.address, name.ifBlank { "Sony α" }, make = CameraMake.SONY, pairingAvailable = available,
-            sonyBackgroundTransfer = SonyControlData.advertisement(sony)?.backgroundTransfer)
+            sonyBackgroundTransfer = capabilities?.backgroundTransfer, sonyPowered = capabilities?.powered)
     }
     return null
 }

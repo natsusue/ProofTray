@@ -37,13 +37,13 @@ internal fun decodeConnection(data: JSONObject) = with(data) {
 internal fun encodeDevice(camera: BleCamera) = JSONObject().apply {
     put("address", camera.address); put("name", camera.name); put("classic", camera.classic); put("flags", camera.advertisementFlags)
     put("make", camera.make.name); put("available", camera.pairingAvailable); put("client", camera.advertisedClientId)
-    put("background", camera.sonyBackgroundTransfer)
+    put("background", camera.sonyBackgroundTransfer); put("powered", camera.sonyPowered)
 }
 
 internal fun decodeDevice(data: JSONObject) = with(data) {
     BleCamera(getString("address"), getString("name"), getBoolean("classic"), if (has("flags")) getInt("flags") else null,
         CameraMake.valueOf(getString("make")), getBoolean("available"), if (has("client")) getInt("client") else null,
-        if (has("background")) getBoolean("background") else null)
+        if (has("background")) getBoolean("background") else null, if (has("powered")) getBoolean("powered") else null)
 }
 
 internal fun encodeEndpoint(endpoint: CameraEndpoint) = JSONObject().apply {

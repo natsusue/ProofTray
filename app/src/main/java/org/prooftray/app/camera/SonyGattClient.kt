@@ -20,12 +20,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
+internal fun sonyOpeningTimeout(pairing: Boolean, powered: Boolean?): Long = if (pairing || powered == true) 30_000L else 60_000L
+
 /** Owns one Sony GATT client from MTU negotiation through the last control or location request. */
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
 internal class SonyGattClient(
-    private val context: Context, private val pairing: Boolean, private val bindServices: (BluetoothGatt) -> Boolean,
-    private val invalidated: (Exception) -> Unit
+    private val context: Context, private val pairing: Boolean, private val powered: Boolean?,
+    private val bindServices: (BluetoothGatt) -> Boolean, private val invalidated: (Exception) -> Unit
 ) : GattAttributeCallback(), Closeable {
     private enum class Phase { CONNECTING, MTU, DISCOVERING, READY }
     private data class Request(val name: String, val attribute: Any, val write: Boolean, val result: CompletableDeferred<ByteArray>)
@@ -47,7 +49,7 @@ internal class SonyGattClient(
     suspend fun open(device: BluetoothDevice) {
         val name = "连接索尼蓝牙并发现服务"
         fun timeout(): Nothing = throw sonyGattFailure(name, GattFailure.TIMEOUT, connecting = true)
-        openingDeadline = SystemClock.elapsedRealtime() + if (pairing) 30_000L else 60_000L
+        openingDeadline = SystemClock.elapsedRealtime() + sonyOpeningTimeout(pairing, powered)
         try {
             while (true) {
                 withTimeoutOrNull(remaining) { awaitRelease() } ?: timeout()
