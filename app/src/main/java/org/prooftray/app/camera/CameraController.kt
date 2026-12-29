@@ -39,6 +39,7 @@ import org.prooftray.app.domain.SavedCamera
  * catalog reading, the import queue and location routing to [CameraCatalogBrowser], [CameraDownloadQueue] and [CameraLocationRouter].
  */
 class CameraController private constructor(private val context: Application) {
+    init { check(Application.getProcessName() == context.packageName + ":camera") { "相机会话只能由相机服务创建" } }
     private val browsingPreferences = context.getSharedPreferences("camera-browser", Context.MODE_PRIVATE)
     private val mutableState = MutableStateFlow(CameraState(
         paused = browsingPreferences.getBoolean("downloadPaused", false),
@@ -1311,7 +1312,7 @@ class CameraController private constructor(private val context: Application) {
         }
         downloads.cancel(id, nikonImports::cancelActiveBluetooth)
     }
-    fun resumeSonyBatch(generation: Int, batch: String) { scope.launch { downloads.resumeSonyBatch(generation, batch) } }
+    suspend fun resumeSonyBatch(generation: Int, batch: String) = downloads.resumeSonyBatch(generation, batch)
     fun retry(id: String) = downloads.retry(id, ::checkBluetoothTransfers)
     suspend fun clearDownloadHistory() = downloads.clearHistory()
     suspend fun clearImportHistory() = downloads.clearImportHistory { autoState.value }

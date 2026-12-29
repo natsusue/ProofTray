@@ -40,8 +40,7 @@ import org.prooftray.app.ui.ExportDirectoryInfo
 import org.prooftray.app.ui.UiNotice
 import org.prooftray.app.ui.UiNoticeAction
 import org.prooftray.app.ui.PhotoEditorState
-import org.prooftray.app.camera.CameraController
-import org.prooftray.app.camera.CameraLocationService
+import org.prooftray.app.camera.CameraClient
 import org.prooftray.app.camera.CameraMake
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.domain.DownloadState
@@ -78,7 +77,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private val colors = LutRepository.get(application)
     private val preferences = AppSettingsRepository.get(application)
     private val mediaDeletion = MediaDeletion(application)
-    val camera = CameraController.get(application)
+    val camera = CameraClient.get(application)
     private val mutableState = MutableStateFlow(LibraryUiState(settings = preferences.state.value))
     val state: StateFlow<LibraryUiState> = mutableState.asStateFlow()
     private val operations = Mutex()
@@ -116,7 +115,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             if (previous != value.effectiveManualVariant) browser.refresh()
         } }
         viewModelScope.launch { camera.autoState.collect { value -> mutableState.update { it.copy(automatic = value) } } }
-        viewModelScope.launch { CameraLocationService.state.collect { value -> mutableState.update { it.copy(location = value) } } }
+        viewModelScope.launch { camera.locationState.collect { value -> mutableState.update { it.copy(location = value) } } }
+        viewModelScope.launch { camera.failures.collect { showError(it) } }
         viewModelScope.launch { camera.catalogChanged.conflate().collect { reloadAssets(); delay(120) } }
         runOperation {
             exporter.restore()

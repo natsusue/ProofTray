@@ -35,18 +35,19 @@
         </provider>
         <service android:name="org.prooftray.app.data.ShareCacheCleanupService" android:exported="true"
             android:permission="android.permission.BIND_JOB_SERVICE" />
-        <receiver android:name=".camera.NikonIdleAlarm" android:exported="false" />
-        <receiver android:name=".camera.CameraStartupReceiver" android:exported="false">
+        <receiver android:name=".camera.NikonIdleAlarm" android:process=":camera" android:exported="false" />
+        <receiver android:name=".camera.CameraStartupReceiver" android:process=":camera" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
-        <service android:name=".camera.CameraService" android:exported="false"
+        <service android:name=".camera.CameraRuntimeService" android:process=":camera" android:exported="false" />
+        <service android:name=".camera.CameraService" android:process=":camera" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
-        <service android:name=".camera.SonyStandbyService" android:exported="false"
+        <service android:name=".camera.SonyStandbyService" android:process=":camera" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
-        <service android:name=".camera.CameraLocationService" android:exported="false"
+        <service android:name=".camera.CameraLocationService" android:process=":camera" android:exported="false"
             android:foregroundServiceType="location" />
         <activity android:name="org.prooftray.app.MainActivity" android:exported="true">
             <intent-filter>

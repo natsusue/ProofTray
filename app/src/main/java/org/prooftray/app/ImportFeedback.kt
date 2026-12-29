@@ -34,6 +34,7 @@ internal object ImportFeedback {
     private val main = Handler(Looper.getMainLooper())
     private val counter = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val foreground = linkedSetOf<LibraryViewModel>()
+    @Volatile var visibleClient: ((ImportSummary) -> Boolean)? = null
     private var nextUpdate = 0L
     private data class AutoUpdate(val day: Long, val summary: ImportSummary, val inApp: Boolean)
     private var pendingAutomatic: AutoUpdate? = null
@@ -84,7 +85,12 @@ internal object ImportFeedback {
         catch (error: RuntimeException) { Log.w("ProofTray.Import", "Unable to clear automatic import notification", error) }
     }
 
+    fun fromCamera(context: Context, summary: ImportSummary) {
+        main.post { deliver(context.applicationContext, summary) }
+    }
+
     private fun deliver(context: Context, summary: ImportSummary) {
+        if (visibleClient?.invoke(summary) == true) return
         foreground.lastOrNull()?.let {
             cancelAutomaticNotification(context)
             it.showImportCompletion(summary)

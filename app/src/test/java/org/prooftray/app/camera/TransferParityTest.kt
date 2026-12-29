@@ -1,0 +1,198 @@
+package org.prooftray.app.camera
+
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.prooftray.app.data.decodeSettings
+import org.prooftray.app.data.encodeCameras
+import org.prooftray.app.data.encodeSettings
+import org.prooftray.app.data.migrateSettings
+import org.prooftray.app.domain.AppSettings
+import org.prooftray.app.domain.AutoDownloadKind
+import org.prooftray.app.domain.DownloadState
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
+import org.prooftray.app.domain.PhotoAsset
+import org.prooftray.app.domain.SavedCamera
+
+class TransferParityTest {
+    private val body = SavedCamera("s", CameraMake.SONY, "A", "ble")
+    private val asset = PhotoAsset("p", "prooftray-remote://p", "A.ARW", MediaFormat.RAW, 500, sourceId = "camera",
+        downloadState = DownloadState.REMOTE, cameraFileKey = "file", cameraContentKey = "item", rating = 3)
+    private val photo = RemotePhoto(asset, 245, 1, "camera", "20261201T120000", sonyVersion = 1)
+    private val task = CameraDownload("a", photo, DownloadStatus.RUNNING, received = 200, syncedBytes = 128, batchId = "batch")
+    private val large = DownloadVariant.CAMERA_JPEG_8MP
+    private val small = DownloadVariant.CAMERA_JPEG
+
+    @Test fun wifiRecoveryRejectsAnonymousSwitchedPausedAndDisconnectedSessions() {
+        val active = CameraState(connected = true, make = CameraMake.SONY, sourceId = "camera", activeCameraId = body.id, wifiMode = CameraMode.AP)
+        val owner = WifiRecoveryOwner("camera", body.id, 1000, false, false)
+        val settings = AppSettings().withCamera(body)
+        val lost = CameraNetworkLost()
+        assertTrue(owner.allows(active, settings, true, 2000, lost))
+        assertFalse(owner.allows(active.copy(paused = true), settings, true, 2000, lost))
+        assertFalse(owner.allows(active.copy(manuallyDisconnected = true), settings, true, 2000, lost))
+        assertFalse(owner.allows(active.copy(sourceId = "other"), settings, true, 2000, lost))
+        assertFalse(owner.allows(active, settings.withCamera(body.copy(id = "other")), true, 2000, lost))
+        assertFalse(owner.copy(registration = true).allows(active, settings, true, 2000, lost))
+        assertFalse(owner.copy(sourceId = "session:1").allows(active.copy(sourceId = "session:1"), settings, true, 2000, lost))
+        assertFalse(owner.allows(active, settings, true, 2000, PtpResponseException(0x1008, 0x2019)))
+        assertFalse(owner.allows(active, settings, true, 2000, CameraOutputException("disk full")))
+    }
+
+    @Test fun foregroundAndBackgroundRecoveryRespectExplicitSettingsAndTheSecondFailureLimit() {
+        val active = CameraState(connected = true, make = CameraMake.SONY, sourceId = "camera", activeCameraId = body.id, tasks = listOf(task))
+        val owner = WifiRecoveryOwner("camera", body.id, 1000, true, false)
+        val settings = AppSettings().withCamera(body)
+        val lost = java.net.SocketTimeoutException()
+        assertFalse(owner.allows(active, settings, true, 60_999, lost))
+        assertTrue(owner.allows(active, settings, true, 61_000, lost))
+        assertFalse(owner.allows(active, settings, false, 61_000, lost))
+        assertTrue(owner.allows(active, settings.copy(keepSonyWifi = true), false, 61_000, lost))
+        assertFalse(owner.allows(active.copy(tasks = listOf(task.copy(cancelRequested = true))), settings.copy(keepSonyWifi = true),
+            false, 61_000, lost))
+        assertFalse(settings.keepWifiInBackground(CameraMake.NIKON, CameraMode.AP))
+        assertTrue(settings.keepWifiInBackground(CameraMake.NIKON, CameraMode.STA))
+    }
+
+    @Test fun onlyInterruptedManualContentsTransfersWaitForBatchConfirmation() {
+        val paused = task.awaitSource()
+        assertTrue(paused.confirmResume)
+        assertFalse(paused.resumeOnConnect)
+        assertFalse(paused.canClearHistory)
+        assertTrue(decodeCameraDownload(encodeCameraDownload(paused)).confirmResume)
+        assertTrue(task.copy(automatic = true).awaitSource().resumeOnConnect)
+        assertFalse(task.copy(photo = photo.copy(sonySelection = 4L)).awaitSource().confirmResume)
+    }
+
+    @Test fun sonySettingsArePerBodyAndIndependentFromNikon() {
+        val withSony = AppSettings(autoDownload = true, nikonAuto8Mp = true).withCamera(body)
+            .updateSonyImports(body.id) { it.copy(notifications = true, difference = true, phoneSize = DownloadVariant.ORIGINAL) }
+        val both = withSony.withCamera(body.copy(id = "second", controlAddress = "other"))
+        assertFalse(both.sonyTransferNotifications)
+        assertFalse(both.sonyDifferenceEnabled)
+        assertEquals(small, both.effectiveManualVariant)
+        val restored = decodeSettings(JSONObject(encodeSettings(both).toString())).copy(selectedCameraId = body.id)
+        assertTrue(restored.sonyDifferenceEnabled && restored.sonyTransferNotifications && restored.nikonAuto8Mp)
+        assertEquals(DownloadVariant.ORIGINAL, restored.effectiveManualVariant)
+        assertEquals(small, restored.sonyOptions.differenceSize)
+        assertTrue(restored.updateSonyImports(body.id) { it.copy(difference = false) }.sonyTransferNotifications)
+    }
+
+    @Test fun oldSelectionChoiceCannotSilentlyEnableAnotherBody() {
+        val old = mapOf("savedCameras" to encodeCameras(listOf(body)), "selectedCameraId" to body.id,
+            "autoDownload" to true, "autoKind" to "SONY_SELECTED")
+        val restored = migrateSettings(old)
+        assertTrue(restored.sonyTransferNotifications)
+        assertFalse(restored.sonyDifferenceEnabled)
+        assertFalse(restored.withCamera(SavedCamera("n", CameraMake.NIKON, "Z", "other")).automaticEnabled)
+        val raw = migrateSettings(old + ("autoKind" to "RAW"))
+        assertTrue(raw.sonyDifferenceEnabled)
+        assertEquals(setOf(MediaFormat.RAW), raw.sonyOptions.formats)
+        assertEquals(DownloadVariant.ORIGINAL, raw.sonyOptions.differenceSize)
+    }
+
+    @Test fun controlAndStandbyStateCrossTheProcessBoundaryWithoutLosingSelectionIdentity() {
+        val camera = BleCamera("one", "Synthetic", make = CameraMake.SONY, sonyBackgroundTransfer = true)
+        val ble = BleState(listOf(camera), authenticated = true, connectedAddress = camera.address, imageTransferRequested = true,
+            modelNumber = "Test", history = listOf("scan", "open"), systemPaired = true, locationRequested = true)
+        assertEquals(ble, decodeBle(JSONObject(encodeBle(ble).toString())))
+        val event = CameraState(sonyPtpReady = true, pairingTarget = camera, activeCameraId = body.id, manuallyDisconnected = false)
+        assertEquals(event, decodeStatus(JSONObject(encodeStatus(event).toString())))
+        val automatic = AutoDownloadState(true, "ready", 42L, false, "complete", true)
+        assertEquals(automatic, decodeAuto(JSONObject(encodeAuto(automatic).toString())))
+        val location = LocationSyncState(true, "ready", 4.5f, 37L)
+        assertEquals(location, decodeLocation(JSONObject(encodeLocation(location).toString())))
+        assertEquals(CameraConnection(), decodeConnection(JSONObject(encodeConnection(CameraConnection()).toString())))
+    }
+
+    @Test fun cameraProtocolPagesCommitAtomicallyAndRetainOnlySyncedBytesOnDisk() = runBlocking {
+        val writer = CameraStatusWriter()
+        val reader = CameraStatusReader()
+        val original = CameraState(connected = true, catalogBatchSize = null, sourceId = "camera", generation = 18,
+            tasks = List(136) { task.copy(id = "job-$it") }, catalogIds = (0..4800).map { "item-$it" }.toSet(),
+            catalogDates = listOf(SonyCaptureDay(1, 1000)), sonyBatch = 4, wifiMode = CameraMode.STA, sonyTransferReady = true)
+        suspend fun roundTrip(input: CameraState): Int {
+            val received = mutableListOf<CameraState>()
+            var changed = 0
+            writer.write(input) { value ->
+                val packet = JSONObject(value.toString())
+                changed += packet.optJSONArray("tasks")?.length() ?: 0
+                reader.apply(packet)?.let(received::add)
+            }
+            assertEquals(input, received.single())
+            return changed
+        }
+        assertEquals(136, roundTrip(original))
+        val progressed = original.copy(tasks = original.tasks.toMutableList().apply { this[3] = this[3].copy(received = 247) })
+        assertEquals(1, roundTrip(progressed))
+        assertEquals(0, roundTrip(CameraState()))
+        val restored = decodeCameraDownload(encodeCameraDownload(task))
+        assertEquals(128L, restored.received)
+        assertEquals(1, restored.photo.sonyVersion)
+        assertEquals("batch", restored.batchId)
+        assertThrows(CameraFileChanged::class.java) { validateCameraFile(photo, photo.copy(sonyVersion = 2), true) }
+        assertFalse(photo.matchesOffer(photo.copy(sonyVersion = 2)))
+        assertTrue(photo.matchesOffer(photo.copy(handle = 91)))
+        Unit
+    }
+
+    @Test fun pushCannotInterruptFilesInOnePhoneSelection() = runBlocking {
+        val gate = SonyTransferGate()
+        assertTrue(gate.tryPull(task.batchId))
+        val events = mutableListOf<String>()
+        val push = async(start = CoroutineStart.UNDISPATCHED) { gate.push { events.add("push") } }
+        repeat(3) {
+            assertTrue(gate.accepts(task.copy(id = it.toString())))
+            assertFalse(gate.accepts(task.copy(id = "four", batchId = "later")))
+            events.add("pull$it")
+            assertFalse(push.isCompleted)
+        }
+        gate.endPull(task.batchId)
+        push.await()
+        assertEquals(listOf("pull0", "pull1", "pull2", "push"), events)
+    }
+
+    @Test fun nikonStationCopiesAndOriginalExtensionAreSeparate() {
+        val option = AppSettings(autoDownload = true)
+        assertEquals(WifiImportPolicy(small, setOf(MediaFormat.JPEG, MediaFormat.HEIF)), option.nikonWifiPolicy(station = true))
+        assertNull(option.nikonWifiPolicy(station = false))
+        val legacy = setOf(0x9407, 0x9408, GET_LSS_IMAGE)
+        assertTrue(supportsNikonWmu(legacy))
+        assertFalse(supportsNikonWmu(legacy + 0x9521))
+        assertFalse(supportsNikonWmu(legacy - 0x9407))
+        assertEquals(WifiImportPolicy(small, setOf(MediaFormat.JPEG)), option.nikonWifiPolicy(false, legacyForeground = true))
+        val original = option.copy(autoKind = AutoDownloadKind.RAW, nikonHotspotImport = true)
+        assertEquals(WifiImportPolicy(DownloadVariant.ORIGINAL, setOf(MediaFormat.RAW)), original.nikonWifiPolicy(station = false))
+        assertNull(option.withCamera(body).nikonWifiPolicy(station = true))
+    }
+
+    @Test fun capabilitiesAndToneAreReadOnDemandAndCachedPerSession() {
+        val commands = mutableListOf<Int>()
+        val operations = setOf(0x944c, GET_LSS_IMAGE, GET_PARTIAL_SPECIFIC_THUMB, 0x943b)
+        val profile = NikonImageProfile("NIKON Z f", "1.00") { op, args ->
+            commands += op
+            if (op == 0x943b) byteArrayOf(2)
+            else ByteArray(32).apply { if (args[0].toInt() == GET_PARTIAL_SPECIFIC_THUMB) this[4] = 1 }
+        }
+        assertEquals(small, profile.choose(small, MediaFormat.JPEG, operations))
+        assertTrue(commands.isEmpty())
+        assertEquals(small, profile.choose(large, MediaFormat.RAW, operations))
+        repeat(2) { assertEquals(large, profile.choose(large, MediaFormat.JPEG, operations)) }
+        assertEquals(listOf(0x943b, 0x944c, 0x944c), commands)
+        assertFalse(profile.supportsEight(GET_LSS_IMAGE, operations))
+        assertEquals(small, nikonDeliveredSize(large, MediaFormat.RAW, MediaFormat.HEIF))
+        assertEquals(large, nikonDeliveredSize(large, MediaFormat.HEIF, MediaFormat.HEIF))
+        val old = NikonImageProfile("NIKON Z 9", "C 1.11") { _, _ -> error("Old firmware") }
+        assertEquals(small, old.choose(large, MediaFormat.JPEG, operations))
+        val current = NikonImageProfile("NIKON Z 9", "C 2.00") { _, _ -> error("No command feature") }
+        assertEquals(large, current.choose(large, MediaFormat.JPEG, setOf(GET_LSS_IMAGE)))
+    }
+}
