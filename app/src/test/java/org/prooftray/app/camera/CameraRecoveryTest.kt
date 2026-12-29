@@ -1,5 +1,6 @@
 package org.prooftray.app.camera
 
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -19,6 +20,22 @@ import org.prooftray.app.domain.PhotoAsset
 class CameraRecoveryTest {
     private val asset = PhotoAsset("p", "prooftray-remote://p", "one.NEF", MediaFormat.RAW, 100, cameraFileKey = "file")
     private val photo = RemotePhoto(asset, 51, 1, "camera", "20260314T090000", volume = "first")
+
+    @Test fun onlyANewPendingRowMayCreateItsBackingFile() {
+        var exists = false
+        fun stat(mode: String): Long {
+            if (mode == "rw") exists = true else if (!exists) throw FileNotFoundException("ENOENT")
+            return 0L
+        }
+        assertThrows(FileNotFoundException::class.java) { cameraOutputLength(false, true, ::stat) }
+        assertThrows(FileNotFoundException::class.java) { cameraOutputLength(false, false, ::stat) }
+        assertThrows(CameraOutputException::class.java) { cameraOutputLength(true, false, ::stat) }
+        assertFalse(exists)
+        assertEquals(0L, cameraOutputLength(true, true, ::stat))
+        assertTrue(exists)
+        assertThrows(CameraOutputException::class.java) { cameraOutputLength(true, true) { 42L } }
+        assertEquals(42L, cameraOutputLength(false, true) { mode -> assertEquals("r", mode); 42L })
+    }
 
     @Test fun aCrashAfterPublicationOnlyRepairsTheLedger() {
         val task = CameraDownload("job", photo, DownloadStatus.WAITING, received = 100, preparedBytes = 100)

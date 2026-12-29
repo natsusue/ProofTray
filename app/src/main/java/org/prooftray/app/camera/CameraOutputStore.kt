@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.MediaStore.MediaColumns
+import java.io.FileNotFoundException
 import java.io.IOException
 import org.prooftray.app.data.GalleryPublisher
 import org.prooftray.app.domain.DownloadVariant
@@ -16,7 +17,16 @@ import org.prooftray.app.domain.jpegRepresentationKey
 import org.prooftray.app.domain.photoMimeType
 import org.prooftray.app.domain.representationKey
 
-internal class CameraOutputException(message: String) : IOException(message)
+internal class CameraOutputException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+/** MediaStore may create the backing file only on its first writable open. Never create one while inspecting a journal entry. */
+internal fun cameraOutputLength(creating: Boolean, pending: Boolean, stat: (String) -> Long): Long {
+    if (creating && !pending) throw CameraOutputException("新建的相册文件已不在待写入状态")
+    val length = stat(if (creating) "rw" else "r")
+    if (length < 0) throw CameraOutputException("无法确认相册文件大小，已保留原文件")
+    if (creating && length != 0L) throw CameraOutputException("新建的相册文件已有内容，已停止写入")
+    return length
+}
 
 internal fun CameraDownload.outputAsset(): PhotoAsset {
     val source = photo.asset
@@ -57,11 +67,13 @@ internal class CameraOutputStore(context: Context, private val gallery: GalleryP
             put(MediaColumns.RELATIVE_PATH, GalleryPublisher.relativePath)
             put(MediaColumns.IS_PENDING, 1)
         }) ?: throw CameraOutputException("无法创建相册待写入文件")
-        return pending(task.copy(outputUri = uri.toString()), creating = true)
+        return inspect(task, uri)
     }
 
-    fun inspect(task: CameraDownload, creating: Boolean = false): CameraOutput {
-        val uri = Uri.parse(requireNotNull(task.outputUri))
+    fun inspect(task: CameraDownload): CameraOutput = inspect(task, inserted = null)
+
+    private fun inspect(task: CameraDownload, inserted: Uri?): CameraOutput {
+        val uri = inserted ?: Uri.parse(requireNotNull(task.outputUri))
         val collection = uri.buildUpon().path(uri.path?.substringBeforeLast('/')).build()
         if ((collection != GalleryPublisher.collection && collection != MediaStore.Images.Media.EXTERNAL_CONTENT_URI) ||
             uri.lastPathSegment?.toLongOrNull()?.let { it > 0 } != true) unverified()
@@ -72,17 +84,22 @@ internal class CameraOutputStore(context: Context, private val gallery: GalleryP
             val generation = if (Build.VERSION.SDK_INT >= 30) cursor.getLong(5) else 0L
             val stamp = "$added/$generation"
             if (task.outputStamp != null && task.outputStamp != stamp) unverified()
-            if (!creating && task.outputStamp == null && !matchesCameraOutputName(task.outputAsset().name, cursor.getString(3))) unverified()
+            if (inserted == null && task.outputStamp == null && !matchesCameraOutputName(task.outputAsset().name, cursor.getString(3))) unverified()
             val pending = when (cursor.getInt(0)) { 1 -> true; 0 -> false; else -> unverified() }
             CameraOutput(uri, stamp, pending, 0)
         } ?: unverified()
-        val length = resolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: unverified()
-        if (length < 0L) unverified()
+        val length = cameraOutputLength(inserted != null, row.pending) { mode -> open(uri, mode).use { it.statSize } }
         return row.copy(bytes = length)
     }
 
-    fun pending(task: CameraDownload, creating: Boolean = false): CameraOutput {
-        val output = inspect(task, creating)
+    private fun open(uri: Uri, mode: String): ParcelFileDescriptor = try {
+        resolver.openFileDescriptor(uri, mode) ?: unverified()
+    } catch (error: FileNotFoundException) {
+        throw CameraOutputException("无法打开手机相册中的导入文件，请检查存储状态后重试", error)
+    }
+
+    fun pending(task: CameraDownload): CameraOutput {
+        val output = inspect(task)
         if (!output.pending) throw CameraOutputException("相册已发布该文件，仅允许核对导入记录")
         return output
     }
@@ -90,7 +107,7 @@ internal class CameraOutputStore(context: Context, private val gallery: GalleryP
     fun openPending(task: CameraDownload): ParcelFileDescriptor {
         val row = pending(task)
         // Never use a truncating open mode. Check the row again after obtaining the descriptor.
-        val descriptor = resolver.openFileDescriptor(row.uri, "rw") ?: unverified()
+        val descriptor = open(row.uri, "rw")
         return try {
             if (pending(task).stamp != row.stamp) unverified()
             descriptor
@@ -100,8 +117,7 @@ internal class CameraOutputStore(context: Context, private val gallery: GalleryP
         }
     }
 
-    fun readPending(task: CameraDownload): ParcelFileDescriptor =
-        resolver.openFileDescriptor(pending(task).uri, "r") ?: unverified()
+    fun readPending(task: CameraDownload): ParcelFileDescriptor = open(pending(task).uri, "r")
 
     private fun condition(row: CameraOutput): Pair<String, Array<String>> {
         val where = "${MediaColumns.IS_PENDING} = 1 AND ${MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaColumns.DATE_ADDED} = ?"
