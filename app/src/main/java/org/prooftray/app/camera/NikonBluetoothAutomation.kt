@@ -70,7 +70,7 @@ internal class NikonBluetoothAutomation(
     )
     private data class BleControl(
         val ready: Boolean, val address: String, val wifiRequested: Boolean, val allowReconnect: Boolean = true,
-        val adapterEnabled: Boolean = true, val scanning: Boolean = false, val restart: Int = 0
+        val adapterEnabled: Boolean = true, val scanning: Boolean = false, val restart: Int = 0, val pairing: Boolean = false
     )
     private val bluetoothHandoff = MutableStateFlow<BleControl?>(null)
 
@@ -86,7 +86,7 @@ internal class NikonBluetoothAutomation(
             val control = combine(host.ble.state, bluetoothHandoff, standbyAllowed, standbyRestart) { current, handoff, allowed, restart ->
                 handoff?.copy(wifiRequested = current.wifiRequested, allowReconnect = allowed, adapterEnabled = current.adapterEnabled)
                     ?: BleControl(current.dataReady, current.connectedAddress, current.wifiRequested, allowed,
-                        current.adapterEnabled, current.scanning, if (current.dataReady) 0 else restart)
+                        current.adapterEnabled, current.scanning, if (current.dataReady) 0 else restart, current.pairingInProgress)
             }
                 .distinctUntilChanged()
             combine(policy, connection, control) { value, wifi, ble -> Triple(value, wifi, ble) }
@@ -101,10 +101,8 @@ internal class NikonBluetoothAutomation(
                             wifiHasPriority(control.wifiRequested, wifi.connecting, wifi.connected) -> report(false, "Wi-Fi 优先，蓝牙自动接收暂候")
                             control.scanning -> report(false, "正在搜索相机，自动接收暂候")
                             value.control.isBlank() || value.transfer.isBlank() -> report(false, "请先关联相机控制和传图设备")
-                            !control.ready || control.address != value.control -> {
-                                if (host.ble.state.value.pairingInProgress) report(false, "正在恢复相机控制连接")
-                                else watchBluetoothStandby()
-                            }
+                            control.pairing -> report(false, "正在恢复相机控制连接")
+                            !control.ready || control.address != value.control -> watchBluetoothStandby()
                             else -> watchBluetooth(value)
                         }
                     } catch (cancelled: CancellationException) { throw cancelled }
@@ -129,6 +127,10 @@ internal class NikonBluetoothAutomation(
     fun recheckStandby() {
         if (standbyAllowed.value && !state.value.watching && !state.value.checking && !state.value.transferring &&
             !host.ble.state.value.dataReady && !host.ble.state.value.pairingInProgress) standbyRestart.value++
+    }
+
+    fun standbyFailed(error: Exception) {
+        transferRetry.failed(SystemClock.elapsedRealtime(), error)
     }
 
     fun canReconnectAutomatically(): Boolean = settings.state.value.selectedCamera?.make == CameraMake.NIKON && standbyAllowed.value &&
@@ -384,7 +386,9 @@ internal class NikonBluetoothAutomation(
                     if (manual) lastImportedId = importedId else host.announceImports(1, importedId, automatic = true)
                     downloaded++
                 }
-                transferRetry.reset()
+                if (batch.changed && !connection.transferStopped && connection.live) continue
+                if (!manual && !connection.transferStopped) batch.busy?.let { throw it }
+                if (batch.complete) transferRetry.reset()
                 result = when {
                     connection.transferStopped -> "机身已停止发送，已接收 $downloaded 张"
                     !batch.complete -> "已接收 $downloaded 张，机身未处理的标记已保留"

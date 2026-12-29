@@ -102,11 +102,13 @@ internal abstract class PtpSession(protected val link: PtpLink, val make: Camera
         val recovered = if (recovering) recoveredFile(recorded, hasCheckpoint) else null
         val handle = recovered?.first ?: current.handle
         val info = recovered?.second ?: objectInfo(handle, verify = true, selection = current.sonySelection)
-        val observed = cameraPhoto(info, handle, session) { current.asset.previewUri } ?: throw CameraFileChanged("原文件已不在机身目录中")
+        val observed = cameraPhoto(info, handle, session.sourceId, session.cameraName, recorded) { current.asset.previewUri }
+            ?: throw CameraFileChanged("原文件已不在机身目录中")
         val verified = observed.copy(sonySelection = current.sonySelection, volume = volumeLabel(observed.storage))
         if (revision != link.catalogRevision) throw CameraFileChanged("复核时机身存储卡已变化")
         validateCameraFile(recorded, verified, recovering)
-        return current.copy(handle = handle, volume = verified.volume, sonyVersion = verified.sonyVersion)
+        val source = if (current.asset.cameraFileKey == verified.asset.cameraFileKey) current else recorded
+        return source.copy(handle = handle, volume = verified.volume, sonyVersion = verified.sonyVersion)
     }
 
     open val chunkSize: Int get() = 1024 * 1024

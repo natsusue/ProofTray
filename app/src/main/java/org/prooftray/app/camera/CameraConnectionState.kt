@@ -7,8 +7,8 @@ internal fun CameraState.matchesSelection(target: SavedCamera?): Boolean {
     if (!connected) return true
     if (activeCameraId != null) return target != null && target.id == activeCameraId && target.make == make
     if (target == null) return true
-    if (make == CameraMake.SONY && !bluetoothAssisted && target.wifiSourceId.isBlank()) return false
-    return target.make == make && (target.wifiSourceId.isBlank() || target.wifiSourceId == sourceId)
+    // A manual address and the brand alone cannot authorize automatic imports or location updates.
+    return target.make == make && target.wifiSourceId.isNotBlank() && target.wifiSourceId == sourceId
 }
 
 internal data class BrowseProgress(

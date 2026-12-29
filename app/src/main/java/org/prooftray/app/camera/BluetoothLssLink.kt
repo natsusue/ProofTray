@@ -67,6 +67,7 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
     @Volatile var transferStopped = false
         private set
     @Volatile private var inBatch = false
+    @Volatile private var listRequested = false
     private var automaticOpen = false
     private val wifiKey = AtomicReference<ByteArray?>(null)
     private val triggers = Channel<Boolean>(Channel.CONFLATED)
@@ -199,7 +200,7 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         when (event.instruction) {
             NikonInstruction.START_TRANSFER -> {
                 transferStopped = false
-                if (!inBatch) triggers.trySend(true)
+                if (!inBatch || listRequested) triggers.trySend(true)
             }
             NikonInstruction.END_TRANSFER -> {
                 transferStopped = true
@@ -216,7 +217,10 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         }
         profile.newBatch()
         transferStopped = false
+        listRequested = false
         inBatch = true
+        // An earlier START is covered by the list we are about to request.
+        triggers.tryReceive()
         if (!automaticOpen) {
             command(0x9520, longArrayOf(0x11))
             automaticOpen = true
@@ -263,7 +267,12 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         return JSONObject(NativePtp.info(data, false))
     }
 
-    fun pendingImages(): BluetoothTransferSelection = bluetoothTransferSelection(command(0x9521, longArrayOf(0)))
+    fun pendingImages(): BluetoothTransferSelection {
+        listRequested = true
+        return bluetoothTransferSelection(command(0x9521, longArrayOf(0)))
+    }
+
+    fun takeListChange(): Boolean = triggers.tryReceive().getOrNull() == true
 
     fun imageSize(photo: RemotePhoto, requested: DownloadVariant) = profile.choose(requested, photo.asset.format, operations)
 

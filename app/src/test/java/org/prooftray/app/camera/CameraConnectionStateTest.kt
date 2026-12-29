@@ -19,6 +19,16 @@ class CameraConnectionStateTest {
         assertFalse(active.copy(activeCameraId = "other").matchesSelection(target))
     }
 
+    @Test fun aManualConnectionNeedsAPositiveCameraMatchBeforeAutomaticWork() {
+        for (make in listOf(CameraMake.NIKON, CameraMake.SONY)) {
+            val target = SavedCamera("selected", make, "camera", "ble", serial = "1234")
+            val active = CameraState(connected = true, make = make, sourceId = "camera:5678")
+            assertFalse(active.matchesSelection(target))
+            assertFalse(active.copy(bluetoothAssisted = true).matchesSelection(target))
+            assertTrue(active.copy(activeCameraId = target.id, sourceId = "camera:1234").matchesSelection(target))
+        }
+    }
+
     @Test fun catalogBusyDoesNotDisableReconnect() {
         assertTrue(CameraState(connected = false, busy = true).canConnect)
         assertTrue(CameraState(connected = true, busy = true).canConnect)

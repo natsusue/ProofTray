@@ -43,7 +43,7 @@ internal class BluetoothPairingCoordinator(
 
     @Synchronized
     fun connect(camera: BleCamera, known: SavedCamera?, rediscover: Boolean = false, initializePairing: Boolean = true,
-        confirmRepair: (suspend (CameraPrompt, String) -> Unit)? = null): Deferred<Unit> {
+        confirmRepair: (suspend (CameraPrompt, String) -> Unit)? = null, onFailure: (Exception) -> Unit = {}): Deferred<Unit> {
         val previous = job
         previous?.cancel()
         val token = ++generation
@@ -150,6 +150,8 @@ internal class BluetoothPairingCoordinator(
                 val prefix = if (pairedAddress.isBlank()) "配对未完成" else "系统已配对，控制连接未完成"
                 synchronized(this@BluetoothPairingCoordinator) {
                     if (generation == token) {
+                        // Record a failed automatic reconnect before the pairing flag wakes the standby collector.
+                        onFailure(error)
                         ble.disconnect()
                         val reason = if (error is TimeoutCancellationException) "等待机身或系统配对确认超时" else error.message
                         ble.pairingStatus("$prefix：${reason ?: "请重新尝试"}", false, pairedAddress.isNotBlank(), pairedAddress)

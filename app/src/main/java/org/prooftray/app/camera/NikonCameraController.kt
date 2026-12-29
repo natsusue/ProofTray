@@ -80,7 +80,7 @@ internal class NikonCameraController(
                 "系统配对已移除，请在前台重新配对相机"
             }
             CameraService.start(context)
-            bluetoothPairing.connect(camera, target, initializePairing = false)
+            bluetoothPairing.connect(camera, target, initializePairing = false, onFailure = nikonImports::standbyFailed)
         }
         job.join()
     }
@@ -238,7 +238,8 @@ internal class NikonCameraController(
         attempt.resetBrowser()
         attempt.locked {
             val routeId = host.network.routeId(route.binding)
-            val identity = attempt.verifyCamera(plan.cameraId, plan.serial, registration = plan.station?.registration == true)
+            val identity = attempt.verifyCamera(plan.cameraId, plan.serial, registration = plan.station?.registration == true,
+                matchBySerial = true)
             lease = WifiLease(route, plan, identity, routeId)
             connected(attempt, identity, config.mode)
         }
@@ -249,7 +250,7 @@ internal class NikonCameraController(
         configure(attempt, ptp, protocol)
         return IdentifiedCamera(protocol) {
             val routeId = host.network.routeId(route.binding)
-            val identity = attempt.verifyCamera(null, null)
+            val identity = attempt.verifyCamera(null, null, matchBySerial = true)
             attempt.adopt(CameraMake.NIKON, { failed(attempt, it) }) {
                 lease = null
                 manualRegistration = null

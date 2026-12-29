@@ -19,7 +19,7 @@ internal class BluetoothRetryBudget {
     @Synchronized fun block(reason: String) { current = current.copy(blockedReason = reason) }
     @Synchronized fun failed(now: Long, error: Throwable): State {
         val busy = error is PtpResponseException && error.receivedBytes == 0L && error.response in setOf(0x2013, 0x2019, 0xa20c)
-        val retryable = busy || error is BluetoothLinkFailure || retryableBleFailure(error)
+        val retryable = busy || error is BluetoothLinkFailure || retryableBleFailure(error) || (error is CameraScanFailed && error.code != 4)
         current = if (retryable) State(current.failures + 1, now + 1000)
             else current.copy(blockedReason = error.message ?: "蓝牙传输未完成，请检查机身后手动重试")
         return current

@@ -28,7 +28,7 @@ internal fun cameraSerialMatches(first: String?, second: String?): Boolean {
 }
 
 internal fun cameraPhoto(info: JSONObject, handle: Long, session: CameraBrowseSession, preview: (String) -> String?): RemotePhoto? =
-    cameraPhoto(info, handle, session.sourceId, session.cameraName, preview)
+    cameraPhoto(info, handle, session.sourceId, session.cameraName, preview = preview)
 
 internal fun cameraObjectId(info: JSONObject, sourceId: String): String {
     val storage = info.getLong("storage")
@@ -40,7 +40,7 @@ internal fun cameraObjectId(info: JSONObject, sourceId: String): String {
 }
 
 internal fun cameraPhoto(
-    info: JSONObject, handle: Long, sourceId: String, cameraName: String, preview: (String) -> String? = { null }
+    info: JSONObject, handle: Long, sourceId: String, cameraName: String, recorded: RemotePhoto? = null, preview: (String) -> String? = { null }
 ): RemotePhoto? {
     val name = info.getString("name")
     val format = photoMediaFormat(name)
@@ -57,7 +57,11 @@ internal fun cameraPhoto(
     // Selection timestamps describe the list. They are never exposure times or persistent file identifiers.
     val selectionKey = contentKey?.takeIf { sonyMedia.startsWith("selection:") }
     val id = selectionKey ?: cameraObjectId(info, sourceId)
-    val time = if (info.has("sonyTime")) info.getLong("sonyTime") else runCatching {
+    // A standard PTP capture time has no time zone. Keep the interpretation used when this exact file was queued.
+    val recordedTime = recorded?.takeIf {
+        sonyMedia.isEmpty() && captured.isNotBlank() && it.captured == captured && it.cameraIdentity == sourceId && it.asset.id == id
+    }?.asset?.capturedAtMillis
+    val time = if (info.has("sonyTime")) info.getLong("sonyTime") else recordedTime ?: runCatching {
         LocalDateTime.parse(captured.take(15), DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss"))
             .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
     }.getOrNull()

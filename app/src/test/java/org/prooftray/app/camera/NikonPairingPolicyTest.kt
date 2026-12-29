@@ -13,6 +13,12 @@ class NikonPairingPolicyTest {
     }
 
     @Test fun retriesDistinguishLinkLossFromAnAttributeDenial() {
+        val opening = BleTransportException(0x16, step = NikonGattStep.LINK)
+        assertTrue(retryableNikonOpening(opening))
+        assertFalse(retryableBleFailure(opening))
+        assertFalse(retryableNikonOpening(BleTransportException("not started", retryable = false)))
+        assertFalse(retryableNikonOpening(BleTransportException(5, step = NikonGattStep.AUTHENTICATION)))
+        assertFalse(retryableNikonOpening(kotlinx.coroutines.CancellationException("cancelled")))
         assertTrue(NikonGattStep.LINK.retry(8))
         assertFalse(NikonGattStep.AUTHENTICATION.retry(8))
         assertTrue(NikonGattStep.DISCOVERY.retry(2))

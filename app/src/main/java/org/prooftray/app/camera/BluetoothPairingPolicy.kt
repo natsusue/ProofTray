@@ -33,6 +33,14 @@ internal class BleTransportException(
 internal fun retryableBleFailure(error: Throwable): Boolean =
     (error is BleTransportException && error.retryable) || error is TimeoutCancellationException
 
+/** During connection, the Nikon library reports a platform link loss as DISCONNECT regardless of the controller code. */
+internal fun retryableNikonOpening(error: Throwable): Boolean {
+    if (error is BleTransportException && (error.step == NikonGattStep.LINK || error.step == NikonGattStep.DISCOVERY)) {
+        return error.status?.let { it >= 0 } ?: error.retryable
+    }
+    return retryableBleFailure(error)
+}
+
 internal fun initializeCameraPairing(explicitRequest: Boolean, systemBondExists: Boolean): Boolean = explicitRequest || !systemBondExists
 
 internal fun cameraBluetoothName(name: String?): String = name.orEmpty().substringBefore('\u0000').trim()

@@ -27,7 +27,7 @@ internal suspend fun NikonBle.connectControl(
         try { wakeSleepingCamera(current) }
         catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            if (!retryableBleFailure(error)) throw error
+            if (!retryableNikonOpening(error)) throw error
         }
         progress("正在重新发现已唤醒的相机")
         rescan()
@@ -45,7 +45,7 @@ internal suspend fun NikonBle.connectControl(
             return result
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            if (attempt == 4 || !retryableBleFailure(error)) throw error
+            if (attempt == 4 || !retryableNikonOpening(error)) throw error
             progress("控制连接中断，正在重试（${attempt + 2}/5）")
             rescan()
         }

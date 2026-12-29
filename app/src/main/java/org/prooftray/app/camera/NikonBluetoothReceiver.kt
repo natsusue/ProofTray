@@ -12,7 +12,8 @@ internal class NikonBluetoothReceiver(
     private val host: NikonTransferHost, private val link: BluetoothLssLink, private val address: String, private val source: String,
     private val model: String, private val history: MutableSet<String>, private val retry: Boolean
 ) {
-    data class Batch(val complete: Boolean, val empty: Boolean)
+    data class Batch(val complete: Boolean, val empty: Boolean, val changed: Boolean, val busy: PtpResponseException?)
+    private var recheckedWithoutProgress = false
 
     init {
         // Honor a delivered fallback in this request without claiming an 8MP file exists in the photo library.
@@ -28,6 +29,8 @@ internal class NikonBluetoothReceiver(
         link.startAutomatic()
         val selection = link.pendingImages()
         val marked = selection.handles.toSet()
+        var busy: PtpResponseException? = null
+        var received = false
         var complete = !selection.hasUnsupportedEntries && selection.movies == 0
         val waiting = host.camera.value.tasks.filter {
             it.channel == DownloadChannel.BLUETOOTH && it.status == DownloadStatus.WAITING && it.photo.cameraIdentity == source &&
@@ -39,10 +42,11 @@ internal class NikonBluetoothReceiver(
             if (link.transferStopped) { complete = false; break }
             if (host.camera.value.paused) throw NikonTransferPaused()
             try {
-                val photo = cameraPhoto(link.objectInfo(handle), handle, source, model)
+                val queued = waiting[handle]
+                val photo = cameraPhoto(link.objectInfo(handle), handle, source, model, queued?.photo)
                 if (photo == null || photo.asset.sizeBytes == 0L) { complete = false; continue }
-                val task = waiting[handle]
-                if (handle !in marked && task != null) validateCameraFile(task.photo, photo, recovering = true)
+                if (handle !in marked && queued != null) validateCameraFile(queued.photo, photo, recovering = true)
+                val task = queued?.takeIf { it.photo.asset.id == photo.asset.id }
                 val requested = if (handle in marked && !retry) preferred else task?.requestedVariant ?: preferred
                 val variant = link.imageSize(photo, requested)
                 val key = jpegRepresentationKey(photo.asset, variant)
@@ -53,19 +57,30 @@ internal class NikonBluetoothReceiver(
                     host.ble.receiveImage(address) { partial -> link.receiveImage(photo, partial, variant) }
                 }
                 history += key
+                received = true
                 saved(imported)
             } catch (_: CameraFileChanged) {
                 complete = false
             } catch (_: UnsupportedCameraImage) {
                 complete = false
             } catch (error: PtpResponseException) {
-                if (error.receivedBytes > 0 || error.response !in setOf(0x2006, 0x2009, 0x200a, 0x2010, 0x2019, 0xa20c, 0xa20d)) throw error
+                if (error.receivedBytes > 0) throw error
+                when (error.response) {
+                    0x2013, 0x2019, 0xa20c -> busy = error
+                    0x2006, 0x2009, 0x200a, 0x2010, 0xa20d -> Unit
+                    else -> throw error
+                }
                 complete = false
             }
         }
-        if (complete || link.transferStopped) link.finishAutomatic()
-        host.ble.acknowledgeTransferRequest()
-        return Batch(complete, handles.isEmpty())
+        // Do not acknowledge a stale snapshot. A repeated START with no new files gets only one extra scan.
+        val changed = !link.transferStopped && link.takeListChange() && (received || !recheckedWithoutProgress)
+        recheckedWithoutProgress = changed && !received
+        if (!changed) {
+            if (complete || link.transferStopped) link.finishAutomatic()
+            host.ble.acknowledgeTransferRequest()
+        }
+        return Batch(complete, handles.isEmpty(), changed, busy)
     }
 
     private fun blocked(key: String) = host.camera.value.tasks.any {
