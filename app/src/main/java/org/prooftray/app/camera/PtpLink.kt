@@ -37,6 +37,7 @@ internal class PtpLink(
     @Volatile private var eventPipe: PtpPipe? = null
     @Volatile private var retiringEvents: PtpPipe? = null
     private var eventConnection: Long? = null
+    private var replacingEvents = false
     private var transaction = 0L
     private var initiatorMake = CameraMake.OTHER
     private lateinit var command: PtpPipe
@@ -191,11 +192,13 @@ internal class PtpLink(
         }
     }
 
-    /** A failed observer can be replaced without affecting the command pipe. The connection number is consumed once. */
+    /** The connection number belongs to the command session. Only one replacement may be in flight. */
     fun replaceEvents(stillWanted: () -> Boolean, rearm: () -> Boolean): Boolean {
         val connection = synchronized(closed) {
-            if (!connected || !stillWanted()) return false
-            eventConnection?.also { eventConnection = null } ?: return false
+            if (!connected || eventPipe != null || replacingEvents || !stillWanted()) return false
+            val number = eventConnection ?: return false
+            replacingEvents = true
+            number
         }
         var candidate: PtpPipe? = null
         try {
@@ -208,12 +211,15 @@ internal class PtpLink(
             if (type != 4 || body.isNotEmpty()) return false
             events.setReadTimeoutMillis(0)
             synchronized(closed) {
-                if (!connected || !stillWanted() || !rearm()) return false
+                if (!connected || eventConnection != connection || eventPipe != null || !stillWanted() || !rearm()) return false
                 listenToEvents(events)
                 candidate = null
             }
             return true
-        } finally { candidate?.let { runCatching { it.close() } } }
+        } finally {
+            candidate?.let { runCatching { it.close() } }
+            synchronized(closed) { replacingEvents = false }
+        }
     }
 
     fun storageChanged() {
@@ -317,8 +323,7 @@ internal class PtpLink(
                 throw PtpResponseException(operation, code, exchange.received)
             }
             exchange.requireComplete(receive)
-            onResponse?.invoke(reply.parameters())
-            return exchange.received
+            if (exchange.deliveryFailure == null) onResponse?.invoke(reply.parameters())
         } catch (error: PtpResponseException) {
             throw error
         } catch (cancelled: CancellationException) {
@@ -338,6 +343,9 @@ internal class PtpLink(
             deadline?.exit()
             session.commandComplete()
         }
+        // The peer's response was consumed and validated. This error belongs only to the local file.
+        exchange.deliveryFailure?.let { throw it }
+        return exchange.received
     }
 
     override fun close() = closeWithCause(null)

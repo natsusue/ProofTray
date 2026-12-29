@@ -6,6 +6,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlinx.coroutines.CancellationException
 
 private const val CONTROL_LIMIT = 1024 * 1024L
 
@@ -47,6 +48,8 @@ internal class PtpExchange(
     private var ended = false
     private var lastType = -1
     var received = 0L
+        private set
+    var deliveryFailure: Exception? = null
         private set
 
     fun describe() = "tid=$id stage=$lastType bytes=$received/$declared end=$ended"
@@ -121,10 +124,20 @@ internal class PtpExchange(
         while (remaining > 0) {
             val count = minOf(remaining, buffer.size.toLong()).toInt()
             input.readFully(buffer, 0, count)
-            sink.write(buffer, 0, count)
             received += count
             remaining -= count
-            progress(received)
+            // Finish consuming this bounded transaction so a local write error cannot desynchronize the next command.
+            if (deliveryFailure != null) continue
+            try {
+                sink.write(buffer, 0, count)
+                progress(received)
+            } catch (cancelled: CancellationException) {
+                deliveryFailure = cancelled
+            } catch (error: IOException) {
+                val reason = if (error.message.orEmpty().contains("ENOSPC")) "手机空间不足，请腾出空间后重试"
+                    else "写入手机相册失败，请检查存储状态后重试"
+                deliveryFailure = CameraOutputException(reason, error)
+            }
         }
     }
 }

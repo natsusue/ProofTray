@@ -77,8 +77,12 @@ class PtpLoopbackTest {
                 peer.event(0x4002, 88)
                 withTimeout(3000) { session.awaitCatalogChange(sequence, null) }
                 assertEquals(setOf(88L), session.catalogInbox.drain().added)
+                peer.loseEvents()
+                withTimeout(3000) { while (!session.protocol.catalogDegraded) delay(10) }
+                assertFalse(session.protocol.restoreEvents { false })
+                assertTrue(session.protocol.restoreEvents { true })
                 assertEquals(1, peer.commands.count { it == 0x1002 })
-                assertEquals(2, peer.eventConnections.get())
+                assertEquals(3, peer.eventConnections.get())
                 session.finishImportSession()
             }
             peer.checkServer()

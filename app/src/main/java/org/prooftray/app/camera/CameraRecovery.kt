@@ -22,6 +22,13 @@ internal fun CameraDownload.awaitSource(): CameraDownload {
         confirmResume = confirm, message = reason)
 }
 
+/** Keep only the last durable byte count. A retry must reconcile any output before writing again. */
+internal fun CameraDownload.afterJournalFailure(cancelled: Boolean): CameraDownload = copy(
+    status = if (cancelled) DownloadStatus.CANCELLED else DownloadStatus.WAITING,
+    received = syncedBytes, cancelRequested = cancelled, resumeOnConnect = false, protectedOutput = outputUri != null,
+    message = "未能保存导入进度，请检查手机剩余空间后重试"
+)
+
 internal fun validateCameraFile(recorded: RemotePhoto, current: RemotePhoto, recovering: Boolean) {
     val before = recorded.asset
     val after = current.asset

@@ -56,6 +56,8 @@ internal class CameraObjectReceiver(
         val link = session.link
         val attempts = mutableMapOf<Long, CatalogRetry>()
         val degraded = CatalogRetry()
+        val reconnect = CatalogRetry()
+        var lastRefresh = link.userRefresh
         val busy = CatalogRetry()
         var observed = link.catalogSequence
         var revision = link.catalogRevision
@@ -67,7 +69,11 @@ internal class CameraObjectReceiver(
         while (link.connected) {
             currentCoroutineContext().ensureActive()
             var fallback = false
-            if (!link.protocol.catalogDegraded) degraded.reset()
+            if (!link.protocol.catalogDegraded || link.userRefresh != lastRefresh) {
+                degraded.reset()
+                reconnect.reset()
+                lastRefresh = link.userRefresh
+            }
             if (!initial && (retryFile != null || !tracker.hasPending) && observed == link.catalogSequence) {
                 val timeout = when {
                     retryFile != null -> retryFile
@@ -84,9 +90,18 @@ internal class CameraObjectReceiver(
                     report(true, "正在恢复机身事件通道")
                     if (link.protocol.restoreEvents { caller.isActive && idle(host.camera.value) && host.wifiSession()?.link === link }) {
                         degraded.reset()
+                        reconnect.reset()
                         continue
                     }
-                    if (link.protocol.catalogDegraded) report(false, "机身事件通道不可用，可继续手动导入，请刷新目录或重新连接")
+                    if (link.protocol.catalogDegraded) {
+                        val wait = reconnect.next()
+                        if (wait != null) {
+                            report(true, "机身事件通道暂不可用，空闲时重新连接")
+                            link.awaitCatalogChange(observed, wait)
+                            continue
+                        }
+                        report(false, "机身事件通道不可用，可继续手动导入，请刷新目录或重新连接")
+                    }
                 }
                 link.awaitCatalogChange(observed, timeout)
                 fallback = retryFile == null && observed == link.catalogSequence

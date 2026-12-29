@@ -42,7 +42,7 @@ class CameraService : Service() {
         scope.launch {
             controller.state.map { camera ->
                 (camera.connected && camera.busy && !camera.connecting) ||
-                    (!camera.transmissionPaused && !camera.paused && camera.tasks.any { it.status == DownloadStatus.RUNNING })
+                    (!camera.transmissionPaused && camera.tasks.any { it.status == DownloadStatus.RUNNING })
             }.distinctUntilChanged().collectLatest { needsWake ->
                 if (!needsWake) return@collectLatest
                 val lock = wakeLock ?: return@collectLatest

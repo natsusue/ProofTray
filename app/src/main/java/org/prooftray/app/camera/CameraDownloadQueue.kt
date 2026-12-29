@@ -643,7 +643,20 @@ internal class CameraDownloadQueue(
     }
 
     private fun replaceTask(tasks: List<CameraDownload>, updated: CameraDownload) {
-        saveTasks(tasks.map { if (it.id == updated.id) updated else it })
+        try {
+            saveTasks(tasks.map { if (it.id == updated.id) updated else it })
+        } catch (error: Exception) {
+            // A failed checkpoint can also prevent saving the interruption. The writer is no longer running.
+            val previous = tasks.firstOrNull { it.id == updated.id }
+            if (previous?.status == DownloadStatus.RUNNING && updated.status != DownloadStatus.RUNNING) {
+                val stopped = previous.afterJournalFailure(updated.cancelRequested || updated.id in cancelled)
+                attempted.remove(updated.id)
+                state.update { camera ->
+                    camera.copy(paused = true, tasks = camera.tasks.map { if (it.id == stopped.id) stopped else it })
+                }
+            }
+            throw error
+        }
         if (!updated.pending) attempted.remove(updated.id)
     }
 

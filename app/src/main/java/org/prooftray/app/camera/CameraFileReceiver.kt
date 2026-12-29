@@ -59,7 +59,7 @@ internal class CameraFileReceiver(private val outputs: CameraOutputStore, privat
         if (stream.channel.size() > offset) stream.channel.truncate(offset)
         if (offset != 0L) stream.channel.position(offset)
         if (!partial) {
-            progress.checkpoint(0, "相机不支持分段读取；中断后会重传此文件")
+            progress.checkpoint(0, "相机不支持分段读取，暂停将在本张传完后生效，中断后需重传本张")
             var lastProgress = 0L
             requests.withLock {
                 check(active() === transferSession) { "相机会话已更换" }
