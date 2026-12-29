@@ -22,7 +22,7 @@ internal class CameraFileReceiver(private val outputs: CameraOutputStore, privat
     suspend fun confirmCheckpoint(task: CameraDownload, link: PtpLink, checkCancelled: () -> Unit) {
         val photo = task.photo
         if (!link.supportsPartial(photo.asset.sizeBytes)) return
-        if (link.protocol.hasMediaIdentity && (photo.sonySelection == null || photo.asset.cameraContentKey != null)) return
+        if (link.protocol.hasMediaIdentity && (photo.selectionStamp == null || photo.asset.cameraContentKey != null)) return
         // Legacy Sony 9211 always requests a 3 MiB block. Its receive limit must allow the entire reply.
         val legacySony = link.make == CameraMake.SONY && !link.protocol.hasMediaIdentity
         val count = minOf(if (legacySony) link.chunkSize.toLong() else 32768L, task.syncedBytes).toInt()

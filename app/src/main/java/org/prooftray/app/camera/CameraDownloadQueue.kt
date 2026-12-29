@@ -153,16 +153,16 @@ internal class CameraDownloadQueue(
             (owner == null || it.batchId == owner.task.batchId) &&
                 it.channel == DownloadChannel.WIFI && it.photo.cameraIdentity == session.sourceId && it.id !in cancelled &&
                 !it.cancelRequested && !it.protectedOutput && !it.confirmResume && it.preparedBytes == 0L &&
-                (gate?.accepts(it) ?: (it.photo.sonySelection == null)) &&
+                (gate?.accepts(it) ?: (it.photo.selectionStamp == null)) &&
                 previous?.delayed != true &&
                 (it.status == DownloadStatus.QUEUED || (it.status == DownloadStatus.WAITING && it.resumeOnConnect &&
-                    it.photo.sonySelection == null && previous == null))
+                    it.photo.selectionStamp == null && previous == null))
         } ?: return@withTasks null
-        val pull = task.photo.sonySelection == null && gate != null
+        val pull = task.photo.selectionStamp == null && gate != null
         if (pull && owner == null && gate?.tryPull(task.batchId) != true) return@withTasks null
         try {
             val recovery = task.status == DownloadStatus.WAITING || task.syncedBytes != 0L ||
-                (task.photo.sonySelection == null && source.photo(task.photo.asset.id) == null)
+                (task.photo.selectionStamp == null && source.photo(task.photo.asset.id) == null)
             val active = task.copy(status = DownloadStatus.RUNNING, resumeOnConnect = false,
                 message = if (recovery) "正在复核相机、存储卡和断点" else "正在确认相机文件")
             replaceTask(tasks, active)
@@ -220,8 +220,8 @@ internal class CameraDownloadQueue(
                 if (!camera.connected || camera.connecting || camera.generation != automaticSession.generation ||
                     !source.isLive(automaticSession.link) || camera.sourceId != automaticSession.sourceId ||
                     photos.any { it.cameraIdentity != camera.sourceId }) throw CancellationException("自动导入所属会话已结束")
-                photos.filter { it.sonySelection == null }.forEach(source::remember)
-            } else check(photos.all { it.sonySelection == null && source.photo(it.asset.id)?.cameraIdentity == it.cameraIdentity }) {
+                photos.filter { it.selectionStamp == null }.forEach(source::remember)
+            } else check(photos.all { it.selectionStamp == null && source.photo(it.asset.id)?.cameraIdentity == it.cameraIdentity }) {
                 "选片列表已更新，请刷新目录后重新选择照片"
             }
             val sony = automaticSession?.link?.make == CameraMake.SONY
@@ -243,7 +243,7 @@ internal class CameraDownloadQueue(
             val fresh = photos.filter { open.add(identity(it, variant)) }
                 .map { CameraDownload(UUID.randomUUID().toString(), it, variant = variant, automatic = automaticSession != null, batchId = batchId) }
             if (fresh.isNotEmpty() || resumed != tasks) saveTasks(resumed + fresh)
-            val offered = photos.singleOrNull()?.takeIf { it.sonySelection != null }
+            val offered = photos.singleOrNull()?.takeIf { it.selectionStamp != null }
             Enqueued(fresh, offered?.let { fresh.singleOrNull() ?: existing[identity(it, variant)] })
         }
         try {
@@ -368,7 +368,7 @@ internal class CameraDownloadQueue(
                 }
                 cancelled -= id
                 attempted.remove(id)
-                val selection = checked.photo.sonySelection != null
+                val selection = checked.photo.selectionStamp != null
                 val retry = checked.copy(status = DownloadStatus.WAITING, cancelRequested = false, confirmResume = false,
                     resumeOnConnect = !selection, message = if (selection) "请在机身重新发送本批选片" else "等待重新确认相机文件")
                 replaceTask(tasks, retry)
@@ -529,19 +529,19 @@ internal class CameraDownloadQueue(
         val link = work.session.link
         try {
             checkNotCancelled(task.id)
-            val current = if (task.photo.sonySelection != null) task.photo else source.photo(task.photo.asset.id) ?: task.photo
+            val current = if (task.photo.selectionStamp != null) task.photo else source.photo(task.photo.asset.id) ?: task.photo
             check(current.cameraIdentity == source.identity && task.photo.cameraIdentity == source.identity) { "已连接的相机与任务不一致" }
             val photo = request(link) { session ->
                 session.confirmDownload(current, task.photo, work.session, work.recovering, hasCheckpoint = task.syncedBytes > 0)
             }
             checkNotCancelled(task.id)
             check(source.isLive(link)) { "相机连接已更换" }
-            if (photo.sonySelection == null) source.remember(photo)
+            if (photo.selectionStamp == null) source.remember(photo)
             val verified = task.copy(photo = photo)
             if (task.variant != DownloadVariant.ORIGINAL) {
                 updateTask(task.id) { it.copy(message = "正在通过 Wi-Fi 获取机内便携副本") }
                 val variant = link.portableSize(photo, task.variant, task.batchId)
-                val bytes = link.portableImage(photo.handle, photo.sonySelection, variant == DownloadVariant.CAMERA_JPEG_8MP) {
+                val bytes = link.portableImage(photo.handle, photo.selectionStamp, variant == DownloadVariant.CAMERA_JPEG_8MP) {
                     checkNotCancelled(task.id)
                     check(source.isLive(link)) { "机身传图会话已变化" }
                 }
@@ -585,13 +585,13 @@ internal class CameraDownloadQueue(
         try {
             updateTask(id) { it.copy(message = "已暂停，保留断点") }
             fun released(camera: CameraState) = !camera.paused || !camera.connected || id in cancelled || !source.isLive(link)
-            if (photo.sonySelection == null) state.first(::released)
+            if (photo.selectionStamp == null) state.first(::released)
             else {
                 val selection = link.sony.selectionSession()
                 val signal = selection.current
-                selection.checkSelected(photo.handle, photo.sonySelection)
+                selection.checkSelected(photo.handle, photo.selectionStamp)
                 combine(state, selection.events) { camera, event -> released(camera) || event != signal }.first { it }
-                selection.checkSelected(photo.handle, photo.sonySelection)
+                selection.checkSelected(photo.handle, photo.selectionStamp)
             }
         }
         finally { state.update { it.copy(transmissionPaused = false) } }
@@ -609,13 +609,13 @@ internal class CameraDownloadQueue(
             if (current.status == DownloadStatus.COMPLETED) return@withTasks current
             if (id in cancelled || current.cancelRequested) return@withTasks cancelConfirmed(tasks, current)
             if (current.protectedOutput) return@withTasks current
-            val selection = current.photo.sonySelection != null
+            val selection = current.photo.selectionStamp != null
             val reason = if (selection && recoverable) "选片发送中断，请在机身重新发送" else error.message ?: "传输中断"
             val waiting = if (lost) current.awaitSource() else current.copy(status = DownloadStatus.WAITING, received = current.syncedBytes,
                 message = reason, resumeOnConnect = recoverable && !selection && !current.protectedOutput)
             val checked = publication.reconcile(waiting)
             val next = if (retry != null && checked.status == DownloadStatus.WAITING && !checked.protectedOutput &&
-                checked.preparedBytes == 0L && (current.photo.sonySelection == null || retry.link.sony.transferGate.accepts(current))) {
+                checked.preparedBytes == 0L && (current.photo.selectionStamp == null || retry.link.sony.transferGate.accepts(current))) {
                 deferBusy(checked, retry)
             } else checked
             replaceTask(tasks, next)

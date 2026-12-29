@@ -26,7 +26,7 @@ class TransferParityTest {
     private val body = SavedCamera("s", CameraMake.SONY, "A", "ble")
     private val asset = PhotoAsset("p", "prooftray-remote://p", "A.ARW", MediaFormat.RAW, 500, sourceId = "camera",
         downloadState = DownloadState.REMOTE, cameraFileKey = "file", cameraContentKey = "item", rating = 3)
-    private val photo = RemotePhoto(asset, 245, 1, "camera", "20261201T120000", sonyVersion = 1)
+    private val photo = RemotePhoto(asset, 245, 1, "camera", "20261201T120000", catalogVersion = 1)
     private val task = CameraDownload("a", photo, DownloadStatus.RUNNING, received = 200, syncedBytes = 128, batchId = "batch")
     private val large = DownloadVariant.CAMERA_JPEG_8MP
     private val small = DownloadVariant.CAMERA_JPEG
@@ -97,7 +97,7 @@ class TransferParityTest {
         assertFalse(paused.canClearHistory)
         assertTrue(decodeCameraDownload(encodeCameraDownload(paused)).confirmResume)
         assertTrue(task.copy(automatic = true).awaitSource().resumeOnConnect)
-        assertFalse(task.copy(photo = photo.copy(sonySelection = 4L)).awaitSource().confirmResume)
+        assertFalse(task.copy(photo = photo.copy(selectionStamp = 4L)).awaitSource().confirmResume)
     }
 
     @Test fun sonySettingsArePerBodyAndIndependentFromNikon() {
@@ -177,10 +177,10 @@ class TransferParityTest {
         assertEquals(0, roundTrip(CameraState()))
         val restored = decodeCameraDownload(encodeCameraDownload(task))
         assertEquals(128L, restored.received)
-        assertEquals(1, restored.photo.sonyVersion)
+        assertEquals(1, restored.photo.catalogVersion)
         assertEquals("batch", restored.batchId)
-        assertThrows(CameraFileChanged::class.java) { validateCameraFile(photo, photo.copy(sonyVersion = 2), true) }
-        assertFalse(photo.matchesOffer(photo.copy(sonyVersion = 2)))
+        assertThrows(CameraFileChanged::class.java) { validateCameraFile(photo, photo.copy(catalogVersion = 2), true) }
+        assertFalse(photo.matchesOffer(photo.copy(catalogVersion = 2)))
         assertTrue(photo.matchesOffer(photo.copy(handle = 91)))
         Unit
     }

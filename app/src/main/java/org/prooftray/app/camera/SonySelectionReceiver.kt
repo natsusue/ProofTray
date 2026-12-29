@@ -51,7 +51,7 @@ internal class SonySelectionReceiver(
                 if (!link.connected || signal != selection.current) return
                 val (info, reduced) = link.sony.virtualSelectionInfo(handle, stamp)
                 val remote = cameraPhoto(info, handle, session) { null } ?: continue
-                val photo = remote.copy(asset = remote.asset.copy(inImportList = false), sonySelection = stamp)
+                val photo = remote.copy(asset = remote.asset.copy(inImportList = false), selectionStamp = stamp)
                 val variant = if (reduced) DownloadVariant.CAMERA_JPEG else DownloadVariant.ORIGINAL
                 val key = if (reduced) jpegRepresentationKey(photo.asset) else photo.asset.cameraFileKey
                 if (key in history || photo.asset.sizeBytes == 0L) continue
@@ -113,7 +113,7 @@ internal class SonySelectionReceiver(
                 if (!session.link.connected || selection.current != signal) return
                 val file = entry.file
                 if (!processed.add(file.ref)) continue
-                val photo = cameraPhoto(file.info(), file.ref.id, session) { null }?.copy(sonySelection = file.modifiedUtc)
+                val photo = cameraPhoto(file.info(), file.ref.id, session) { null }?.copy(selectionStamp = file.modifiedUtc)
                 val variant = if (entry.reduced) DownloadVariant.CAMERA_JPEG else DownloadVariant.ORIGINAL
                 val key = photo?.let { if (entry.reduced) jpegRepresentationKey(it.asset) else it.asset.cameraFileKey }
                 if (photo == null || file.size == 0L || key in history) {

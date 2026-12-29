@@ -61,7 +61,7 @@ data class CameraState(
     val canAutoLoadCatalog: Boolean get() = connected && !connecting && !busy && hasMore && !catalogStopped && catalogError == null
 }
 data class RemotePhoto(val asset: PhotoAsset, val handle: Long, val storage: Long, val cameraIdentity: String, val captured: String,
-                       val sonySelection: Long? = null, val volume: String? = null, val sonyVersion: Int? = null)
+                       val selectionStamp: Long? = null, val volume: String? = null, val catalogVersion: Int? = null)
 enum class DownloadStatus { QUEUED, RUNNING, WAITING, COMPLETED, CANCELLED }
 enum class DownloadChannel { WIFI, BLUETOOTH }
 data class CameraDownload(
@@ -76,7 +76,7 @@ data class CameraDownload(
     val expectedBytes: Long get() = if (variant == DownloadVariant.ORIGINAL) photo.asset.sizeBytes else payloadBytes
     val pending: Boolean get() = status == DownloadStatus.QUEUED || status == DownloadStatus.RUNNING || status == DownloadStatus.WAITING
     val awaitingResume: Boolean get() = status == DownloadStatus.WAITING && !protectedOutput &&
-        (confirmResume || resumeOnConnect || preparedBytes > 0L || (photo.sonySelection != null && !photo.cameraIdentity.startsWith("session:")))
+        (confirmResume || resumeOnConnect || preparedBytes > 0L || (photo.selectionStamp != null && !photo.cameraIdentity.startsWith("session:")))
     val canClearHistory: Boolean get() = status == DownloadStatus.COMPLETED ||
         (status in setOf(DownloadStatus.WAITING, DownloadStatus.CANCELLED) && outputUri == null && !awaitingResume && !protectedOutput)
 }

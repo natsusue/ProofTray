@@ -331,7 +331,7 @@ internal class SonyPtpSession(
     }
 
     override fun recoveredFile(recorded: RemotePhoto, hasCheckpoint: Boolean): Pair<Long, JSONObject>? {
-        if (recorded.sonySelection != null) return null
+        if (recorded.selectionStamp != null) return null
         val file = sonyContents?.recover(recorded, hasCheckpoint) ?: return null
         sonyOriginal = file
         selectedOriginal = null

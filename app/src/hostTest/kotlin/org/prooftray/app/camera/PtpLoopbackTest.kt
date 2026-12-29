@@ -41,7 +41,7 @@ class PtpLoopbackTest {
                 assertTrue(selection.enable(signal))
                 val selected = selection.begin(signal).single().file
                 val browse = CameraBrowseSession(session, "body", "Synthetic", 1)
-                val photo = checkNotNull(cameraPhoto(selected.info(), selected.ref.id, browse) { null }).copy(sonySelection = selected.modifiedUtc)
+                val photo = checkNotNull(cameraPhoto(selected.info(), selected.ref.id, browse) { null }).copy(selectionStamp = selected.modifiedUtc)
                 val verified = session.confirmDownload(photo, photo, browse, false)
                 val image = ByteArrayOutputStream()
                 var offset = 0L

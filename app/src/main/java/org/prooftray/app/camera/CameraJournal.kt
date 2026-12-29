@@ -66,7 +66,7 @@ internal class CameraJournal(context: Context) {
 internal fun encodeCameraDownload(task: CameraDownload, live: Boolean = false): JSONObject = JSONObject().apply {
     put("id", task.id); put("asset", RecordCodec.encodeAsset(task.photo.asset)); put("handle", task.photo.handle)
     put("storage", task.photo.storage); put("camera", task.photo.cameraIdentity); put("captured", task.photo.captured)
-    task.photo.sonySelection?.let { put("sonySelection", it) }
+    task.photo.selectionStamp?.let { put("sonySelection", it) }
     task.photo.volume?.let { put("volume", it) }
     put("status", task.status.name); put("received", task.syncedBytes)
     put("output", task.outputUri ?: ""); put("message", task.message)
@@ -82,7 +82,7 @@ internal fun encodeCameraDownload(task: CameraDownload, live: Boolean = false): 
     if (live && task.received != task.syncedBytes) put("progress", task.received)
     if (task.batchId != task.id) put("batchId", task.batchId)
     if (task.confirmResume) put("confirmResume", true)
-    task.photo.sonyVersion?.let { put("sonyVersion", it) }
+    task.photo.catalogVersion?.let { put("sonyVersion", it) }
 }
 
 internal fun decodeCameraDownload(item: JSONObject): CameraDownload {

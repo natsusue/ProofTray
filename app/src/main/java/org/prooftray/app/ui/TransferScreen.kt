@@ -207,7 +207,7 @@ private fun DownloadRow(task: CameraDownload, thumbnail: PhotoAsset, actions: Ta
     TaskRow(thumbnail, task.photo.asset.name, status, detail.replace("下载", "导入").replace("原图", "原片"), failed, progress, open) {
         when (task.status) {
             DownloadStatus.WAITING -> Row(verticalAlignment = Alignment.CenterVertically) {
-                if (task.photo.sonySelection == null || task.protectedOutput) {
+                if (task.photo.selectionStamp == null || task.protectedOutput) {
                     TextButton(onClick = { actions.onRetry(task.id) }) { Text("重试") }
                 }
                 IconButton(onClick = { confirming = true }) { AppIcon(AppGlyph.CLOSE, "取消任务并清理未完成副本") }

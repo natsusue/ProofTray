@@ -52,7 +52,7 @@ class ImportContractTest {
             .put("sonyVersion", 27).put("volume", "card-a").put("batchId", "batch-1")
         val task = decodeCameraDownload(row)
         assertEquals(32L, task.syncedBytes)
-        assertEquals(27, task.photo.sonyVersion)
+        assertEquals(27, task.photo.catalogVersion)
         assertEquals("card-a", task.photo.volume)
         assertEquals("batch-1", task.batchId)
         assertTrue(task.awaitSource().confirmResume)

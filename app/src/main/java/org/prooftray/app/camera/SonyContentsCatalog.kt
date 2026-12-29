@@ -118,7 +118,7 @@ internal class SonyContentsCatalog(private val read: (Int, LongArray) -> ByteArr
             cameraObjectId(it.info(), photo.cameraIdentity) == photo.asset.id
         } ?: throw CameraFileChanged("未能在原存储卡的拍摄时间找到同一文件，请确认后重试")
         // An old journal with zero bytes can start from scratch. Unknown versions never authorize reusing a partial file.
-        if ((photo.sonyVersion == null && hasCheckpoint) || (photo.sonyVersion != null && photo.sonyVersion != file.managementVersion)) {
+        if ((photo.catalogVersion == null && hasCheckpoint) || (photo.catalogVersion != null && photo.catalogVersion != file.managementVersion)) {
             throw CameraFileChanged("索尼目录管理版本缺失或变化，请重新选片")
         }
         files[file.ref.id] = file

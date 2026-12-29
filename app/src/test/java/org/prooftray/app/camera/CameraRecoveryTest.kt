@@ -92,7 +92,7 @@ class CameraRecoveryTest {
         assertEquals(32L, stopped.received)
         assertTrue(stopped.resumeOnConnect)
         assertFalse(stopped.canClearHistory)
-        assertFalse(stopped.copy(photo = photo.copy(sonySelection = 3L)).awaitSource().resumeOnConnect)
+        assertFalse(stopped.copy(photo = photo.copy(selectionStamp = 3L)).awaitSource().resumeOnConnect)
         assertFalse(stopped.copy(photo = photo.copy(cameraIdentity = "session:temporary")).awaitSource().resumeOnConnect)
         validateCameraFile(photo, photo.copy(handle = 8), true)
         assertThrows(CameraFileChanged::class.java) { validateCameraFile(photo, photo.copy(volume = "other"), true) }
@@ -158,14 +158,14 @@ class CameraRecoveryTest {
         assertTrue(gate.tryPull("one"))
         assertTrue(gate.accepts(CameraDownload("second", photo, batchId = "one")))
         assertFalse(gate.accepts(CameraDownload("third", photo, batchId = "two")))
-        val selected = photo.copy(sonySelection = 3L)
+        val selected = photo.copy(selectionStamp = 3L)
         val task = CameraDownload("selected", selected)
         val push = async(start = CoroutineStart.UNDISPATCHED) {
             gate.push {
                 assertFalse(gate.accepts(task))
                 gate.offer(selected, DownloadVariant.ORIGINAL) {
                     assertTrue(gate.accepts(task))
-                    assertFalse(gate.accepts(task.copy(photo = selected.copy(sonySelection = 4L))))
+                    assertFalse(gate.accepts(task.copy(photo = selected.copy(selectionStamp = 4L))))
                     assertFalse(gate.accepts(task.copy(photo = selected.copy(handle = 52))))
                     assertFalse(gate.accepts(task.copy(variant = DownloadVariant.CAMERA_JPEG)))
                 }

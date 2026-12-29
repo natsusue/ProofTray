@@ -77,5 +77,5 @@ internal fun cameraPhoto(
         inImportList = !sonyMedia.startsWith("selection:"), previewUri = previewUri,
         cameraCaptureKey = cameraCaptureKey(sourceId, name, time)
     )
-    return RemotePhoto(asset, handle, storage, sourceId, captured, sonyVersion = if (info.has("sonyVersion")) info.getInt("sonyVersion") else null)
+    return RemotePhoto(asset, handle, storage, sourceId, captured, catalogVersion = if (info.has("sonyVersion")) info.getInt("sonyVersion") else null)
 }

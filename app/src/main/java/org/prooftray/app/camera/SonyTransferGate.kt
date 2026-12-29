@@ -35,15 +35,15 @@ internal class SonyTransferGate {
     }
 
     fun accepts(task: CameraDownload): Boolean {
-        if (task.photo.sonySelection == null) return !selecting && (pulling == null || pulling == task.batchId)
+        if (task.photo.selectionStamp == null) return !selecting && (pulling == null || pulling == task.batchId)
         val current = offer ?: return false
         return selecting && current.size == task.variant && current.photo.asset.id == task.photo.asset.id &&
-            current.photo.sonySelection == task.photo.sonySelection && current.photo.handle == task.photo.handle
+            current.photo.selectionStamp == task.photo.selectionStamp && current.photo.handle == task.photo.handle
     }
 
     /** Only the entry just read from this live camera list can be claimed by the shared download worker. */
     suspend fun <T> offer(photo: RemotePhoto, variant: DownloadVariant, receive: suspend () -> T): T {
-        check(selecting && offer == null && photo.sonySelection != null)
+        check(selecting && offer == null && photo.selectionStamp != null)
         offer = Offer(photo, variant)
         try { return receive() } finally { offer = null }
     }
