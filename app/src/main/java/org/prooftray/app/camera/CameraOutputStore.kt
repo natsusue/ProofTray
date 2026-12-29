@@ -7,7 +7,10 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.MediaStore.MediaColumns
+import android.system.ErrnoException
+import android.system.Os
 import java.io.FileNotFoundException
+import java.io.FileOutputStream
 import java.io.IOException
 import org.prooftray.app.data.GalleryPublisher
 import org.prooftray.app.domain.DownloadVariant
@@ -28,6 +31,17 @@ internal enum class CameraOutputAccess {
         if (!pending) throw CameraOutputException("相册已发布该文件，仅允许核对导入记录")
         return if (this == CREATE) "w" else "rw"
     }
+}
+
+private const val NIKON_FREE_BYTES = 100L * 1024 * 1024
+
+internal fun checkCameraOutputSpace(make: CameraMake, available: Long, expected: Long, existing: Long) {
+    if (existing >= expected || available < 0) return
+    val remaining = expected - existing
+    if (make == CameraMake.NIKON && available - remaining < NIKON_FREE_BYTES) {
+        throw CameraOutputException("手机空间不足，尼康照片保存后需保留 100 MiB，请腾出空间后重试")
+    }
+    if (available <= remaining) throw CameraOutputException("手机空间不足，请腾出空间后重试")
 }
 
 internal fun CameraDownload.outputAsset(): PhotoAsset {
@@ -128,6 +142,13 @@ internal class CameraOutputStore(context: Context, private val gallery: GalleryP
             descriptor.close()
             throw failure
         }
+    }
+
+    /** Use the actual output volume. Providers without filesystem statistics still report errors during write or sync. */
+    fun checkSpace(output: FileOutputStream, task: CameraDownload, make: CameraMake) {
+        val stat = try { Os.fstatvfs(output.fd) } catch (_: ErrnoException) { return }
+        if (stat.f_blocks <= 0 || stat.f_bavail < 0 || stat.f_bsize <= 0 || stat.f_bavail > Long.MAX_VALUE / stat.f_bsize) return
+        checkCameraOutputSpace(make, stat.f_bavail * stat.f_bsize, task.expectedBytes, output.channel.size())
     }
 
     fun readPending(task: CameraDownload): ParcelFileDescriptor {

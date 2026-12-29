@@ -446,7 +446,7 @@ internal class CameraDownloadQueue(
 
     /** Own the stream even if cancellation interrupts the dispatcher handoff after the journal update. */
     private suspend fun writeOutput(
-        task: CameraDownload, payload: Long = 0L, write: suspend (CameraDownload, FileOutputStream) -> Unit
+        task: CameraDownload, make: CameraMake, payload: Long = 0L, write: suspend (CameraDownload, FileOutputStream) -> Unit
     ): CameraDownload {
         var output: FileOutputStream? = null
         try {
@@ -460,7 +460,9 @@ internal class CameraDownloadQueue(
             }
             currentCoroutineContext().ensureActive()
             checkNotCancelled(writer.id)
-            write(writer, checkNotNull(output))
+            val stream = checkNotNull(output)
+            outputs.checkSpace(stream, writer, make)
+            write(writer, stream)
             return writer
         } finally { output?.close() }
     }
@@ -491,7 +493,8 @@ internal class CameraDownloadQueue(
             }
             else -> nikonDeliveredSize(task.variant, task.photo.asset.format, format)
         }
-        val writer = writeOutput(task.copy(portableFormat = format, variant = variant), bytes.size.toLong()) { _, output ->
+        val make = link?.make ?: CameraMake.NIKON
+        val writer = writeOutput(task.copy(portableFormat = format, variant = variant), make, bytes.size.toLong()) { _, output ->
             portableSaver.write(output, bytes) { task.id in cancelled }
         }
         val size = portableSaver.finish(writer, bytes, { task.id in cancelled }) {
@@ -560,7 +563,7 @@ internal class CameraDownloadQueue(
                 }
                 override suspend fun awaitResume() = awaitUnpaused(task.id, photo, link)
             }
-            writeOutput(verified) { writer, output -> fileReceiver.receive(writer, output, link, progress) }
+            writeOutput(verified, link.make) { writer, output -> fileReceiver.receive(writer, output, link, progress) }
             return finishWriting(task.id, photo.asset.sizeBytes)
         } catch (error: Exception) {
             val lost = !source.isLive(link) || !state.value.connected || state.value.connecting || state.value.generation != work.session.generation

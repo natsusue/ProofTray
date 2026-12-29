@@ -32,6 +32,15 @@ class CameraRecoveryTest {
         }
     }
 
+    @Test fun freeSpaceIsCheckedAgainstRemainingBytesOnTheDestinationVolume() {
+        val margin = 100L * 1024 * 1024
+        checkCameraOutputSpace(CameraMake.NIKON, margin + 8, 16, 8)
+        assertThrows(CameraOutputException::class.java) { checkCameraOutputSpace(CameraMake.NIKON, margin + 7, 16, 8) }
+        checkCameraOutputSpace(CameraMake.SONY, 9, 16, 8)
+        assertThrows(CameraOutputException::class.java) { checkCameraOutputSpace(CameraMake.SONY, 8, 16, 8) }
+        checkCameraOutputSpace(CameraMake.NIKON, 0, 16, 16)
+    }
+
     @Test fun aLocalWriteFailureOrCancellationLeavesTheNextPtpReplyReadable() {
         fun word(value: Int) = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()
         fun ok(id: Int) = ptpPacket(7, byteArrayOf(1, 32) + word(id))
