@@ -6,10 +6,8 @@ import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.os.Build
 import android.content.pm.PackageManager
 import android.provider.Settings
-import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -36,10 +34,7 @@ import org.prooftray.app.domain.ExportDestination
 import org.prooftray.app.domain.photoMimeType
 import org.prooftray.app.domain.ExportOptions
 import org.prooftray.app.domain.AutoDownloadKind
-import org.prooftray.app.camera.CameraController
 import org.prooftray.app.camera.CameraLocationService
-import org.prooftray.app.camera.CameraService
-import org.prooftray.app.data.AppSettingsRepository
 
 class MainActivity : ComponentActivity() {
     private val model: LibraryViewModel by viewModels()
@@ -64,24 +59,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        model.camera.setAppVisible(true)
         ImportFeedback.enter(this, model)
     }
 
     override fun onStop() {
+        if (!isChangingConfigurations) model.camera.setAppVisible(false)
         ImportFeedback.leave(model)
         super.onStop()
     }
 
     override fun onResume() {
         super.onResume()
-        if (!AppSettingsRepository.get(this).state.value.automaticEnabled) return
-        if (CameraController.get(this).state.value.manuallyDisconnected) return
-        val permissions = if (Build.VERSION.SDK_INT >= 31) {
-            listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-        } else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        if (permissions.all(::granted)) {
-            runCatching { CameraService.start(this) }.onFailure { Log.w("ProofTray.Bluetooth", "automatic foreground service unavailable", it) }
-        }
+        model.camera.restoreVisibleStandby()
     }
 
     private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
@@ -167,7 +157,7 @@ class MainActivity : ComponentActivity() {
                     onShowNotice = { model.showNotice(it) }, onConsumeNotice = model::consumeNotice, onUndoEdit = model::undoPhotoEdit,
                     onDismissError = model::dismissError,
                     onConnectCamera = { config ->
-                        access.withPermissions(state.settings.sonySelected && !config.sonyCamera, wifi = true) {
+                        access.withPermissions(config.needsSonyControl(state.settings.sonySelected), wifi = true) {
                             access.withPhoneWifi { model.camera.connect(config) }
                         }
                     },
@@ -183,6 +173,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onRefreshCamera = model.camera::refresh,
+                    onRefreshDiagnostics = model.camera::refreshDiagnostics,
                     onDiscoverCamera = { access.withPermissions(false) { model.camera.discoverSta() } },
                     onOpenWifi = access::openWifiPanel,
                     onScanBle = { access.withPermissions(true, scanning = true) { model.camera.scanBle() } },
@@ -193,7 +184,10 @@ class MainActivity : ComponentActivity() {
                     onRemoveCamera = model::removeCamera,
                     onRenameCamera = model::renameCamera,
                     onRepairSelectedCamera = { access.withPermissions(true, scanning = true) { model.camera.repairSelectedCamera() } },
-                    onWakeWifi = access::switchToCameraWifi,
+                    onWakeWifi = { access.switchToCameraWifi() },
+                    onSonyReceive = { if (!model.camera.receiveSonyInSession()) access.switchToCameraWifi(receiveSelection = true) },
+                    onCancelSonyBatch = model.camera::cancelSonyBatch,
+                    onResumeSonyBatch = model.camera::resumeSonyBatch,
                     onSwitchToBluetooth = { access.withPermissions(true, scanning = true) { model.camera.switchToNikonBluetooth() } },
                     onDownloadSelection = model::downloadSelection,
                     onDownloadPhoto = model::downloadPhoto,
@@ -216,18 +210,36 @@ class MainActivity : ComponentActivity() {
                     onDeletePhotos = deletePhotos,
                     onBeginRegistration = model.camera::beginRegistration,
                     onConfirmRegistration = model.camera::confirmRegistration,
+                    onSonyHotspot = model.camera::answerSonyHotspot,
+                    onSetSonyImports = { id, value ->
+                        val before = state.settings.sonyOptions
+                        if ((value.notifications && !before.notifications) || (value.difference && !before.difference)) {
+                            access.withPermissions(bluetooth = true, scanning = true, wifi = true, notify = true) {
+                                model.setSonyImports(id, value)
+                            }
+                        } else model.setSonyImports(id, value)
+                    },
                     onSetAutoDownload = { enabled ->
-                        if (enabled) access.withPermissions(state.settings.autoKind == AutoDownloadKind.CAMERA_JPEG,
-                            scanning = true) { model.setAutoDownload(true) } else model.setAutoDownload(false)
+                        if (enabled) {
+                            val bluetooth = state.settings.sonySelected || state.settings.autoKind == AutoDownloadKind.CAMERA_JPEG
+                            access.withPermissions(bluetooth, scanning = true, wifi = !bluetooth || state.settings.sonySelected, notify = true) {
+                                model.setAutoDownload(true)
+                            }
+                        } else model.setAutoDownload(false)
                     },
                     onSetAutoKind = { kind ->
                         if (kind != state.settings.autoKind && state.settings.autoDownload) {
-                            access.withPermissions(kind == AutoDownloadKind.CAMERA_JPEG, scanning = true) {
+                            val bluetooth = state.settings.sonySelected || kind == AutoDownloadKind.CAMERA_JPEG
+                            access.withPermissions(bluetooth, scanning = true, wifi = !bluetooth || state.settings.sonySelected, notify = true) {
                                 model.setAutoKind(kind); model.camera.resumeAutomaticDownloads()
                             }
                         } else model.setAutoKind(kind)
                     },
                     onSetManualVariant = model::setManualVariant,
+                    onSetNikonAuto8Mp = model::setNikonAuto8Mp,
+                    onSetKeepCameraWifi = model::setKeepCameraWifi,
+                    onSetNikonHotspotImport = model::setNikonHotspotImport,
+                    onSetNikonStationLocation = model::setNikonStationLocation,
                     onSetPowerProfile = model::setPowerProfile,
                     onSetLocationSync = { enabled ->
                         if (!enabled) { model.setLocationSync(false); CameraLocationService.stop(this@MainActivity) }
@@ -242,6 +254,7 @@ class MainActivity : ComponentActivity() {
                     onChooseTransferDevice = model::chooseTransferDevice,
                     onSetBluetoothRole = model::setBluetoothRole,
                     onDisconnectControl = model.camera::disconnectControl,
+                    onCheckWmuTransfers = model.camera::checkWmuTransfers,
                     onCheckBluetoothTransfers = { access.withPermissions(true, scanning = true) { model.camera.checkBluetoothTransfers() } },
                     onOpenBluetoothSettings = { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
                     onOpenAppSettings = { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) },

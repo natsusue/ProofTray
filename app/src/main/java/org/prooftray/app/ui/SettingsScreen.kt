@@ -43,6 +43,7 @@ import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.PowerProfile
 import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
 
 private enum class SettingsSection(val title: String, val glyph: AppGlyph) {
     DEVICES("相机设备", AppGlyph.CAMERA), AUTO("自动导入", AppGlyph.REFRESH), IMPORT("导入", AppGlyph.DOWNLOAD),
@@ -59,7 +60,7 @@ internal fun SettingsScreen(
         if (openLocation) { section = SettingsSection.LOCATION; onLocationOpened() }
     }
     val settings = state.settings
-    val autoKind = if (settings.sonySelected && settings.autoKind == AutoDownloadKind.CAMERA_JPEG) AutoDownloadKind.JPEG else settings.autoKind
+    val autoKind = settings.autoKind.takeUnless { it == AutoDownloadKind.SONY_SELECTED } ?: AutoDownloadKind.CAMERA_JPEG
     val connection = cameraConnectionSummary(state).title
     LazyColumn(contentPadding = PaddingValues(bottom = 8.dp)) {
         item(key = "camera-header") { SettingsHeader("相机与导入") }
@@ -68,7 +69,13 @@ internal fun SettingsScreen(
                 val value = when (option) {
                     SettingsSection.DEVICES -> settings.selectedName.takeIf { it.isNotBlank() }?.let { "$it · $connection" }
                         ?: if (settings.cameras.isEmpty()) "未添加" else "待选择 · ${settings.cameras.size} 台相机"
-                    SettingsSection.AUTO -> if (settings.automaticEnabled) autoKind.label() else "关闭"
+                    SettingsSection.AUTO -> when {
+                        !settings.automaticEnabled -> "关闭"
+                        !settings.sonySelected -> autoKind.label()
+                        settings.sonyTransferNotifications && settings.sonyDifferenceEnabled -> "机身选片和差量导入"
+                        settings.sonyTransferNotifications -> "机身选片通知"
+                        else -> "差量导入"
+                    }
                     SettingsSection.IMPORT -> settings.effectiveManualVariant.label()
                     SettingsSection.LOCATION -> if (settings.locationSync) "开启" else "关闭"
                     SettingsSection.POWER -> settings.powerProfile.label()
@@ -93,31 +100,45 @@ internal fun SettingsScreen(
                     onCamera(panel)
                 }
                 SettingsSection.AUTO -> {
-                    SettingSwitch("自动导入", settings.automaticEnabled) { enabled ->
-                        if (enabled && autoKind != settings.autoKind) actions.onSetAutoKind(autoKind)
-                        actions.onSetAutoDownload(enabled)
+                    if (settings.sonySelected) {
+                        SonyTransferOptions(state, actions)
+                    } else {
+                        SettingSwitch("自动导入", settings.automaticEnabled, actions.onSetAutoDownload)
+                        val kinds = AutoDownloadKind.entries.filterNot { it == AutoDownloadKind.SONY_SELECTED }
+                        ChoiceRow(kinds, autoKind, AutoDownloadKind::label, actions.onSetAutoKind)
+                        if (autoKind == AutoDownloadKind.CAMERA_JPEG) {
+                            Text("局域网接收新拍 JPEG 和 HEIF 的 2MP 副本。普通热点仅手动导入，支持旧式 WMU 的机身可在前台接收 JPEG。",
+                                style = MaterialTheme.typography.bodySmall)
+                            SettingSwitch("蓝牙优先接收 8MP 副本", settings.nikonAuto8Mp, actions.onSetNikonAuto8Mp)
+                            Text("机身需开启自动选择发送。尺寸取决于机型和固件，HLG 的 HEIF 副本使用 2MP。",
+                                style = MaterialTheme.typography.bodySmall)
+                            Text("无法生成副本时可接收不超过 16 MiB 的 JPEG 或 HEIF 原片。", style = MaterialTheme.typography.bodySmall)
+                            TextButton(onClick = actions.onCheckBluetoothTransfers, enabled = !state.automatic.checking) { Text("检查待传照片") }
+                        } else {
+                            Text("OpenBridge 原片模式仅自动接收连接后新拍的照片。", style = MaterialTheme.typography.bodySmall)
+                            SettingSwitch("在尼康机身热点上也自动收原片", settings.nikonHotspotImport, actions.onSetNikonHotspotImport)
+                        }
                     }
-                    val kinds = AutoDownloadKind.entries.filter { !settings.sonySelected || it != AutoDownloadKind.CAMERA_JPEG }
-                    ChoiceRow(kinds, autoKind, AutoDownloadKind::label, actions.onSetAutoKind)
-                    val status = if (state.automatic.checking && state.ble.pairingInProgress) state.ble.message else state.automatic.message
+                    val status = when {
+                        state.automatic.checking && state.ble.pairingInProgress -> state.ble.message
+                        settings.sonyTransferNotifications && !state.camera.connected && !state.ble.adapterEnabled -> "蓝牙已关闭，无法监听机身选片"
+                        settings.sonyTransferNotifications && state.camera.standbyIssue != null -> state.camera.standbyIssue
+                        settings.sonyTransferNotifications && state.camera.sonyControlConnected &&
+                            !state.camera.sonyNotificationsActive -> "机身未提供待传通知，可手动连接 Wi-Fi"
+                        else -> state.automatic.message
+                    }
                     val showStatus = settings.automaticEnabled || state.automatic.checking || state.automatic.transferring
                     if (showStatus) Text(status)
-                    if (autoKind == AutoDownloadKind.CAMERA_JPEG) {
-                        Text("相机需开启“自动选择发送”。关机接收还需开启“关机后发送”。", style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = actions.onCheckBluetoothTransfers, enabled = !state.automatic.checking) { Text("检查待传 JPEG") }
-                        val result = state.automatic.lastCheckResult
-                        if (!state.automatic.checking && result.isNotBlank() && (!showStatus || result != status)) {
-                            Text(result, style = MaterialTheme.typography.bodySmall)
-                        }
-                    } else {
-                        Text("自动接收连接后新拍的原片，之前的照片可手动导入。", style = MaterialTheme.typography.bodySmall)
-                        TextButton(onClick = manageCamera) { Text("相机连接") }
+                    val result = state.automatic.lastCheckResult
+                    if (!settings.sonySelected && !state.automatic.checking && result.isNotBlank() && (!showStatus || result != status)) {
+                        Text(result, style = MaterialTheme.typography.bodySmall)
                     }
+                    TextButton(onClick = manageCamera) { Text("相机连接") }
                 }
                 SettingsSection.IMPORT -> {
-                    if (settings.sonySelected) Text("索尼机身仅支持导入原格式原片")
-                    else ChoiceRow(listOf(DownloadVariant.ORIGINAL, DownloadVariant.CAMERA_JPEG), settings.manualVariant,
-                        DownloadVariant::label, actions.onSetManualVariant)
+                    Text("手机选片的导入尺寸", style = MaterialTheme.typography.labelLarge)
+                    val sizes = if (settings.sonySelected) sonySizes else DownloadVariant.entries
+                    ChoiceRow(sizes, settings.effectiveManualVariant, DownloadVariant::label, actions.onSetManualVariant)
                     Text("每批加载与导入上限", style = MaterialTheme.typography.labelLarge)
                     CatalogBatchOptions(state.camera.catalogBatchSize, actions.onSetBatchSize)
                     ImportHistoryControl(state, actions.onClearImportHistory)
@@ -128,6 +149,8 @@ internal fun SettingsScreen(
                     if (settings.sonySelected) {
                         Text("通过蓝牙同步，无需连接 Wi-Fi。请先关闭其他手机或 Creators’ App 的位置关联。",
                             style = MaterialTheme.typography.bodySmall)
+                    } else if (settings.locationSync) {
+                        SettingSwitch("允许通过尼康局域网同步位置", settings.nikonStationLocation, actions.onSetNikonStationLocation)
                     }
                     Text(state.location.message)
                     if (settings.locationSync) TextButton(onClick = { actions.onSetLocationSync(true) }) {
@@ -135,13 +158,41 @@ internal fun SettingsScreen(
                     }
                 }
                 SettingsSection.POWER -> {
+                    if (settings.sonySelected) SettingSwitch("后台保留索尼 Wi-Fi", settings.keepSonyWifi, actions.onSetKeepCameraWifi)
+                    else SettingSwitch("后台保留尼康机身热点连接", settings.keepNikonHotspot, actions.onSetKeepCameraWifi)
+                    Text("关闭时，切到后台会释放对应连接并保留断点。开启会增加耗电，仍受系统和机身休眠限制。", style = MaterialTheme.typography.bodySmall)
                     val profile = settings.powerProfile
                     ChoiceRow(PowerProfile.entries, profile, PowerProfile::label, actions.onSetPowerProfile)
                     val locationSeconds = if (settings.sonySelected) 10 else profile.locationSeconds
-                    Text("检查间隔约 ${profile.pollSeconds} 秒 · 定位间隔约 $locationSeconds 秒",
-                        style = MaterialTheme.typography.bodySmall)
+                    val transfer = if (settings.sonySelected) "按机身通知检查新照片" else "蓝牙传图按机身通知和连接结果重试"
+                    Text("$transfer · 定位间隔约 $locationSeconds 秒", style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = actions.onOpenAppSettings) { Text("系统权限与电池管理") }
                 }
+            }
+        }
+    }
+}
+
+private val sonySizes = listOf(DownloadVariant.CAMERA_JPEG, DownloadVariant.ORIGINAL)
+
+@Composable
+private fun SonyTransferOptions(state: LibraryUiState, actions: LibraryActions) {
+    val id = state.settings.selectedCameraId ?: return
+    val options = state.settings.sonyOptions
+    Text("仅用于 ${state.settings.selectedName}", style = MaterialTheme.typography.labelLarge)
+    SettingSwitch("机身选片通知", options.notifications) { actions.onSetSonyImports(id, options.copy(notifications = it)) }
+    Text("机身选片的发送尺寸由相机决定。可同时开启差量导入。", style = MaterialTheme.typography.bodySmall)
+    SettingSwitch("差量导入", options.difference) { actions.onSetSonyImports(id, options.copy(difference = it)) }
+    if (options.difference) {
+        Text("按存储卡记住进度，补传开启后拍摄的照片。", style = MaterialTheme.typography.bodySmall)
+        ChoiceRow(sonySizes, options.differenceSize, DownloadVariant::label) { actions.onSetSonyImports(id, options.copy(differenceSize = it)) }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(MediaFormat.JPEG, MediaFormat.HEIF, MediaFormat.RAW).forEach { format ->
+                val checked = format in options.formats
+                FilterChip(selected = checked, enabled = !checked || options.formats.size > 1, onClick = {
+                    val formats = if (checked) options.formats - format else options.formats + format
+                    actions.onSetSonyImports(id, options.copy(formats = formats))
+                }, label = { Text(format.name) })
             }
         }
     }
@@ -271,12 +322,17 @@ private fun <T> ChoiceRow(values: List<T>, selected: T, label: (T) -> String, on
 }
 
 internal fun AutoDownloadKind.label(): String = when (this) {
-    AutoDownloadKind.CAMERA_JPEG -> "便携 JPEG · 蓝牙"
+    AutoDownloadKind.SONY_SELECTED -> "机身选片发送 · Wi-Fi"
+    AutoDownloadKind.CAMERA_JPEG -> "自动副本 · 蓝牙与局域网"
     AutoDownloadKind.JPEG -> "JPEG 原片 · Wi-Fi"
     AutoDownloadKind.RAW -> "RAW 原片 · Wi-Fi"
     AutoDownloadKind.BOTH -> "RAW + JPEG · Wi-Fi"
 }
-internal fun DownloadVariant.label(): String = if (this == DownloadVariant.ORIGINAL) "所选原格式" else "便携 JPEG（约 2MP）"
+internal fun DownloadVariant.label(): String = when (this) {
+    DownloadVariant.ORIGINAL -> "所选原格式"
+    DownloadVariant.CAMERA_JPEG -> "机身副本（约 2MP）"
+    DownloadVariant.CAMERA_JPEG_8MP -> "8MP 副本（需机身支持）"
+}
 private fun PowerProfile.label(): String = when (this) {
     PowerProfile.SAVER -> "省电"
     PowerProfile.BALANCED -> "均衡"

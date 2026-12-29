@@ -153,10 +153,11 @@ internal fun CameraDeviceList(
         }
         (selectionBlock ?: addReason?.let { "添加新相机：$it" })?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     }
-    if (target == null || action == null) return
+    if (target == null) return
+    val selectedAction = action ?: return
     val name = target.selectionLabel(cameras)
     val cancel = { action = null }
-    when (action) {
+    when (selectedAction) {
         CameraActionForEntry.RENAME -> {
             var alias by rememberSaveable(target.id) { mutableStateOf(target.alias) }
             AlertDialog(onDismissRequest = cancel, title = { Text("设置相机别名") },
@@ -183,7 +184,6 @@ internal fun CameraDeviceList(
                 TextButton(onClick = { cancel(); onRepair() }, enabled = addReason == null) { Text("开始配对") }
             }, dismissButton = { TextButton(onClick = cancel) { Text("取消") } })
         }
-        null -> Unit
     }
 }
 

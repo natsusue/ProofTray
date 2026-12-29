@@ -50,8 +50,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.domain.BluetoothRole
 
-data class BleCamera(val address: String, val name: String, val classic: Boolean = false, val advertisementFlags: Int? = null,
-                     val make: CameraMake = CameraMake.NIKON, val pairingAvailable: Boolean = true, val advertisedClientId: Int? = null) {
+data class BleCamera(
+    val address: String, val name: String, val classic: Boolean = false, val advertisementFlags: Int? = null,
+    val make: CameraMake = CameraMake.NIKON, val pairingAvailable: Boolean = true, val advertisedClientId: Int? = null,
+    val sonyBackgroundTransfer: Boolean? = null
+) {
     val needsWakeConnection: Boolean get() = advertisementNeedsWake(advertisementFlags)
 }
 data class BleState(
@@ -72,7 +75,7 @@ private fun BleState.record(message: String): BleState = copy(message = message,
 @Suppress("DEPRECATION")
 internal class NikonBle(private val context: Context, private val scope: CoroutineScope, private val identities: CameraIdentityStore) {
     private val adapter = context.getSystemService(BluetoothManager::class.java).adapter
-    private val mutableState = MutableStateFlow(BleState(adapterEnabled = adapter?.isEnabled == true))
+    private val mutableState = MutableStateFlow(BleState(adapterEnabled = runCatching { adapter?.isEnabled == true }.getOrDefault(false)))
     val state = mutableState.asStateFlow()
     private val mutableTransferRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val transferRequests = mutableTransferRequests.asSharedFlow()
@@ -86,13 +89,15 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
     private var connectionJob: Job? = null
     private var scanJob: Job? = null
     @Volatile private var scanGeneration = 0
-    private var activeScan: ScanCallback? = null
+    @Volatile private var activeScan: ScanCallback? = null
     @Volatile private var generation = 0
     @Volatile private var featureFlags = 0
     @Volatile private var sessionKey: ByteArray? = null
     @Volatile private var transportFailure: Pair<Int, BleTransportException>? = null
     private val discovered = ConcurrentHashMap<String, BluetoothDevice>()
     private val advertisements = ConcurrentHashMap<String, Pair<BleCamera, Long>>()
+    private val interruptedImages = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var receivingFrom: String? = null
     private val serviceIds = listOf(nikonUuid("de00"), nikonUuid("de01"), UUID.fromString("6155bdb9-c76d-628d-5542-d43d01de0000"))
 
     private val adapterEvents = object : BroadcastReceiver() {
@@ -101,6 +106,9 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
                 val enabled = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON
                 if (!enabled) disconnect()
                 mutableState.update { it.copy(adapterEnabled = enabled).record(if (enabled) "手机蓝牙已开启，等待连接" else "手机蓝牙已关闭") }
+            } else if (intent.action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
+                val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
+                if (device.address == receivingFrom) interruptedImages.add(device.address)
             } else if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
                 val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                 val bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
@@ -112,59 +120,87 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
     }
 
     init {
-        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply { addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED) }
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
         if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(adapterEvents, filter, Context.RECEIVER_EXPORTED)
         else context.registerReceiver(adapterEvents, filter)
         scope.launch { settings.state.collect { timeRequests.trySend(Unit) } }
         scope.launch { for (request in timeRequests) syncRequestedTime() }
     }
 
-    private fun refreshAdapterState(): Boolean {
+    internal fun refreshAdapterState(): Boolean {
         val enabled = adapter != null && adapter.isEnabled
         mutableState.update { it.copy(adapterEnabled = enabled) }
         return enabled
     }
 
-    private fun scanCallback(token: Int) = object : ScanCallback() {
+    private fun scanCallback(token: Int, failure: CompletableDeferred<Unit>) = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (scanGeneration != token) return
+            if (scanGeneration != token || activeScan !== this || !failure.isActive) return
             val item = advertisedCamera(result)
             if (discovered.size < 64 || discovered.containsKey(item.address)) discovered[item.address] = result.device
             mutableState.update { it.copy(cameras = (it.cameras.filterNot { old -> old.address == item.address } + item).takeLast(30)) }
         }
         override fun onScanFailed(errorCode: Int) {
-            val reason = bluetoothScanFailure(errorCode)
-            if (scanGeneration == token) mutableState.update { it.copy(scanning = false, scanError = reason, message = reason) }
+            if (scanGeneration == token && activeScan === this) failure.completeExceptionally(CameraScanFailed(errorCode))
         }
     }
 
     @Synchronized
-    fun scan(includeSony: Boolean = false, stopAfterMillis: Long? = 20_000L) {
-        runCatching {
-            check(refreshAdapterState()) { "请先打开手机蓝牙" }
-            stopScan()
-            discovered.clear()
-            advertisements.clear()
-            val token = scanGeneration
-            val callback = scanCallback(token).also { activeScan = it }
-            mutableState.update { it.copy(cameras = emptyList(), scanning = true, scanError = null, message = "请在机身打开智能手机配对") }
-            val filters = serviceIds.map { ScanFilter.Builder().setServiceUuid(ParcelUuid(it)).build() }.toMutableList()
-            if (includeSony) {
-                filters += ScanFilter.Builder().setManufacturerData(SonyControlData.COMPANY_ID, byteArrayOf(3, 0)).build()
-                filters += ScanFilter.Builder().setServiceUuid(ParcelUuid(SonyControlData.pairingService)).build()
-            }
-            val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-            adapter.bluetoothLeScanner.startScan(filters, settings, callback)
-            scanJob = stopAfterMillis?.let { duration ->
-                scope.launch {
-                    delay(duration)
-                    synchronized(this@NikonBle) { if (scanGeneration == token) stopScan() }
+    fun scan(includeSony: Boolean = false, stopAfterMillis: Long? = 20_000L): CompletableDeferred<Unit> {
+        stopScan()
+        val token = scanGeneration
+        val started = CompletableDeferred<Unit>()
+        discovered.clear()
+        advertisements.clear()
+        mutableState.update { it.copy(cameras = emptyList(), scanning = true, scanError = null, message = "正在准备搜索相机") }
+        scanJob = scope.launch {
+            try {
+                val filters = serviceIds.map { ScanFilter.Builder().setServiceUuid(ParcelUuid(it)).build() }.toMutableList()
+                if (includeSony) {
+                    filters += ScanFilter.Builder().setManufacturerData(SonyControlData.COMPANY_ID, byteArrayOf(3, 0)).build()
+                    filters += ScanFilter.Builder().setServiceUuid(ParcelUuid(SonyControlData.pairingService)).build()
                 }
+                val options = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+                CameraBleScanning.standby({ issue ->
+                    if (token == scanGeneration) mutableState.update { it.copy(message = issue ?: "正在搜索相机") }
+                }, maxFailures = 3) {
+                    val failure = CompletableDeferred<Unit>()
+                    val callback = scanCallback(token, failure)
+                    try {
+                        synchronized(this@NikonBle) {
+                            if (token != scanGeneration) throw CancellationException("搜索已停止")
+                            check(refreshAdapterState()) { "请先打开手机蓝牙" }
+                            val scanner = adapter?.bluetoothLeScanner ?: throw CameraScanFailed(3)
+                            activeScan = callback
+                            scanner.startScan(filters, options, callback)
+                            started.complete(Unit)
+                        }
+                        if (stopAfterMillis == null) failure.await()
+                        else withTimeoutOrNull(stopAfterMillis) { failure.await() }
+                    } finally {
+                        failure.cancel()
+                        synchronized(this@NikonBle) {
+                            if (activeScan === callback) {
+                                activeScan = null
+                                runCatching { adapter?.bluetoothLeScanner?.stopScan(callback) }
+                            }
+                        }
+                    }
+                }
+                synchronized(this@NikonBle) { if (scanGeneration == token) stopScan() }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                val reason = error.message ?: "无法扫描蓝牙"
+                synchronized(this@NikonBle) {
+                    if (scanGeneration == token) mutableState.update { it.copy(scanning = false, scanError = reason, message = reason) }
+                }
+                started.completeExceptionally(error)
             }
-        }.onFailure { error ->
-            val reason = error.message ?: "无法扫描蓝牙"
-            mutableState.update { it.copy(scanning = false, scanError = reason, message = reason) }
-        }
+        }.also { job -> job.invokeOnCompletion { if (!started.isCompleted) started.cancel() } }
+        return started
     }
 
     private fun advertisedCamera(result: ScanResult): BleCamera {
@@ -173,7 +209,8 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
         val pairingService = result.scanRecord?.serviceUuids?.contains(ParcelUuid(SonyControlData.pairingService)) == true
         if ((sony != null && sony.size >= 2 && sony[0].toInt() == 3 && sony[1].toInt() == 0) || pairingService) {
             val available = result.device.bondState == BluetoothDevice.BOND_BONDED || SonyControlData.advertisesPairing(sony, pairingService)
-            return BleCamera(result.device.address, name.ifBlank { "Sony α" }, make = CameraMake.SONY, pairingAvailable = available)
+            return BleCamera(result.device.address, name.ifBlank { "Sony α" }, make = CameraMake.SONY, pairingAvailable = available,
+                sonyBackgroundTransfer = SonyControlData.advertisement(sony)?.backgroundTransfer)
         }
         val manufacturer = result.scanRecord?.manufacturerSpecificData
         val payloads = if (manufacturer == null) emptyList() else (0 until manufacturer.size()).map { manufacturer.valueAt(it) }
@@ -247,9 +284,10 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
         require(previousAddress.isNotBlank() || names.any(String::isNotBlank)) { "尚未记录相机，请先搜索并选择相机" }
         val clientId = if (registered) registeredClientId() else null
         val previousDevice = discovered[previousAddress]
-        val scanToken = synchronized(this) { scan(stopAfterMillis = null); scanGeneration }
+        val (started, scanToken) = synchronized(this) { scan(stopAfterMillis = null) to scanGeneration }
         if (state.value.scanning) connectionMessage("正在重新发现已关联相机；休眠唤醒可能需要片刻")
         try {
+            started.await()
             val others = settings.state.value.cameras.filter { it.make == CameraMake.NIKON && it.id != knownId }
             val allowName = expectedSerial != null || others.none { matchesCameraName(it.name, names) }
             fun target(item: BleCamera) = !item.classic && item.make == CameraMake.NIKON &&
@@ -283,41 +321,43 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
     }
 
     /** Wait for a selected camera's pending-image advertisement without opening GATT or repeatedly waking the camera. */
-    suspend fun awaitTransferAdvertisement(names: Set<String>, accepts: (BleCamera) -> Boolean): BleCamera {
-        check(refreshAdapterState()) { "请先打开手机蓝牙" }
+    suspend fun awaitTransferAdvertisement(names: Set<String>, report: (String?) -> Unit, accepts: (BleCamera) -> Boolean): BleCamera {
         require(names.any(String::isNotBlank)) { "请先关联相机" }
-        val scanner = adapter.bluetoothLeScanner ?: error("蓝牙扫描不可用")
         val clientId = registeredClientId()
         val filters = serviceIds.map { ScanFilter.Builder().setServiceUuid(ParcelUuid(it)).build() }
-        val scanSettings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
+        val options = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build()
         var firstScan = true
         while (true) {
-            currentCoroutineContext().ensureActive()
-            val received = AtomicBoolean(false)
-            val pending = CompletableDeferred<BleCamera>()
-            val callback = object : ScanCallback() {
-                override fun onScanResult(callbackType: Int, result: ScanResult) {
-                    received.set(true)
-                    if (!pending.isActive) return
-                    val camera = advertisedCamera(result)
-                    if (camera.advertisedClientId != clientId || !matchesCameraName(camera.name, names) || !accepts(camera) ||
-                        !advertisementHasTransfers(camera.advertisementFlags)) return
-                    discovered[result.device.address] = result.device
-                    pending.complete(camera)
+            val match = CameraBleScanning.standby(report) {
+                check(refreshAdapterState()) { "请先打开手机蓝牙" }
+                val scanner = adapter?.bluetoothLeScanner ?: throw CameraScanFailed(3)
+                val received = AtomicBoolean(false)
+                val pending = CompletableDeferred<BleCamera>()
+                val callback = object : ScanCallback() {
+                    override fun onScanResult(callbackType: Int, result: ScanResult) {
+                        if (!pending.isActive) return
+                        received.set(true)
+                        val camera = advertisedCamera(result)
+                        if (camera.advertisedClientId != clientId || !matchesCameraName(camera.name, names) || !accepts(camera) ||
+                            !advertisementHasTransfers(camera.advertisementFlags)) return
+                        discovered[result.device.address] = result.device
+                        pending.complete(camera)
+                    }
+
+                    override fun onScanFailed(errorCode: Int) { pending.completeExceptionally(CameraScanFailed(errorCode)) }
                 }
-                override fun onScanFailed(errorCode: Int) { pending.completeExceptionally(IllegalStateException(bluetoothScanFailure(errorCode))) }
-            }
-            try {
-                scanner.startScan(filters, scanSettings, callback)
-                // Restart a silent initial scan once at six seconds. Renew a running standby scan every fifteen minutes.
-                if (firstScan) withTimeoutOrNull(6000) { pending.await() }?.let { return it }
-                if (!firstScan || received.get()) {
-                    withTimeoutOrNull(if (firstScan) 894_000L else 900_000L) { pending.await() }?.let { return it }
+                try {
+                    scanner.startScan(filters, options, callback)
+                    val initial = if (firstScan) withTimeoutOrNull(6000) { pending.await() } else null
+                    initial ?: if (!firstScan || received.get()) {
+                        withTimeoutOrNull(if (firstScan) 894_000L else 900_000L) { pending.await() }
+                    } else null
+                } finally {
+                    pending.cancel()
+                    runCatching { scanner.stopScan(callback) }
                 }
-            } finally {
-                pending.cancel()
-                runCatching { scanner.stopScan(callback) }
             }
+            if (match != null) return match
             firstScan = false
             delay(1000)
         }
@@ -543,7 +583,7 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
         return serverName
     }
 
-    private fun currentTime(): ByteArray {
+    internal fun currentTime(): ByteArray {
         val now = Instant.now()
         val rules = ZoneId.systemDefault().rules
         val offset = rules.getStandardOffset(now).totalSeconds / 60
@@ -602,25 +642,38 @@ internal class NikonBle(private val context: Context, private val scope: Corouti
         return generation
     }
 
+    fun supportsClassicCooperation(): Boolean = featureFlags and (1 shl 13) != 0
+
     fun transferRole(preference: BluetoothRole): BluetoothRole {
         val role = if (preference != BluetoothRole.AUTOMATIC) preference
-            else if (featureFlags and (1 shl 13) != 0) BluetoothRole.WAIT_FOR_CAMERA else BluetoothRole.CONNECT_TO_CAMERA
+            else if (supportsClassicCooperation()) BluetoothRole.WAIT_FOR_CAMERA else BluetoothRole.CONNECT_TO_CAMERA
         Log.i("ProofTray.Bluetooth", "Bluetooth role=$role; features=0x${featureFlags.toString(16)}")
         return role
     }
 
-    suspend fun requestBluetoothTransfer() {
+    fun <T> receiveImage(address: String, read: (Boolean) -> T): T {
+        receivingFrom = address
+        try { return read(interruptedImages.remove(address)) }
+        finally { receivingFrom = null }
+    }
+
+    suspend fun requestBluetoothTransfer(): Int {
         check(state.value.authenticated) { "请先连接 BLE 控制通道" }
         check(state.value.systemPaired) { "请先完成系统蓝牙配对" }
         check(featureFlags == 0 || featureFlags and (1 shl 5) != 0) { "相机未报告蓝牙图片传输能力" }
         stopScan()
         val connection = activeSession()
         acknowledgeConnectionRequest(connection) { !state.value.wifiRequested && !state.value.pairingInProgress }
+        if (connection.readable("2001")) connection.read("2001")
+        val configuration = connection.read("2004")
+        val maximum = try { nikonSppLength(configuration) } finally { configuration.fill(0) }
+        check(activeSession() === connection && connection.live) { "读取经典蓝牙配置时控制连接已变化" }
         val handoff = needsBluetoothHandoff(state.value.modelNumber)
         check(connection.write("2005", byteArrayOf(2), endsControlLink = handoff) {
             val current = state.value
             !current.wifiRequested && current.dataReady
         }) { "正在配对或使用 Wi-Fi，蓝牙数据传输暂候" }
+        return maximum
     }
 
     private suspend fun acknowledgeConnectionRequest(connection: NikonGattSession, allowed: () -> Boolean) {

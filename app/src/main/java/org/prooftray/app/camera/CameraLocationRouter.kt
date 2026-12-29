@@ -13,8 +13,6 @@ internal class CameraLocationRouter(
 ) {
     private val writes = Mutex()
     private var target: CameraLocationChannel? = null
-    /** Set when the user ends the Sony control link, so the location service does not reopen it on its own. */
-    @Volatile var sonyStopped = false
 
     suspend fun prepare(owner: Any, resume: Boolean): CameraLocationChannel? = writes.withLock {
         val previous = target
@@ -27,15 +25,16 @@ internal class CameraLocationRouter(
         val selected = settings.state.value
         fun selectionCurrent(): Boolean {
             val latest = settings.state.value
-            val activeId = camera.value.activeCameraId
-            if (activeId != null && activeId != latest.selectedCameraId) return false
-            if (!latest.locationSync || camera.value.manuallyDisconnected || (latest.sonySelected && sonyStopped)) return false
+            val connection = camera.value
+            if (!connection.matchesSelection(latest.selectedCamera)) return false
+            if (!latest.locationSync || connection.manuallyDisconnected || (latest.sonySelected && !sony.standbyAllowed.value)) return false
             return latest.selectedCameraId == selected.selectedCameraId && latest.selectedAddress == selected.selectedAddress
         }
         if (!selectionCurrent()) return@withLock null
         val channel = if (selected.sonySelected) {
             check(selected.sonyAddress.isNotBlank()) { "请先添加索尼相机" }
-            // Opening the location service only uses bonded BLE; it never requests a hotspot or a Wi-Fi session.
+            // Standby owns discovery when permitted. The location service should not wake a sleeping camera.
+            if (sony.canScan && !camera.value.sonyControlConnected) return@withLock null
             SonyLocationChannel(owner, sony, sony.location(selected.sonyAddress), ::selectionCurrent)
         } else {
             val bleSession = ble.locationSession()
@@ -43,7 +42,10 @@ internal class CameraLocationRouter(
             when {
                 bleSession != null && ble.state.value.connectedAddress == selected.controlAddress ->
                     NikonBleLocationChannel(owner, ble, bleSession, ::selectionCurrent)
-                wifi != null && wifi.link.supportsLocation() -> NikonWifiLocationChannel(owner, wifi, requests, wifiSession, ::selectionCurrent)
+                wifi != null && wifi.link.supportsLocation() && (!wifi.link.nikonStation || selected.nikonStationLocation) ->
+                    NikonWifiLocationChannel(owner, wifi, requests, wifiSession) {
+                        selectionCurrent() && (!wifi.link.nikonStation || settings.state.value.nikonStationLocation)
+                    }
                 else -> return@withLock null
             }
         }

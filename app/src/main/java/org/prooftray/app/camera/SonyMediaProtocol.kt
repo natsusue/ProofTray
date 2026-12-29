@@ -149,43 +149,6 @@ internal data class SonyScalar(val enabled: Int, val value: Long) {
     val supportsFileSizeReport: Boolean get() = enabled == 1 && (value and 0xffff_ffffL).toInt() >= 101
 }
 
-internal fun sonyScalar(bytes: ByteArray, code: Int): SonyScalar? {
-    val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-    require(b.remaining() >= 6 && (b.short.toInt() and 0xffff) == code) { "索尼属性描述不匹配" }
-    val type = b.short.toInt() and 0xffff
-    b.get() // writable
-    val enabled = b.get().toInt() and 255
-    return if (type in 1..8) b.readScalar(type, enabled) else null
-}
-
-/** Read the phone-selection status out of a full or changed SDIO_GetAllExtDevicePropInfo list. */
-internal fun sonyTransferModeStatus(bytes: ByteArray, controls: Set<Int>): Long? {
-    val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-    require(b.remaining() >= 8) { "索尼属性表不完整" }
-    val count = b.long
-    require(count in 0..(b.remaining() / 7).toLong()) { "索尼属性表长度无效" }
-    var status: Long? = null
-    repeat(count.toInt()) {
-        val code = b.short.toInt() and 0xffff
-        val type = b.short.toInt() and 0xffff
-        b.get()
-        val enabled = b.get().toInt() and 255
-        if (code in controls) {
-            b.skipBytes(5) // Four reserved bytes and the control descriptor's form flag.
-        } else {
-            if (code == 0xd295 && type in 1..8) status = b.readScalar(type, enabled).value
-            else repeat(2) { b.skipSonyValue(type) }
-            when (b.get().toInt() and 255) {
-                0 -> Unit
-                1 -> repeat(3) { b.skipSonyValue(type) }
-                2 -> repeat(2) { repeat(b.short.toInt() and 0xffff) { b.skipSonyValue(type) } }
-                else -> error("无法识别索尼属性描述格式")
-            }
-        }
-    }
-    return status
-}
-
 private fun ByteBuffer.readScalar(type: Int, enabled: Int): SonyScalar {
     val width = 1 shl ((type - 1) / 2)
     skipBytes(width) // default value precedes the current value

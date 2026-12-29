@@ -1,5 +1,6 @@
 package org.prooftray.app.camera
 
+import java.net.URI
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
@@ -60,6 +61,33 @@ class SonyImportTest {
         assertTrue(SonyControlData.advertisesPairing(null, true))
     }
 
+    @Test fun sonyStandbyUsesOnlyPoweredAdvertisementsAndTheRelevantImportPermission() {
+        val record = byteArrayOf(3, 0, 0, 0, 85, 49, 0x21, 0x40, 0, 0x23, 0, 0x80.toByte())
+        val advertised = requireNotNull(SonyControlData.advertisement(record))
+        assertEquals(true, advertised.powered)
+        assertEquals(true, advertised.backgroundTransfer)
+        assertEquals(false, SonyControlData.advertisement(record.copyOf().apply { this[7] = 0 })?.powered)
+        assertNull(SonyControlData.advertisement(record.copyOf(11))?.backgroundTransfer)
+        val initial = SonyControlData.cameraStatus(byteArrayOf(4, 0, 1, 2, 0, 3, 0, 2, 0, 3, 0, 10, 0))
+        val update = SonyControlData.cameraStatus(byteArrayOf(3, 0, 10, 1))
+        val status = initial.merge(update)
+        assertEquals(true, status.wifi?.ready)
+        assertFalse(status.permitsImport(backgroundSupported = false))
+        assertTrue(status.permitsImport(backgroundSupported = true))
+        assertTrue(SonyControlData.CameraStatus().permitsImport(backgroundSupported = false))
+    }
+
+    @Test fun foregroundStandbyYieldsToExplicitConnectionsAndManualDisconnect() {
+        val settings = AppSettings().withCamera(SavedCamera("sony", CameraMake.SONY, "α", "paired"))
+        fun target(camera: CameraState, visible: Boolean = true) =
+            sonyStandbyTarget(settings, camera, BleState(), visible, locationRunning = false, allowed = true)
+        assertEquals(SonyStandbyTarget("paired", false), target(CameraState()))
+        assertEquals(SonyStandbyTarget("paired", true), target(CameraState(), visible = false))
+        assertNull(target(CameraState(connecting = true)))
+        assertNull(target(CameraState(manuallyDisconnected = true)))
+        assertNull(target(CameraState(connected = true, make = CameraMake.NIKON)))
+    }
+
     @Test fun sonyControlCapabilitiesDistinguishAccessAuthenticationFromLanDiscovery() {
         val functions = SonyControlData.supportedFunctions(byteArrayOf(6, 0, 8, 1, 0, 10, 0))
         assertTrue(SonyControlData.SSH_INFO in functions)
@@ -107,10 +135,29 @@ class SonyImportTest {
         val xml = """<root xmlns="urn:schemas-upnp-org:device-1-0"><device><UDN>uuid:$id</UDN><friendlyName>Camera</friendlyName>
             <serviceList><service><serviceType>$st</serviceType></service></serviceList></device></root>"""
         assertEquals(SonyLanCamera(id, "Camera", host), sonyLanCamera(xml, host))
+        val location = URI("http://$host:64321/dd.xml")
+        val did = xml.replace("</service>", "<SCPDURL>/did.xml</SCPDURL></service>")
+        assertEquals(location.resolve("/did.xml"), sonyLanCamera(did, host, location)?.service)
+        assertNull(sonyLanCamera(did.replace("/did.xml", "//192.0.2.3/did.xml"), host, location)?.service)
+        assertTrue(sonyNetworkMatches(id, UUID.fromString("00000000-0000-1000-8000-000000000001")))
+        assertFalse(sonyNetworkMatches(id, UUID.fromString("00000000-0000-1000-9000-000000000002")))
         assertNull(sonyLanCamera(xml.replace(st, "other-service"), host))
         assertNull(sonyLanCamera("<!DOCTYPE root>$xml", host))
         val wire = Buffer().writeUtf8("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n<r/>\r\n0\r\n\r\n")
         assertEquals("<r/>", readSonyDescriptionBody(wire))
+    }
+
+    @Test fun lanSetupUsesTheCameraNetworkAndOnlyItsOwnControlAcknowledgement() {
+        val ssid = "相机".toByteArray()
+        val network = byteArrayOf(11, 0, 0, 1, 2, 6) + ssid
+        assertEquals("相机", SonyControlData.networkSsid(network))
+        assertNull(SonyControlData.networkSsid(network.copyOf(10)))
+        assertNull(SonyControlData.networkSsid(network.apply { this[4] = 1 }))
+        assertNull(SonyControlData.smartphoneControlResult(byteArrayOf(7, 0, 3, 1, 0, 0, 0, 0)))
+        assertEquals(true, SonyControlData.smartphoneControlResult(byteArrayOf(7, 0, 11, 1, 0, 0, 0, 0)))
+        assertEquals(false, SonyControlData.smartphoneControlResult(byteArrayOf(7, 0, 11, 2, 0, 0, 0, 1)))
+        assertTrue(SonyControlData.requires5GHz(byteArrayOf(4, 0, 0, 2, 3)))
+        assertFalse(SonyControlData.requires5GHz(byteArrayOf(4, 0, 0, 1, 3)))
     }
 
     @Test fun sonyHotspotIgnoresTheAndroidPlaceholderButKeepsRealLocalAddresses() {

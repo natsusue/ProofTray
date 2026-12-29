@@ -48,13 +48,17 @@ internal fun cameraConnectionSummary(state: LibraryUiState): CameraConnectionSum
             when { ready -> "蓝牙已连接 · Wi-Fi 未连接"; camera.stage == "连接已断开" -> "相机连接已断开"; else -> "相机连接未完成" },
             camera.message.orEmpty(), false, ready)
         !ble.adapterEnabled -> CameraConnectionSummary("手机蓝牙已关闭", "开启手机蓝牙后可连接相机；已有 Wi-Fi 连接仍可使用", false, false)
+        state.settings.sonySelected && camera.standbyIssue != null ->
+            CameraConnectionSummary("索尼蓝牙待机", camera.standbyIssue, false, false)
+        camera.sonyTransferReady -> CameraConnectionSummary("索尼机身有待传照片", "连接相机 Wi-Fi 接收选片", false, false)
+        camera.sonyNearby && !camera.sonyControlConnected -> CameraConnectionSummary("已发现索尼机身", "等待机身开机", false, false)
         state.settings.sonySelected -> CameraConnectionSummary(if (camera.sonyControlConnected) "索尼蓝牙已连接" else "已配对 · 相机未连接",
             "需要浏览和导入原片时，再连接相机 Wi-Fi", false, false)
         ble.pairingInProgress -> CameraConnectionSummary("正在连接蓝牙", ble.message, true, false)
         state.automatic.checking -> CameraConnectionSummary("正在检查待传照片", state.automatic.message, true, ready)
         state.automatic.transferring -> CameraConnectionSummary("蓝牙传图中", state.automatic.message, false, ready)
         ready -> CameraConnectionSummary("蓝牙已就绪", if (state.settings.autoDownload) state.automatic.message
-            else "可接收便携 JPEG，或连接 Wi-Fi 浏览原片", false, true)
+            else "可接收便携副本，或连接 Wi-Fi 浏览原片", false, true)
         state.automatic.watching && state.settings.autoKind == AutoDownloadKind.CAMERA_JPEG ->
             CameraConnectionSummary("蓝牙待机监听", state.automatic.message, false, false)
         state.settings.selectedCamera != null -> CameraConnectionSummary("已保存相机", ble.message, false, false)
@@ -63,7 +67,7 @@ internal fun cameraConnectionSummary(state: LibraryUiState): CameraConnectionSum
     }
 }
 
-internal enum class CameraAction { BROWSE, WAKE_WIFI, RETRY, BLUETOOTH_SETTINGS, ADD, SELECT, MANUAL, CANCEL, NONE }
+internal enum class CameraAction { BROWSE, WAKE_WIFI, RECEIVE_SELECTION, RETRY, BLUETOOTH_SETTINGS, ADD, SELECT, MANUAL, CANCEL, NONE }
 
 internal data class CameraPrimaryAction(val action: CameraAction, val label: String, val glyph: AppGlyph = AppGlyph.CAMERA)
 
@@ -83,6 +87,8 @@ internal fun cameraPrimaryAction(
         !saved && camera.manuallyDisconnected -> CameraPrimaryAction(CameraAction.MANUAL, "重新连接 Wi-Fi", AppGlyph.WIFI)
         !state.ble.adapterEnabled -> CameraPrimaryAction(CameraAction.BLUETOOTH_SETTINGS, "打开手机蓝牙", AppGlyph.BLUETOOTH)
         failed && camera.pairingTarget != null -> CameraPrimaryAction(CameraAction.RETRY, "重试配对", AppGlyph.REFRESH)
+        state.settings.sonySelected && camera.sonyTransferReady ->
+            CameraPrimaryAction(CameraAction.RECEIVE_SELECTION, "接收机身选片", AppGlyph.WIFI)
         state.hasSelectedNikon -> CameraPrimaryAction(CameraAction.WAKE_WIFI, "切换到 Wi-Fi", AppGlyph.WIFI)
         failed -> CameraPrimaryAction(CameraAction.RETRY, "重试连接", AppGlyph.REFRESH)
         saved && camera.manuallyDisconnected -> CameraPrimaryAction(CameraAction.WAKE_WIFI, "重新连接相机", AppGlyph.WIFI)
@@ -97,6 +103,7 @@ internal fun performCameraAction(
     when (action) {
         CameraAction.BROWSE -> onBrowse()
         CameraAction.WAKE_WIFI -> actions.onWakeWifi()
+        CameraAction.RECEIVE_SELECTION -> actions.onSonyReceive()
         CameraAction.RETRY -> actions.onRetryConnection()
         CameraAction.BLUETOOTH_SETTINGS -> actions.onOpenBluetoothSettings()
         CameraAction.ADD -> onPanel(CameraPanel.SEARCH)

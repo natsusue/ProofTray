@@ -3,7 +3,7 @@ package org.prooftray.app.domain
 import org.prooftray.app.util.sha256Hex
 
 enum class DownloadVariant { ORIGINAL, CAMERA_JPEG, CAMERA_JPEG_8MP }
-enum class AutoDownloadKind { CAMERA_JPEG, JPEG, RAW, BOTH }
+enum class AutoDownloadKind { CAMERA_JPEG, JPEG, RAW, BOTH, SONY_SELECTED }
 
 fun representationKey(originalKey: String, variant: DownloadVariant): String {
     if (variant == DownloadVariant.ORIGINAL) return originalKey
@@ -54,5 +54,6 @@ class NewObjectTracker {
 fun acceptsAutoFormat(format: MediaFormat, kind: AutoDownloadKind): Boolean = when (kind) {
     AutoDownloadKind.JPEG -> format == MediaFormat.JPEG
     AutoDownloadKind.RAW -> format == MediaFormat.RAW
+    AutoDownloadKind.SONY_SELECTED -> false // Only the camera's selection list determines membership.
     AutoDownloadKind.BOTH, AutoDownloadKind.CAMERA_JPEG -> format == MediaFormat.JPEG || format == MediaFormat.RAW
 }

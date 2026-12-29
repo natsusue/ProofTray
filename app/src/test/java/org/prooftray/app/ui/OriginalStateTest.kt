@@ -48,14 +48,16 @@ class OriginalStateTest {
         for (variant in DownloadVariant.entries) assertEquals(OriginalState.QUEUED, importState(queued, variant))
     }
 
-    @Test fun switchingToSonyUsesOriginalForTheBadgeAndNewFilter() {
+    @Test fun sonyUsesItsOwnPhoneSizeForTheBadgeAndNewFilter() {
         val photo = raw.copy(inImportList = true, jpegCopyImportedAtMillis = 1L)
         val browser = PhotoBrowserState(collection = PhotoCollection.CAMERA_IMPORT)
         val settings = AppSettings(manualVariant = DownloadVariant.CAMERA_JPEG)
         fun newPhotos(variant: DownloadVariant) = collectionAssets(listOf(photo), browser, photo.sourceId, setOf(photo.id), variant)
 
         assertEquals(emptyList<PhotoAsset>(), newPhotos(settings.effectiveManualVariant))
-        val sony = settings.withCamera(SavedCamera("1", CameraMake.SONY, "Sony", "sony")).effectiveManualVariant
+        val connected = settings.withCamera(SavedCamera("1", CameraMake.SONY, "Sony", "sony"))
+        assertEquals(DownloadVariant.CAMERA_JPEG, connected.effectiveManualVariant)
+        val sony = connected.updateSonyImports("1") { it.copy(phoneSize = DownloadVariant.ORIGINAL) }.effectiveManualVariant
         assertEquals(DownloadVariant.ORIGINAL, sony)
         assertEquals(OriginalState.CAMERA, importState(photo, sony))
         assertEquals(listOf(photo), newPhotos(sony))

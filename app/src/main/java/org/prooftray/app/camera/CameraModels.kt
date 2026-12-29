@@ -19,8 +19,11 @@ enum class ConnectionPhase { IDLE, BLUETOOTH, CAMERA_WIFI, PHONE_WIFI, PTP, READ
 data class CameraConnection(
     val mode: CameraMode = CameraMode.AP, val host: String = "", val port: Int = 15740, val ssid: String = "", val password: String = "",
     val security: CameraWifiSecurity = if (password.isEmpty()) CameraWifiSecurity.OPEN else CameraWifiSecurity.WPA2,
-    val sonyAccess: SonyAccess? = null, val sonyCamera: Boolean = false, val bssid: String? = null
+    val sonyAccess: SonyAccess? = null, val make: CameraMake = if (sonyAccess == null) CameraMake.OTHER else CameraMake.SONY,
+    val bssid: String? = null
 ) {
+    val sonyCamera: Boolean get() = make == CameraMake.SONY
+    fun needsSonyControl(sonySelected: Boolean) = sonySelected && make != CameraMake.NIKON && sonyAccess == null
     override fun toString(): String = "CameraConnection(mode=$mode, port=$port, security=$security)"
 }
 data class CameraState(

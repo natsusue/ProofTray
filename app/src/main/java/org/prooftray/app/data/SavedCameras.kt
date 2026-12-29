@@ -7,6 +7,9 @@ import org.prooftray.app.camera.cameraSerial
 import org.prooftray.app.camera.cameraSerialMatches
 import org.prooftray.app.domain.AppSettings
 import org.prooftray.app.domain.SavedCamera
+import org.prooftray.app.domain.SonyImportOptions
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
 
 internal val legacyCameraKeys = listOf("controlAddress", "controlName", "transferAddress", "controlSerial", "sonyAddress", "sonyName", "sonySelected")
 
@@ -25,9 +28,29 @@ internal fun encodeCameras(cameras: List<SavedCamera>): String = JSONArray().app
     cameras.forEach { camera ->
         put(JSONObject().put("id", camera.id).put("make", camera.make.name).put("name", camera.name)
             .put("controlAddress", camera.controlAddress).put("transferAddress", camera.transferAddress).put("serial", camera.serial)
-            .put("alias", camera.alias).put("lastConnectedAt", camera.lastConnectedAt).put("wifiSourceId", camera.wifiSourceId))
+            .put("alias", camera.alias).put("lastConnectedAt", camera.lastConnectedAt).put("wifiSourceId", camera.wifiSourceId)
+            .apply {
+                if (camera.make == CameraMake.SONY) {
+                    val options = camera.sonyImports
+                    put("sonyImports", JSONObject().put("notify", options.notifications).put("difference", options.difference)
+                        .put("phoneSize", options.phoneSize.name).put("differenceSize", options.differenceSize.name)
+                        .put("formats", JSONArray(options.formats.map { it.name })))
+                }
+            })
     }
 }.toString()
+
+private fun sonyImports(value: JSONObject?): SonyImportOptions {
+    if (value == null) return SonyImportOptions()
+    fun size(key: String) = if (value.optString(key) == DownloadVariant.ORIGINAL.name) DownloadVariant.ORIGINAL else DownloadVariant.CAMERA_JPEG
+    val formats = value.optJSONArray("formats")?.let { array ->
+        (0 until array.length()).mapNotNull { index ->
+            listOf(MediaFormat.RAW, MediaFormat.JPEG, MediaFormat.HEIF).find { it.name == array.optString(index) }
+        }.toSet()
+    }
+    return SonyImportOptions(value.optBoolean("notify"), value.optBoolean("difference"), size("phoneSize"), size("differenceSize"),
+        formats?.takeIf { it.isNotEmpty() } ?: SonyImportOptions().formats)
+}
 
 internal fun decodeCameras(encoded: String): List<SavedCamera> {
     val array = JSONArray(encoded)
@@ -36,7 +59,7 @@ internal fun decodeCameras(encoded: String): List<SavedCamera> {
         SavedCamera(id = item.getString("id"), make = CameraMake.valueOf(item.getString("make")), name = item.optString("name"),
             controlAddress = item.optString("controlAddress"), transferAddress = item.optString("transferAddress"),
             serial = item.optString("serial"), alias = item.optString("alias"), lastConnectedAt = item.optLong("lastConnectedAt").takeIf { it > 0 },
-            wifiSourceId = item.optString("wifiSourceId"))
+            wifiSourceId = item.optString("wifiSourceId"), sonyImports = sonyImports(item.optJSONObject("sonyImports")))
     }
 }
 

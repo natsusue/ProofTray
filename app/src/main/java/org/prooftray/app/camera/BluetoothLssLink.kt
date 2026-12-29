@@ -19,18 +19,24 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.ScheduledFuture
 import java.net.SocketTimeoutException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import org.json.JSONObject
 import org.prooftray.app.domain.BluetoothRole
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
 
-/** Short-lived classic Bluetooth data connection. BLE remains the separate, low-duty-cycle control channel. */
+/** Classic Bluetooth data connection. BLE remains the separate, low-duty-cycle control channel. */
 @SuppressLint("MissingPermission")
 internal class BluetoothLssLink(context: Context, private val address: String, private val role: BluetoothRole) : Closeable {
     private data class Frame(val magic: Int, val kind: Int, val flag: Int, val payload: ByteArray)
     private class Reply(val operation: Int, val transaction: Long) {
         val result = CompletableFuture<ByteArray>()
         val bytes = ByteArrayOutputStream()
+        var imageSize = 0L
         var expected = 0L
         var continuation = false
     }
@@ -44,11 +50,23 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
     @Volatile private var reply: Reply? = null
     @Volatile private var closed = false
     private lateinit var input: DataInputStream
+    private var sppLength = 0
+    private val events = NikonCommandScheduler(this) { close() }
     private var transaction = 0L
     lateinit var device: JSONObject
         private set
     private var operations = emptySet<Int>()
+    private val profile by lazy {
+        NikonImageProfile(device.optString("model"), device.optString("version")) { operation, arguments -> command(operation, arguments) }
+    }
     @Volatile private var sessionOpened = false
+    @Volatile var transferStopped = false
+        private set
+    @Volatile private var inBatch = false
+    private var automaticOpen = false
+    private val triggers = Channel<Boolean>(Channel.CONFLATED)
+    val transferSignals: ReceiveChannel<Boolean> get() = triggers
+    val live: Boolean get() = !closed && sessionOpened
 
     fun prepare() {
         require(role != BluetoothRole.AUTOMATIC) { "蓝牙连接方向尚未确定" }
@@ -61,8 +79,9 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         }
     }
 
-    fun connect(identity: ByteArray) {
+    fun connect(identity: ByteArray, maximum: Int) {
         require(identity.size == 8)
+        sppLength = maximum
         check(adapter != null && adapter.isEnabled) { "手机蓝牙未开启" }
         try {
             val connection = if (role == BluetoothRole.WAIT_FOR_CAMERA) {
@@ -99,10 +118,18 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
             sessionOpened = true
             transaction = 1
             operations = nikonOperations(operations) { op, params -> command(op, params) }
+            nikonEventOperation(operations, device.optString("model"))?.let { operation ->
+                events.observe {
+                    if (sessionOpened && !closed) readEvents(operation)
+                }
+            }
             Log.i("ProofTray.Bluetooth", "Bluetooth PTP session opened")
         } catch (error: Exception) {
             close()
-            throw IOException("蓝牙传图通道建立失败：${error.message}", error)
+            if (error is IOException && error !is PtpResponseException) {
+                throw BluetoothLinkFailure("蓝牙传图通道建立失败：${error.message}", error)
+            }
+            throw error
         }
     }
 
@@ -140,41 +167,122 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         return frame.payload
     }
 
-    fun startAutomatic() {
-        check(0x9520 in operations && 0x9521 in operations && 0x9522 in operations && 0x1008 in operations) {
-            "相机未报告蓝牙待传列表、小图或文件信息能力"
-        }
-        command(0x9520, longArrayOf(0x11))
+    private fun readEvents(operation: Int) {
+        val payload = try { command(operation, timeoutSeconds = nikonCommandSeconds(operation)) }
+        catch (_: PtpResponseException) { return }
+        nikonEventRecords(operation, payload)?.forEach(::onEvent)
     }
 
-    fun finishAutomatic() { command(0x9520, longArrayOf(0x22)) }
+    private fun onEvent(event: NikonEvent) {
+        when (event.instruction) {
+            NikonInstruction.START_TRANSFER -> {
+                transferStopped = false
+                if (!inBatch) triggers.trySend(true)
+            }
+            NikonInstruction.END_TRANSFER -> {
+                transferStopped = true
+                if (!inBatch) triggers.trySend(false)
+            }
+            else -> if (event.code == 0x4002) triggers.trySend(true)
+        }
+    }
+
+    fun startAutomatic() {
+        check(0x9520 in operations && 0x9521 in operations && (GET_LSS_IMAGE in operations || GET_PARTIAL_SPECIFIC_THUMB in operations) &&
+            0x1008 in operations) {
+            "相机未报告蓝牙待传列表、小图或文件信息能力"
+        }
+        profile.newBatch()
+        transferStopped = false
+        inBatch = true
+        if (!automaticOpen) {
+            command(0x9520, longArrayOf(0x11))
+            automaticOpen = true
+        }
+    }
+
+    fun awaitNextBatch() { inBatch = false }
+
+    fun finishAutomatic() {
+        try { command(0x9520, longArrayOf(0x22)) } finally { inBatch = false; automaticOpen = false }
+    }
 
     fun finishSession() {
         if (!sessionOpened || closed) return
         sessionOpened = false
+        events.close()
         try { command(0x1003, timeoutSeconds = 2) }
         catch (error: Exception) { Log.i("ProofTray.Bluetooth", "PTP close not acknowledged; closing owned data socket", error) }
     }
-    fun objectInfo(handle: Long): JSONObject = JSONObject(NativePtp.info(command(0x1008, longArrayOf(handle)), false))
+    fun objectInfo(handle: Long): JSONObject {
+        val budget = NikonImageBudget()
+        val data = nikonImageWhenReady(::waitForCamera, budget) { command(0x1008, longArrayOf(handle), budget = budget) }
+        return JSONObject(NativePtp.info(data, false))
+    }
 
     fun pendingImages(): BluetoothTransferSelection = bluetoothTransferSelection(command(0x9521, longArrayOf(0)))
 
-    fun portableJpeg(handle: Long): ByteArray {
-        var bytes = byteArrayOf()
-        for (attempt in 0..2) {
-            try { bytes = command(0x9522, longArrayOf(handle, 3, 0)); break }
-            catch (error: PtpResponseException) {
-                if (error.response != 0x2019 || attempt == 2) throw error
-                Thread.sleep(250L * (attempt + 1))
+    fun imageSize(photo: RemotePhoto, requested: DownloadVariant) = profile.choose(requested, photo.asset.format, operations)
+
+    fun receiveImage(photo: RemotePhoto, preferPartial: Boolean, requested: DownloadVariant): NikonReceivedImage {
+        val budget = NikonImageBudget()
+        var size = requested
+        var retry = false
+        while (true) {
+            if (size == DownloadVariant.ORIGINAL) {
+                if (0x1009 !in operations || photo.asset.format !in setOf(MediaFormat.JPEG, MediaFormat.HEIF) ||
+                    photo.asset.sizeBytes !in 1..16L * 1024 * 1024) {
+                    throw UnsupportedCameraImage("机身没有可用副本，请通过 Wi-Fi 导入原片")
+                }
+                val bytes = command(0x1009, longArrayOf(photo.handle), timeoutSeconds = 180, budget = budget)
+                if (bytes.size.toLong() != photo.asset.sizeBytes) throw UnsupportedCameraImage("机身原片长度发生变化，请重新确认")
+                return NikonReceivedImage(bytes, size)
+            }
+            try {
+                val bytes = portableImage(photo.handle, preferPartial, size == DownloadVariant.CAMERA_JPEG_8MP, budget)
+                return NikonReceivedImage(bytes, size)
+            } catch (error: PtpResponseException) {
+                size = if (size == DownloadVariant.CAMERA_JPEG_8MP && error.receivedBytes == 0L &&
+                    error.response in setOf(0x2006, 0x200a, 0x201d, 0xa00f)) DownloadVariant.CAMERA_JPEG
+                    else nikonImageFallback(size, retry, error) ?: throw error
+                retry = true
             }
         }
-        check(bytes.size > 2 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte()) { "相机返回的便携副本不是 JPEG" }
-        return bytes
+    }
+
+    private fun portableImage(handle: Long, preferPartial: Boolean, eightMp: Boolean, budget: NikonImageBudget): ByteArray {
+        for (request in nikonPortableCommands(operations, preferPartial, eightMp)) {
+            if (eightMp && !profile.supportsEight(request.operation, operations)) continue
+            val bytes = try {
+                if (request.operation == GET_PARTIAL_SPECIFIC_THUMB) {
+                    nikonPartialImage(handle, checkNotNull(request.size), ::waitForCamera, budget) { params ->
+                        var total = 0L
+                        val fragment = command(request.operation, params, budget = budget) { total = it }
+                        NikonImagePart(fragment, total)
+                    }
+                } else nikonImageWhenReady(::waitForCamera, budget) { command(GET_LSS_IMAGE, request.parameters(handle), budget = budget) }
+            } catch (error: PtpResponseException) {
+                if (error.response != 0x2005) throw error
+                operations = operations - request.operation
+                continue
+            }
+            return bytes
+        }
+        throw UnsupportedCameraImage("机身未提供可用的蓝牙便携图像")
+    }
+
+    private fun waitForCamera(): Boolean {
+        Thread.sleep(50)
+        return !closed && !transferStopped
     }
 
     @Synchronized
-    private fun command(operation: Int, parameters: LongArray = longArrayOf(), timeoutSeconds: Long = 30): ByteArray {
+    private fun command(
+        operation: Int, parameters: LongArray = longArrayOf(), timeoutSeconds: Long = 30,
+        budget: NikonImageBudget? = null, imageSize: ((Long) -> Unit)? = null
+    ): ByteArray {
         check(!closed && parameters.size <= 5) { "蓝牙传图会话已关闭" }
+        val timeoutMillis = minOf(timeoutSeconds * 1000L, budget?.remainingMillis() ?: Long.MAX_VALUE)
         val id = transaction
         if (transaction != 0L) transaction++
         val pending = Reply(operation, id)
@@ -183,19 +291,21 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         try {
             alarm = timeout.schedule({
                 if (reply === pending && pending.result.completeExceptionally(SocketTimeoutException("蓝牙操作 0x${operation.toString(16)} 超时"))) close()
-            }, timeoutSeconds, TimeUnit.SECONDS)
+            }, timeoutMillis, TimeUnit.MILLISECONDS)
             val size = 12 + parameters.size * 4
             val packet = ByteBuffer.allocate(8 + size).order(ByteOrder.LITTLE_ENDIAN)
                 .putShort(0xa5a5.toShort()).put(1).put(1).putInt(size)
                 .putInt(size).putShort(1).putShort(operation.toShort()).putInt(id.toInt())
             parameters.forEach { packet.putInt(it.toInt()) }
             socket!!.outputStream.apply { write(packet.array()); flush() }
-            return pending.result.get(timeoutSeconds, TimeUnit.SECONDS)
+            return pending.result.get(timeoutMillis, TimeUnit.MILLISECONDS).also { imageSize?.invoke(pending.imageSize) }
         } catch (error: Exception) {
             val cause = if (error is ExecutionException) error.cause else error
             if (cause is PtpResponseException && cause.receivedBytes == 0L) throw cause
             close()
-            throw IOException("蓝牙操作 0x${operation.toString(16)} 失败：${error.cause?.message ?: error.message}", error)
+            val message = "蓝牙操作 0x${operation.toString(16)} 失败：${cause?.message ?: error.message}"
+            if (cause is TimeoutException || (cause is IOException && cause !is PtpResponseException)) throw BluetoothLinkFailure(message, cause)
+            throw IOException(message, error)
         } finally { alarm?.cancel(false); if (reply === pending) reply = null }
     }
 
@@ -217,7 +327,12 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
                 val type = data.short.toInt() and 65535
                 val code = data.short.toInt() and 65535
                 val id = data.int.toLong() and 0xffff_ffffL
-                if (type == 4) continue  // BLE owns wake-up notifications; these events do not complete a command.
+                if (type == 4) {
+                    if (data.remaining() % 4 == 0 && data.remaining() <= 20) {
+                        onEvent(NikonEvent(code, LongArray(data.remaining() / 4) { data.int.toLong() and 0xffff_ffffL }))
+                    }
+                    continue
+                }
                 check(current != null && current.transaction == id) { "蓝牙 PTP 事务号不匹配" }
                 if (type == 2) {
                     check(code == current.operation && size in 12..(16L * 1024 * 1024 + 12)) { "蓝牙图片数据长度无效" }
@@ -231,6 +346,9 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
                     }
                     else {
                         check(current.bytes.size().toLong() == current.expected) { "蓝牙图片尚未接收完整" }
+                        if (current.operation == GET_PARTIAL_SPECIFIC_THUMB && data.remaining() >= 8) {
+                            current.imageSize = data.getInt(data.position() + 4).toLong() and 0xffff_ffffL
+                        }
                         current.result.complete(current.bytes.toByteArray())
                     }
                 }
@@ -251,11 +369,20 @@ internal class BluetoothLssLink(context: Context, private val address: String, p
         val flag = data.get().toInt() and 255
         val count = data.int.toLong() and 0xffff_ffffL
         check(count <= 16L * 1024 * 1024 + 12) { "蓝牙数据帧过大" }
-        return Frame(magic, kind, flag, ByteArray(count.toInt()).also { input.readFully(it) })
+        val payload = ByteArray(count.toInt())
+        var offset = 0
+        while (offset < payload.size) {
+            val length = minOf(sppLength.takeIf { it > 0 } ?: payload.size, payload.size - offset)
+            input.readFully(payload, offset, length)
+            offset += length
+        }
+        return Frame(magic, kind, flag, payload)
     }
 
     override fun close() {
         closed = true
+        triggers.close()
+        events.close()
         runCatching { server?.close() }
         runCatching { socket?.close() }
         reply?.result?.completeExceptionally(IOException("蓝牙传图连接已关闭"))

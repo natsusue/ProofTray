@@ -15,6 +15,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -51,6 +52,7 @@ import org.prooftray.app.camera.CameraMake
 import org.prooftray.app.camera.CameraMode
 import org.prooftray.app.camera.ConnectionPhase
 import org.prooftray.app.camera.SonyAccess
+import org.prooftray.app.camera.keepWifiInBackground
 
 internal enum class CameraPanel { DEVICES, SEARCH, MANUAL, DIAGNOSTICS }
 
@@ -131,6 +133,19 @@ internal fun CameraScreen(
                     }
                     ConnectionTroubleshooting(state.camera.connectionMake)
                 } else state.camera.message?.let { ErrorNotice(it) }
+                if (state.camera.connected && !state.settings.keepWifiInBackground(state.camera.make, state.camera.wifiMode)) {
+                    Text("切到后台会断开 Wi-Fi 并保留断点。需要后台传图时，可在“设置 → 功耗与响应”中开启。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                state.camera.sonyBatch?.let { version ->
+                    val generation = state.camera.generation
+                    var confirm by rememberSaveable(generation, version) { mutableStateOf(false) }
+                    TextButton(onClick = { confirm = true }) { Text("停止本批机身选片") }
+                    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("停止本批机身选片？") },
+                        text = { Text("将向支持的机身请求取消本批发送，保留已保存的照片和未完成的断点。") },
+                        confirmButton = { TextButton(onClick = { confirm = false; actions.onCancelSonyBatch(generation, version) }) { Text("停止") } },
+                        dismissButton = { TextButton(onClick = { confirm = false }) { Text("继续接收") } })
+                }
                 if (summary.busy) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
@@ -174,6 +189,11 @@ internal fun CameraScreen(
                         if (!enabled) Text("等待当前连接操作完成", style = MaterialTheme.typography.bodySmall)
                     }
                 }
+                if (state.camera.connected && state.camera.nikonWmu && !summary.busy) {
+                    TextButton(onClick = { actions.onCheckWmuTransfers(state.camera.generation) }, enabled = !state.camera.paused) {
+                        Text("接收机身标记的 JPEG 副本")
+                    }
+                }
                 val canDisconnect = state.camera.connected || state.camera.sonyControlConnected ||
                     state.ble.authenticated || state.automatic.transferring
                 if (!summary.busy && canDisconnect) {
@@ -181,7 +201,7 @@ internal fun CameraScreen(
                 }
                 if (nikon && !summary.busy && state.ble.adapterEnabled && !state.camera.connected) {
                     if (state.automatic.transferring) TextButton(onClick = actions.onDisconnectControl) { Text("停止蓝牙接收") }
-                    else if (summary.bluetoothReady) TextButton(onClick = actions.onCheckBluetoothTransfers) { Text("接收待传 JPEG") }
+                    else if (summary.bluetoothReady) TextButton(onClick = actions.onCheckBluetoothTransfers) { Text("接收待传照片") }
                 }
             }
         }
@@ -220,11 +240,15 @@ internal fun CameraScreen(
         item {
             AnimatedVisibility(panel == CameraPanel.DIAGNOSTICS) {
                 SectionCard("连接诊断", glyph = AppGlyph.SETTINGS) {
+                    LaunchedEffect(state.camera.generation, state.camera.connected) { actions.onRefreshDiagnostics() }
                     SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (pairing == null) Text(state.camera.stage)
                             else if (!showNikonDiagnostics) Text("蓝牙配对 · ${state.camera.stage}")
                             state.camera.protocolDiagnostic?.let { Text(it) }
+                            state.camera.sessionDetails?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            state.camera.lastDisconnect?.let { Text("上次中断\n$it", style = MaterialTheme.typography.bodySmall) }
+                            TextButton(onClick = actions.onRefreshDiagnostics) { Text("更新诊断") }
                             if (pairing == null) {
                                 state.camera.message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                                 TextButton(onClick = actions.onOpenWifi) { Text("系统 Wi-Fi 面板") }
@@ -293,7 +317,6 @@ private fun ManualConnection(state: LibraryUiState, actions: LibraryActions, vis
     onModeChange: (CameraMode) -> Unit, onRegister: () -> Unit, onConnect: (CameraConnection) -> Unit) {
     var apHost by rememberSaveable { mutableStateOf("") }
     var staHost by rememberSaveable { mutableStateOf("") }
-    var discoveredSonyHost by rememberSaveable { mutableStateOf("") }
     var ssid by rememberSaveable { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var port by rememberSaveable { mutableStateOf("15740") }
@@ -330,11 +353,14 @@ private fun ManualConnection(state: LibraryUiState, actions: LibraryActions, vis
                 TextButton(onClick = actions.onDiscoverCamera, enabled = enabled) { Text("搜索局域网相机") }
                 state.cameraEndpoints.forEach { endpoint ->
                     val selected = staHost == endpoint.host && port == endpoint.port.toString()
-                    val status = "${endpoint.host}:${endpoint.port} · " + if (selected) "已选中" else "局域网已发现"
+                    val status = "${endpoint.host}:${endpoint.port} · " + when {
+                        endpoint.registration -> if (selected) "已选中，连接时核对配对码" else "可登记手机"
+                        selected -> "已选中"
+                        else -> "局域网已发现"
+                    }
                     DiscoveredCameraRow(endpoint.make, endpoint.name, status, enabled) {
                         staHost = endpoint.host
                         port = endpoint.port.toString()
-                        discoveredSonyHost = if (endpoint.make == CameraMake.SONY) endpoint.host else ""
                         if (endpoint.make != CameraMake.SONY) manualAuth = false
                     }
                 }
@@ -363,10 +389,14 @@ private fun ManualConnection(state: LibraryUiState, actions: LibraryActions, vis
                     modifier = Modifier.fillMaxWidth())
             }
             PrimaryAction("连接", onClick = {
-                val discoveredSony = mode == CameraMode.STA && discoveredSonyHost.isNotBlank() && host == discoveredSonyHost
+                val make = when {
+                    manualAuth -> CameraMake.SONY
+                    mode == CameraMode.STA -> state.cameraEndpoints.singleOrNull { it.host == host.trim() && it.port == portNumber }?.make
+                    else -> null
+                }
                 if (portNumber != null) onConnect(CameraConnection(mode, host, portNumber,
                     if (mode == CameraMode.AP) ssid else "", if (mode == CameraMode.AP) password else "",
-                    sonyAccess = access, sonyCamera = manualAuth || (discoveredSony && !state.settings.sonySelected)))
+                    sonyAccess = access, make = make ?: CameraMake.OTHER))
                 if (manualAuth) secret = ""
             }, modifier = Modifier.fillMaxWidth(), enabled = enabled && portNumber != null && portNumber in 1..65535 &&
                 (!manualAuth || access != null) && (mode == CameraMode.AP || host.isNotBlank()), glyph = AppGlyph.WIFI)

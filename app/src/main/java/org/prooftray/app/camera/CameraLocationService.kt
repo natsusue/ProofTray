@@ -54,6 +54,7 @@ class CameraLocationService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        settings.refresh()
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
             startupFailure = "需要精确位置授权后才能启动"
             mutableState.value = LocationSyncState(message = startupFailure!!)
@@ -76,8 +77,9 @@ class CameraLocationService : Service() {
                 .distinctUntilChanged().collect { wake.trySend(Unit) }
         }
         scope.launch { controller.sonyLocationChanges.collect { wake.trySend(Unit) } }
+        scope.launch { controller.nikonLocationRequests.collect { wake.trySend(Unit) } }
         scope.launch {
-            settings.state.map { listOf(it.locationSync, it.sonySelected, it.selectedAddress, it.powerProfile) }
+            settings.state.map { listOf(it.locationSync, it.sonySelected, it.selectedAddress, it.powerProfile, it.nikonStationLocation) }
                 .distinctUntilChanged().collect { wake.trySend(Unit) }
         }
         scope.launch {
@@ -104,6 +106,7 @@ class CameraLocationService : Service() {
                     // Connection setup may wake the loop; sample against the now-bound session.
                     wake.tryReceive()
                     if (!channel.isCurrent() || (channel.sony && !channel.requested())) continue
+                    nikonFixActive = !channel.sony
                     report("获取当前位置")
                     val fix = freshLocation(channel.maxAgeNanos)
                     if (fix == null) {
@@ -127,7 +130,7 @@ class CameraLocationService : Service() {
                     runCatching { withContext(Dispatchers.IO) { controller.location.clear(owner) } }
                     failures = (failures + 1).coerceAtMost(3)
                     report("位置同步等待重试：${error.message}")
-                }
+                } finally { nikonFixActive = false }
                 if (sampleRequested) continue
                 val selected = settings.state.value
                 val seconds = if (selected.sonySelected) 10L else selected.powerProfile.locationSeconds.toLong()
@@ -150,6 +153,7 @@ class CameraLocationService : Service() {
             override fun onLocationChanged(location: Location) { if (usable(location, maxAgeNanos)) result.complete(Location(location)) }
             override fun onProviderEnabled(provider: String) = Unit
             override fun onProviderDisabled(provider: String) = Unit
+            @Suppress("OVERRIDE_DEPRECATION") // Android 10 requires this listener method.
             override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
         }
         try {
@@ -193,6 +197,8 @@ class CameraLocationService : Service() {
     }
 
     companion object {
+        @Volatile internal var nikonFixActive = false
+            private set
         private val mutableState = MutableStateFlow(LocationSyncState())
         val state = mutableState.asStateFlow()
         fun startFromForeground(context: Context) { context.startForegroundService(Intent(context, CameraLocationService::class.java)) }

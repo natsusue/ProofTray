@@ -28,6 +28,7 @@ import org.prooftray.app.domain.AppSettings
 import org.prooftray.app.domain.PowerProfile
 import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.AutoDownloadKind
+import org.prooftray.app.domain.SonyImportOptions
 import org.prooftray.app.domain.DownloadVariant
 
 enum class UiNoticeAction { VIEW_IMPORTS, VIEW_EXPORTS, VIEW_PHOTOS, UNDO_EDIT }
@@ -119,6 +120,7 @@ data class LibraryActions(
     val onDisconnectWifi: () -> Unit,
     val onRetryConnection: () -> Unit,
     val onRefreshCamera: () -> Unit,
+    val onRefreshDiagnostics: () -> Unit,
     val onDiscoverCamera: () -> Unit,
     val onOpenWifi: () -> Unit,
     val onScanBle: () -> Unit,
@@ -130,6 +132,9 @@ data class LibraryActions(
     val onRepairSelectedCamera: () -> Unit,
     val onDiscoverClassic: () -> Unit,
     val onWakeWifi: () -> Unit,
+    val onSonyReceive: () -> Unit,
+    val onCancelSonyBatch: (Int, Int) -> Unit,
+    val onResumeSonyBatch: (Int, String) -> Unit,
     val onSwitchToBluetooth: () -> Unit,
     val onDownloadSelection: () -> Unit,
     val onDownloadPhoto: (String) -> Unit,
@@ -151,7 +156,8 @@ data class LibraryActions(
     val onRemoveFromLibrary: (Boolean) -> Unit,
     val onDeletePhotos: (List<PhotoAsset>) -> Unit,
     val onBeginRegistration: () -> Unit,
-    val onConfirmRegistration: () -> Unit,
+    val onConfirmRegistration: (Int) -> Unit,
+    val onSonyHotspot: (Int, Boolean, Boolean) -> Unit,
     val onSystemEdit: () -> Unit,
     val onImportColor: () -> Unit,
     val onSetLutDefault: (String, LutUsage) -> Unit,
@@ -168,11 +174,16 @@ data class LibraryActions(
     val onSaveColorPreset: (String, ColorLookSettings) -> Unit,
     val onExportColorPreset: (ColorPreset) -> Unit,
     val onOpenColorSource: (String) -> Unit,
+    val onSetSonyImports: (String, SonyImportOptions) -> Unit,
     val onSetAutoDownload: (Boolean) -> Unit,
     val onSetAutoKind: (AutoDownloadKind) -> Unit,
+    val onSetNikonAuto8Mp: (Boolean) -> Unit,
+    val onSetKeepCameraWifi: (Boolean) -> Unit,
+    val onSetNikonHotspotImport: (Boolean) -> Unit,
     val onSetManualVariant: (DownloadVariant) -> Unit,
     val onSetPowerProfile: (PowerProfile) -> Unit,
     val onSetLocationSync: (Boolean) -> Unit,
+    val onSetNikonStationLocation: (Boolean) -> Unit,
     val onSetPairingTimeSync: (Boolean) -> Unit,
     val onSetRequestedTimeSync: (Boolean) -> Unit,
     val onRefreshPairedDevices: () -> Unit,
@@ -181,6 +192,7 @@ data class LibraryActions(
     val onSetBluetoothRole: (BluetoothRole) -> Unit,
     val onDisconnectControl: () -> Unit,
     val onCheckBluetoothTransfers: () -> Unit,
+    val onCheckWmuTransfers: (Int) -> Unit,
     val onOpenBluetoothSettings: () -> Unit,
     val onOpenAppSettings: () -> Unit
 )

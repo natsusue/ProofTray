@@ -1,8 +1,8 @@
 package org.prooftray.app.camera
 
-import android.content.Context
-import android.net.Uri
 import android.os.ParcelFileDescriptor
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -16,14 +16,47 @@ internal interface CameraTransferProgress {
     suspend fun awaitResume()
 }
 
-internal class CameraFileReceiver(context: Context, private val requests: Mutex, private val active: () -> PtpLink) {
-    private val context = context.applicationContext
+internal class CameraFileReceiver(private val outputs: CameraOutputStore, private val requests: Mutex, private val active: () -> PtpLink) {
+    /** A reused handle and identical file name are not enough to resume a standard PTP object on a different card. */
+    suspend fun confirmCheckpoint(task: CameraDownload, link: PtpLink, checkCancelled: () -> Unit) {
+        val photo = task.photo
+        if (!link.supportsPartial(photo.asset.sizeBytes)) return
+        if (link.hasSonyMediaIdentity && (photo.sonySelection == null || photo.asset.cameraContentKey != null)) return
+        // Legacy Sony 9211 always requests a 3 MiB block. Its receive limit must allow the entire reply.
+        val legacySony = link.make == CameraMake.SONY && !link.hasSonyMediaIdentity
+        val count = minOf(if (legacySony) link.chunkSize.toLong() else 32768L, task.syncedBytes).toInt()
+        if (count <= 0 || task.syncedBytes > photo.asset.sizeBytes) throw CameraFileChanged("原片断点无效")
+        ParcelFileDescriptor.AutoCloseInputStream(outputs.readPending(task)).use { local ->
+            for (position in setOf(0L, task.syncedBytes - count)) {
+                currentCoroutineContext().ensureActive()
+                checkCancelled()
+                val expected = ByteBuffer.allocate(count)
+                local.channel.position(position)
+                while (expected.hasRemaining()) {
+                    if (local.channel.read(expected) <= 0) throw CameraFileChanged("未完成副本比记录的断点短")
+                }
+                val limit = if (legacySony) minOf(link.chunkSize.toLong(), photo.asset.sizeBytes - position).toInt() else count
+                val actual = ByteArrayOutputStream(limit)
+                requests.withLock {
+                    check(active() === link) { "相机会话已更换" }
+                    link.partial(photo.handle, position, limit, actual, firstRead = false)
+                }
+                expected.flip()
+                if (actual.size() < count || ByteBuffer.wrap(actual.toByteArray(), 0, count) != expected) {
+                    throw CameraFileChanged("原片与已接收的数据不符，已保留原断点")
+                }
+            }
+        }
+    }
 
-    suspend fun receive(photo: RemotePhoto, transferSession: PtpLink, uri: Uri, checkpoint: Long, progress: CameraTransferProgress) {
-        val descriptor = context.contentResolver.openFileDescriptor(uri, "rw") ?: error("无法打开待导入文件")
+    suspend fun receive(task: CameraDownload, transferSession: PtpLink, progress: CameraTransferProgress) {
+        val photo = task.photo
+        val checkpoint = task.syncedBytes
+        val descriptor = outputs.openPending(task)
         ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { stream ->
             val partial = transferSession.supportsPartial(photo.asset.sizeBytes)
-            var offset = if (partial && checkpoint in 0..minOf(stream.channel.size(), photo.asset.sizeBytes)) checkpoint else 0L
+            check(checkpoint in 0..minOf(stream.channel.size(), photo.asset.sizeBytes)) { "待传文件与保存的断点不匹配，已保留文件" }
+            var offset = if (partial) checkpoint else 0L
             stream.channel.truncate(offset)
             stream.channel.position(offset)
             if (!partial) {

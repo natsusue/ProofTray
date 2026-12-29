@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -15,11 +16,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.prooftray.app.camera.CameraMake
 
 @Composable
 internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, onOpen: (CameraPanel?) -> Unit) {
@@ -99,6 +103,52 @@ internal fun LibraryErrorNotice(state: LibraryUiState, actions: LibraryActions) 
 /** Hosted by LibraryContent after every other page/dialog, so a connection request never loses its confirmation on navigation. */
 @Composable
 internal fun CameraRegistrationDialogs(state: LibraryUiState, actions: LibraryActions, registering: Boolean, onClose: () -> Unit) {
+    val camera = state.camera
+    val dismissed = rememberSaveable(state.settings.selectedCameraId, camera.selectionOffered) { mutableStateOf(false) }
+    val available = !camera.connected || (camera.activeCameraId == state.settings.selectedCameraId && !state.settings.sonyTransferNotifications)
+    if (state.settings.sonySelected && camera.selectionOffered && available && !camera.connecting &&
+        !camera.manuallyDisconnected && !camera.sonySelectionOnce && camera.sonyBatch == null) {
+        if (!dismissed.value) {
+            val later = { dismissed.value = true }
+            AlertDialog(onDismissRequest = later, title = { Text("接收机身选择的照片") },
+                text = { Text(if (camera.connected) "当前批次完成后接收机身选片？" else "相机有待传照片。通过 Wi-Fi 连接并接收本批照片？") },
+                confirmButton = { TextButton(onClick = { later(); actions.onSonyReceive() }) { Text(if (camera.connected) "接收" else "连接并接收") } },
+                dismissButton = { TextButton(onClick = later) { Text("稍后") } })
+        }
+    }
+    if (camera.connected && !camera.connecting && !camera.paused && !camera.selectionOffered && camera.sonyBatch == null &&
+        camera.make == CameraMake.SONY && !registering && camera.pairingCode == null) {
+        val waiting = camera.tasks.filter { it.confirmResume && it.pending && !it.protectedOutput && it.photo.cameraIdentity == camera.sourceId }
+        waiting.firstOrNull()?.batchId?.let { batch ->
+            val later = rememberSaveable(camera.generation, batch) { mutableStateOf(false) }
+            if (!later.value) {
+                val count = waiting.count { it.batchId == batch }
+                AlertDialog(onDismissRequest = { later.value = true }, title = { Text("继续上次的导入？") },
+                    text = { Text("本批还有 $count 张照片。将重新核对存储卡和原文件，再从已保存的位置继续。") },
+                    confirmButton = { TextButton(onClick = {
+                        later.value = true
+                        actions.onResumeSonyBatch(camera.generation, batch)
+                    }) { Text("继续导入") } },
+                    dismissButton = { TextButton(onClick = { later.value = true }) { Text("稍后") } })
+            }
+        }
+    }
+    if (state.camera.sonyHotspotPrompt) {
+        val generation = state.camera.generation
+        val skip = rememberSaveable(generation) { mutableStateOf(false) }
+        val cancel = { actions.onSonyHotspot(generation, false, false) }
+        AlertDialog(onDismissRequest = cancel, title = { Text("改用相机热点") }, text = {
+            Column {
+                Text("未能通过当前 Wi-Fi 连接相机。改用机身热点时，手机可能暂时无法上网。")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = skip.value, onCheckedChange = { skip.value = it })
+                    Text("下次直接切换")
+                }
+            }
+        }, confirmButton = {
+            TextButton(onClick = { actions.onSonyHotspot(generation, true, skip.value) }) { Text("切换") }
+        }, dismissButton = { TextButton(onClick = cancel) { Text("取消") } })
+    }
     if (registering) AlertDialog(onDismissRequest = onClose, title = { Text("登记当前手机") },
         text = { Text("首次 STA 连接可能需要登记手机。开始后请核对机身配对码。") },
         confirmButton = { TextButton(onClick = { onClose(); actions.onBeginRegistration() }) { Text("开始登记") } },
@@ -108,7 +158,9 @@ internal fun CameraRegistrationDialogs(state: LibraryUiState, actions: LibraryAc
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(code, style = MaterialTheme.typography.headlineLarge)
                 Text("与相机显示一致，并在机身确认后继续。")
-            } }, confirmButton = { TextButton(onClick = actions.onConfirmRegistration) { Text("已核对，完成登记") } },
+            } }, confirmButton = {
+                TextButton(onClick = { actions.onConfirmRegistration(state.camera.generation) }) { Text("已核对，完成登记") }
+            },
             dismissButton = { TextButton(onClick = actions.onDisconnectCamera) { Text("取消并断开") } })
     }
 }

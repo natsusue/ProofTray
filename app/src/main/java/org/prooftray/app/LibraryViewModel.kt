@@ -41,9 +41,9 @@ import org.prooftray.app.ui.UiNotice
 import org.prooftray.app.ui.UiNoticeAction
 import org.prooftray.app.ui.PhotoEditorState
 import org.prooftray.app.camera.CameraController
+import org.prooftray.app.camera.CameraLocationService
 import org.prooftray.app.camera.CameraMake
 import org.prooftray.app.camera.DownloadStatus
-import org.prooftray.app.domain.SavedCamera
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.color.LutRepository
 import org.prooftray.app.domain.ColorLookSettings
@@ -59,9 +59,9 @@ import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.domain.PowerProfile
 import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.AutoDownloadKind
+import org.prooftray.app.domain.SonyImportOptions
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.selectedPhotos
-import org.prooftray.app.camera.CameraLocationService
 import org.prooftray.app.data.MediaDeleteTarget
 import org.prooftray.app.data.MediaDeletion
 import org.prooftray.app.data.PhotoPreviewLoader
@@ -465,14 +465,33 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     fun cancelTask(id: String) = exporter.cancel(id)
     fun clearExportHistory() = runOperation { exporter.clearHistory() }
     fun clearDownloadHistory() = runOperation { camera.clearDownloadHistory() }
+    fun setSonyImports(id: String, value: SonyImportOptions) {
+        val before = preferences.state.value
+        if (!before.sonySelected || before.selectedCameraId != id) return
+        preferences.update { it.updateSonyImports(id) { value } }
+        if ((value.notifications && !before.sonyTransferNotifications) || (value.difference && !before.sonyDifferenceEnabled)) {
+            camera.resumeAutomaticDownloads()
+        }
+    }
+
     fun setAutoDownload(value: Boolean) {
-        if (value) camera.resumeAutomaticDownloads()
         preferences.update { it.copy(autoDownload = value) }
+        if (value) camera.resumeAutomaticDownloads()
     }
     fun setAutoKind(value: AutoDownloadKind) = preferences.update { it.copy(autoKind = value) }
-    fun setManualVariant(value: DownloadVariant) = preferences.update { it.copy(manualVariant = value) }
+    fun setNikonAuto8Mp(value: Boolean) = preferences.update { it.copy(nikonAuto8Mp = value) }
+    fun setKeepCameraWifi(value: Boolean) = preferences.update {
+        if (it.sonySelected) it.copy(keepSonyWifi = value) else it.copy(keepNikonHotspot = value)
+    }
+    fun setNikonHotspotImport(value: Boolean) = preferences.update { it.copy(nikonHotspotImport = value) }
+    fun setManualVariant(value: DownloadVariant) = preferences.update { options ->
+        val id = options.selectedCameraId
+        if (id != null && options.sonySelected) options.updateSonyImports(id) { it.copy(phoneSize = value) }
+        else options.copy(manualVariant = value)
+    }
     fun setPowerProfile(value: PowerProfile) = preferences.update { it.copy(powerProfile = value) }
     fun setLocationSync(value: Boolean) = preferences.update { it.copy(locationSync = value) }
+    fun setNikonStationLocation(value: Boolean) = preferences.update { it.copy(nikonStationLocation = value) }
     fun setPairingTimeSync(value: Boolean) = preferences.update { it.copy(pairingTimeSync = value) }
     fun setRequestedTimeSync(value: Boolean) = preferences.update { it.copy(requestedTimeSync = value) }
     fun renameCamera(id: String, alias: String) = preferences.renameCamera(id, alias)
@@ -506,18 +525,17 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val deviceName = (camera.bleState.value.cameras + state.value.pairedDevices).find { address.equals(it.address, true) }?.name.orEmpty()
-        if (control) camera.disconnect() else camera.disconnectControl()
-        preferences.update { latest ->
-            if (latest.selectedCameraId != settings.selectedCameraId) return@update latest
-            val current = latest.selectedCamera ?: SavedCamera(make = CameraMake.NIKON, name = deviceName, controlAddress = "")
-            latest.withCamera(if (control) current.copy(controlAddress = address, name = deviceName.ifBlank { current.name })
-                else current.copy(transferAddress = address))
-        }
+        camera.assignBluetoothDevice(settings.selectedCameraId, address, deviceName, control)
     }
     fun setBluetoothRole(value: BluetoothRole) = preferences.update { it.copy(bluetoothRole = value) }
     fun refreshPairedDevices() {
-        runCatching { camera.pairedDevices() }.onSuccess { devices -> mutableState.update { it.copy(pairedDevices = devices) } }
-            .onFailure { showError(it.message ?: "无法读取系统配对设备") }
+        viewModelScope.launch {
+            try {
+                val devices = camera.pairedDevices()
+                mutableState.update { it.copy(pairedDevices = devices) }
+            } catch (stop: CancellationException) { throw stop }
+            catch (error: Exception) { showError(error.message ?: "无法读取系统配对设备") }
+        }
     }
 
     suspend fun resolveImportedPhoto(id: String): Boolean {
@@ -686,7 +704,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun downloadPhotos(current: LibraryUiState, selected: List<PhotoAsset>, clearSelection: Boolean) {
         if (selected.isEmpty()) { showNotice("请先选择要导入的照片"); return }
         runOperation {
-            val portable = current.settings.effectiveManualVariant == DownloadVariant.CAMERA_JPEG
+            val portable = current.settings.effectiveManualVariant != DownloadVariant.ORIGINAL
             val local = selected.filter { !portable && it.downloadState == DownloadState.DOWNLOADED }.mapTo(hashSetOf()) { it.id }
             val remote = selected.filter { portable || it.downloadState != DownloadState.DOWNLOADED }.mapTo(linkedSetOf()) { it.id }
             if (remote.isNotEmpty()) {

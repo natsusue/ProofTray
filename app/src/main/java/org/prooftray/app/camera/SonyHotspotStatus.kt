@@ -6,7 +6,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.withTimeoutOrNull
 
 /** Owns one hotspot exchange, including the interval between Launched and the last credentials read. */
 internal class SonyHotspotStatus : Closeable {
@@ -74,7 +73,7 @@ internal class SonyHotspotStatus : Closeable {
 
     @Synchronized fun checkFailure() { problem?.let { throw it } }
     fun discardChanges() { while (changes.tryReceive().isSuccess) { /* Discard only the pre-command snapshot. */ } }
-    suspend fun changed(): Boolean = withTimeoutOrNull(1500) { changes.receive(); true } == true
+    suspend fun awaitChange() { changes.receive() }
 
     suspend fun <T> guard(read: suspend () -> T): T = coroutineScope {
         checkFailure()

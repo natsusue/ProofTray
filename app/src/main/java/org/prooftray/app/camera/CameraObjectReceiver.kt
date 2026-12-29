@@ -1,0 +1,172 @@
+package org.prooftray.app.camera
+
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import org.prooftray.app.data.AppSettingsRepository
+import org.prooftray.app.data.PhotoRepository
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
+import org.prooftray.app.domain.NewObjectTracker
+import org.prooftray.app.domain.PhotoAsset
+import org.prooftray.app.domain.jpegRepresentationKey
+import org.prooftray.app.domain.representationKey
+
+internal data class WifiImportPolicy(val variant: DownloadVariant, val formats: Set<MediaFormat>) {
+    fun key(asset: PhotoAsset): String? =
+        if (variant == DownloadVariant.ORIGINAL) asset.cameraFileKey else jpegRepresentationKey(asset, variant)
+
+    fun imported(asset: PhotoAsset, history: Set<String>) = key(asset) in history ||
+        asset.cameraContentKey?.let { representationKey(it, variant) in history } == true
+}
+
+/** Standard PTP object events for Nikon and for cameras without a Sony contents catalog. */
+internal class CameraObjectReceiver(
+    private val host: AutomaticTransferHost, private val settings: AppSettingsRepository,
+    private val repository: PhotoRepository, private val report: (Boolean, String) -> Unit
+) {
+    suspend fun run(session: CameraBrowseSession, policy: WifiImportPolicy) {
+        val link = session.link
+        val tracker = NewObjectTracker()
+        link.captureObjectEvents = true
+        try {
+            monitorSession(host, session, report) { watchObjects(session, policy, tracker) }
+        } finally {
+            link.captureObjectEvents = false
+            link.catalogInbox.reset(reload = false)
+        }
+    }
+
+    private suspend fun watchObjects(session: CameraBrowseSession, policy: WifiImportPolicy, tracker: NewObjectTracker) {
+        val link = session.link
+        val attempts = mutableMapOf<Long, CatalogRetry>()
+        val degraded = CatalogRetry()
+        val busy = CatalogRetry()
+        var observed = link.catalogSequence
+        var revision = link.catalogRevision
+        var initial = true
+        var retryFile: Long? = null
+        var addedDuringRead = false
+        val genericPoll = if (link.make == CameraMake.OTHER) settings.state.value.powerProfile.pollSeconds * 1000L else null
+        report(true, "正在确认已有照片，保留本次连接后到达的新拍通知")
+        while (link.connected) {
+            currentCoroutineContext().ensureActive()
+            var fallback = false
+            if (!link.catalogDegraded) degraded.reset()
+            if (!initial && (retryFile != null || !tracker.hasPending) && observed == link.catalogSequence) {
+                val timeout = when {
+                    retryFile != null -> retryFile
+                    link.catalogDegraded -> degraded.next()
+                    else -> genericPoll
+                }
+                if (timeout == null && link.catalogDegraded) {
+                    val caller = currentCoroutineContext()
+                    fun idle(camera: CameraState) = !camera.busy && !camera.paused && camera.tasks.none {
+                        it.channel == DownloadChannel.WIFI && it.status == DownloadStatus.RUNNING
+                    }
+                    host.camera.first { it.generation != session.generation || !it.connected || it.connecting || idle(it) }
+                    if (host.wifiSession()?.link !== link) return
+                    report(true, "正在恢复机身事件通道")
+                    if (link.restoreNikonEvents { caller.isActive && idle(host.camera.value) && host.wifiSession()?.link === link }) {
+                        degraded.reset()
+                        continue
+                    }
+                    if (link.catalogDegraded) report(false, "机身事件通道不可用，可继续手动导入，请刷新目录或重新连接")
+                }
+                link.awaitCatalogChange(observed, timeout)
+                fallback = retryFile == null && observed == link.catalogSequence
+            }
+            retryFile = null
+            if (!link.connected) return
+            val capacity = awaitWifiCapacity(session)
+            if (capacity == 0) return
+            if (initial || fallback || link.catalogSequence != observed || revision != link.catalogRevision) {
+                if (!initial && !fallback) delay(350)
+                val before = link.catalogRevision
+                observed = link.catalogSequence
+                val delta = link.catalogInbox.drain()
+                val enumerate = initial || fallback || revision != before || delta.enumerate || link.make != CameraMake.NIKON
+                var includeKnown = initial || addedDuringRead
+                if (enumerate) {
+                    while (link.connected) {
+                        val sequence = link.catalogSequence
+                        val card = link.catalogRevision
+                        val snapshot = try { link.transferGate.browse { host.handles(session, null) } }
+                        catch (error: Exception) {
+                            if (!retryableCatalogError(error)) throw error
+                            val delayMillis = busy.next()
+                            report(true, if (delayMillis != null) "机身正在写卡，准备复核目录" else "机身目录仍忙，等待通知或手动刷新")
+                            link.awaitCatalogChange(sequence, delayMillis)
+                            if (link.catalogSequence != sequence) busy.reset()
+                            continue
+                        }
+                        if (card != link.catalogRevision) continue
+                        busy.reset()
+                        revision = card
+                        tracker.observe(snapshot.handles, snapshot.revision)
+                        if (tracker.baselineReset) { attempts.clear(); includeKnown = true }
+                        initial = false
+                        break
+                    }
+                }
+                if (!link.connected) return
+                if (before == revision && revision == link.catalogRevision) {
+                    delta.removed.forEach { tracker.removed(it); attempts.remove(it) }
+                    delta.added.forEach { tracker.added(it, duringBaseline = includeKnown) }
+                }
+                addedDuringRead = enumerate && link.catalogSequence != observed
+            }
+            if (revision != link.catalogRevision || host.camera.value.paused) continue
+            if (!tracker.hasPending) {
+                report(true, "等待本次连接后新拍的照片")
+                continue
+            }
+            val history = repository.importedKeys()
+            val batch = mutableListOf<RemotePhoto>()
+            fun awaitFile(handle: Long) {
+                val wait = attempts.getOrPut(handle) { CatalogRetry() }.next()
+                if (wait == null) {
+                    tracker.removed(handle)
+                    attempts.remove(handle)
+                    report(true, "机身尚未提供新照片信息，下次刷新时重新检查")
+                } else retryFile = minOf(retryFile ?: wait, wait)
+            }
+            for (handle in tracker.nextBatch(minOf(10, capacity))) {
+                if (revision != link.catalogRevision || host.camera.value.paused) break
+                val photo = try { link.transferGate.browse { host.photo(session, handle) } }
+                catch (error: PtpResponseException) {
+                    if (error.response !in setOf(0x2019, 0x2013, 0x2009)) throw error
+                    awaitFile(handle)
+                    continue
+                }
+                if (photo != null && photo.asset.sizeBytes == 0L) { awaitFile(handle); continue }
+                attempts.remove(handle)
+                if (photo != null && photo.asset.sizeBytes > 0 && photo.asset.format in policy.formats &&
+                    !policy.imported(photo.asset, history)) batch += photo
+                else tracker.acknowledge(handle)
+            }
+            if (revision != link.catalogRevision || host.camera.value.paused) continue
+            if (batch.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                host.enqueueWifi(session, batch, policy.variant)
+                batch.forEach { tracker.acknowledge(it.handle) }
+                report(true, "新增 ${batch.size} 项已加入导入队列")
+            } else if (retryFile != null) report(true, "相机正在写入新照片，稍后重试")
+        }
+    }
+
+    private suspend fun awaitWifiCapacity(session: CameraBrowseSession): Int {
+        fun remaining(camera: CameraState) = 100 - camera.tasks.count {
+            it.photo.cameraIdentity == session.sourceId && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
+        }
+        val current = host.camera.value
+        if (current.paused) report(true, "自动导入已暂停")
+        else if (remaining(current) <= 0) report(true, "已有 100 项待处理，等待队列腾出空间")
+        val ready = host.camera.first {
+            it.generation != session.generation || !it.connected || it.connecting || (!it.paused && remaining(it) > 0)
+        }
+        return if (ready.generation == session.generation && session.link.connected && ready.connected && !ready.connecting) remaining(ready) else 0
+    }
+}

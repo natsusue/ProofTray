@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -18,8 +19,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,14 +35,19 @@ import no.nordicsemi.android.ble.callback.FailCallback
 
 @SuppressLint("MissingPermission")
 internal class SonyControl(private val context: Context, private val deviceForAddress: (String) -> BluetoothDevice,
-    private val report: (Boolean) -> Unit) {
+    private val report: (Boolean, Boolean, Boolean) -> Unit) {
     private var current: SonyBleSession? = null
     private val connections = Mutex()
+    private data class SeenCamera(val address: String, val supportsBackground: Boolean, val time: Long)
+    @Volatile private var seen: SeenCamera? = null
+    val standbyAllowed = MutableStateFlow(true)
+    val canScan: Boolean get() = SonyBleStandby.canScan(context)
     private val locationRevision = MutableStateFlow(0)
     val locationChanges = locationRevision.asStateFlow()
 
     suspend fun pair(target: BleCamera, restoreOnly: Boolean, progress: (String) -> Unit): String {
         val device = deviceForAddress(target.address)
+        rememberAdvertisement(device, target.sonyBackgroundTransfer)
         check(!restoreOnly || device.bondState != BluetoothDevice.BOND_NONE) { "系统配对已移除，请重新配对这台相机" }
         check(target.pairingAvailable || device.bondState == BluetoothDevice.BOND_BONDED) { "请在机身打开「智能手机连接」，再选择这台相机" }
         val systemPairing = usesSonySystemPairing(Build.VERSION.SDK_INT, Build.MANUFACTURER)
@@ -57,7 +63,7 @@ internal class SonyControl(private val context: Context, private val deviceForAd
             val link = session(device, forPairing = !confirmed)
             if (device.bondState == BluetoothDevice.BOND_BONDING) {
                 progress("正在等待已有的系统配对请求完成")
-                link.awaitBond(device, requestBond = false)
+                awaitSonyBond(context, device, requestBond = false)
             }
             val bonded = device.bondState == BluetoothDevice.BOND_BONDED
             try {
@@ -75,7 +81,7 @@ internal class SonyControl(private val context: Context, private val deviceForAd
                 val newBond = !bonded && device.bondState != BluetoothDevice.BOND_NONE
                 if (reopened || !canReconnectSonyPairing(error.gattStatus, confirmed, newBond)) throw error
                 if (newBond) {
-                    link.awaitBond(device, requestBond = false)
+                    awaitSonyBond(context, device, requestBond = false)
                     confirmed = true
                 }
                 progress("系统已配对，正在重新连接这台机身的蓝牙控制服务")
@@ -85,17 +91,25 @@ internal class SonyControl(private val context: Context, private val deviceForAd
         }
     }
 
-    suspend fun connection(address: String, manual: CameraConnection? = null): CameraConnection {
-        val device = deviceForAddress(address)
-        val session = session(device)
-        return if (manual == null) session.hotspot(device)
-            else manual.copy(sonyAccess = session.access(device), sonyCamera = true)
-    }
-
-    suspend fun networkId(address: String): UUID? {
+    suspend fun transfer(address: String, cameraSelection: Boolean = false): SonyBleSession {
         val device = deviceForAddress(address)
         check(device.bondState == BluetoothDevice.BOND_BONDED) { "索尼系统配对已移除，请重新配对这台相机" }
-        return session(device).networkId()
+        return session(device).also { if (!cameraSelection) it.checkImportAvailable() }
+    }
+
+    fun rememberAdvertisement(device: BluetoothDevice, supportsBackground: Boolean?) {
+        if (supportsBackground != null) seen = SeenCamera(device.address, supportsBackground, SystemClock.elapsedRealtime())
+    }
+
+    suspend fun standby(device: BluetoothDevice, allowed: () -> Boolean) {
+        session(device, allowed = { standbyAllowed.value && allowed() && device.bondState == BluetoothDevice.BOND_BONDED })
+    }
+
+    suspend fun resumeNotifications(address: String): Boolean = connections.withLock {
+        val link = synchronized(this) {
+            current?.takeIf { it.bluetoothDevice?.address.equals(address, true) && it.controlReady }
+        } ?: return@withLock false
+        link.resumeNotifications()
     }
 
     suspend fun location(address: String): SonyBleSession {
@@ -106,17 +120,23 @@ internal class SonyControl(private val context: Context, private val deviceForAd
         return session
     }
 
-    @Synchronized fun isCurrent(session: SonyBleSession): Boolean = current === session && session.live
+    @Synchronized fun isCurrent(session: SonyBleSession): Boolean = current === session && session.controlReady
 
-    private suspend fun session(device: BluetoothDevice, forPairing: Boolean = false): SonyBleSession = connections.withLock {
+    private suspend fun session(
+        device: BluetoothDevice, forPairing: Boolean = false, allowed: () -> Boolean = { true }
+    ): SonyBleSession = connections.withLock {
         val caller = currentCoroutineContext()
         val (previous, session) = synchronized(this) {
             caller.ensureActive()
-            current?.takeIf { it.live && (forPairing || it.controlReady) && it.bluetoothDevice == device }?.let { return@withLock it }
+            if (!allowed()) throw CancellationException("索尼蓝牙待机目标已变化")
             val previous = current
-            val next = SonyBleSession(context, forPairing, ::controlState) { locationRevision.update { it + 1 } }
+            val reusable = previous?.takeIf { it.live && it.bluetoothDevice == device }
+            if (reusable != null && (forPairing || reusable.controlReady)) return@withLock reusable
+            val background = seen?.takeIf { it.address == device.address && SystemClock.elapsedRealtime() - it.time in 0..30_000L }
+                ?.supportsBackground == true
+            val next = SonyBleSession(context, forPairing, background, ::controlState) { locationRevision.update { it + 1 } }
             current = next
-            report(false)
+            report(false, false, false)
             previous to next
         }
         previous?.close()
@@ -126,7 +146,7 @@ internal class SonyControl(private val context: Context, private val deviceForAd
             if (!forPairing) session.confirmControl(device)
             synchronized(this) { check(current === session) { "索尼蓝牙连接已更换" } }
         } catch (failure: Exception) {
-            synchronized(this) { if (current === session) { current = null; report(false) } }
+            synchronized(this) { if (current === session) { current = null; report(false, false, false) } }
             session.close()
             throw failure
         }
@@ -134,14 +154,18 @@ internal class SonyControl(private val context: Context, private val deviceForAd
     }
 
     @Synchronized private fun controlState(session: SonyBleSession, ready: Boolean) {
-        if (current === session) report(ready && session.controlReady)
+        if (current !== session) return
+        val confirmed = ready && session.controlReady
+        report(confirmed, confirmed && session.transferReady, confirmed && session.transferObserved)
     }
 
-    fun close() {
+    fun close(allowed: () -> Boolean = { true }) {
         val old = synchronized(this) {
+            if (!allowed()) return
+            seen = null
             val session = current ?: return
             current = null
-            report(false)
+            report(false, false, false)
             session
         }
         old.close()
@@ -151,20 +175,33 @@ internal class SonyControl(private val context: Context, private val deviceForAd
 /** Foreground control session for the camera selected by the user. */
 @SuppressLint("MissingPermission")
 internal class SonyBleSession(
-    context: Context, private val forPairing: Boolean, private val report: (SonyBleSession, Boolean) -> Unit, locationChanged: () -> Unit
+    private val context: Context, private val forPairing: Boolean, private val backgroundTransfer: Boolean,
+    private val report: (SonyBleSession, Boolean) -> Unit, locationChanged: () -> Unit
 ) {
     @Volatile private var control: BluetoothGattService? = null
     @Volatile private var pairing: BluetoothGattService? = null
     @Volatile private var verified: Pair<BluetoothGattService, String>? = null
     @Volatile private var functions: Pair<BluetoothGattService, Set<Int>>? = null
     @Volatile private var location: BluetoothGattService? = null
+    private val wifiManager = context.applicationContext.getSystemService(WifiManager::class.java)
     private val hotspotRequests = Mutex()
-    @Volatile private var hotspotStatus: SonyHotspotStatus? = null
+    private var hotspotStatus: SonyHotspotStatus? = null
+    private val cameraInfo = mutableMapOf<Int, ByteArray>()
+    @Volatile var transferReady = false
+        private set
+    @Volatile var transferObserved = false
+        private set
+    @Volatile private var needs5GHz = false
+    @Volatile private var transferUnsupported = false
+    private var cameraStatus = SonyControlData.CameraStatus()
+    @Volatile private var wifiObserved = false
+    @Volatile private var lanConfirmation: CompletableDeferred<Boolean>? = null
     private val client = SonyGattClient(context, forPairing, ::bindServices, ::onServicesInvalidated)
     @Volatile var bluetoothDevice: BluetoothDevice? = null
         private set
     val live: Boolean get() = client.ready
-    val controlReady: Boolean get() = live && verified?.let { it.first === control } == true
+    private val verifiedControl: Boolean get() = verified?.let { it.first === control } == true
+    val controlReady: Boolean get() = live && verifiedControl
     val supportsLocation: Boolean get() = listOf(SonyLocationProtocol.STATUS, SonyLocationProtocol.LOCATION,
         SonyLocationProtocol.CAPABILITIES, SonyLocationProtocol.LOCK, SonyLocationProtocol.ENABLE,
         SonyLocationProtocol.TIME_SETTING, SonyLocationProtocol.AREA_SETTING).all { location.find(it) != null }
@@ -196,9 +233,17 @@ internal class SonyBleSession(
         return control != null || (forPairing && pairing.find(0xee01) != null)
     }
 
-    private fun onServicesInvalidated(reason: Exception) {
+    @Synchronized private fun onServicesInvalidated(reason: Exception) {
         verified = null; control = null; pairing = null; location = null; functions = null
+        wifiObserved = false
+        cameraInfo.clear()
+        transferReady = false
+        transferObserved = false
+        transferUnsupported = false
+        needs5GHz = false
+        cameraStatus = SonyControlData.CameraStatus()
         hotspotStatus?.failed(reason)
+        lanConfirmation?.completeExceptionally(reason)
         report(this, false)
     }
 
@@ -229,9 +274,18 @@ internal class SonyBleSession(
         check(read(required(0xcc0a)).isNotEmpty()) { "机身返回的固件信息为空（CC0A）" }
         val model = read(required(0xcc0b)).toString(Charsets.US_ASCII).trimEnd('\u0000').trim()
         check(model.isNotBlank()) { "机身返回的型号为空（CC0B）" }
+        optionalInfo(0xcca7)?.let { recordInfo(0xcca7, it, true) }
         readFunctions()
+        if (supportsFunction(SonyControlData.WIFI_BAND, 0xccab)) {
+            needs5GHz = optionalInfo(0xccab)?.let(SonyControlData::requires5GHz) == true
+        }
+        observeInfo(0xcc03)
+        if (supportsFunction(SonyControlData.MEDIA_INFO, 0xcc0f)) observeInfo(0xcc0f)
+        if (supportsFunction(SonyControlData.BATTERY_INFO, 0xcc10)) observeInfo(0xcc10)
+        if (supportsFunction(SonyControlData.LENS_INFO, 0xcca6)) observeInfo(0xcca6, initial = false)
+        observeCameraStatus()
         verified = service to model
-        if (!controlReady || device.bondState != BluetoothDevice.BOND_BONDED) {
+        if (!live || !verifiedControl || device.bondState != BluetoothDevice.BOND_BONDED) {
             throw sonyGattFailure("确认蓝牙控制连接", FailCallback.REASON_DEVICE_DISCONNECTED)
         }
         report(this, true)
@@ -270,16 +324,17 @@ internal class SonyBleSession(
             }
             supervisorScope {
                 val confirmation = async(start = CoroutineStart.LAZY) {
-                    if (!systemPairing) {
-                        progress("正在发送配对请求，请在手机和机身上确认")
-                        try { write(command, byteArrayOf(6, 8, 1, 0, 0, 0, 0), 55_000) }
-                        catch (error: SonyBluetoothFailure) {
-                            if (error.gattStatus != FailCallback.REASON_DEVICE_DISCONNECTED || !result.isCompleted ||
-                                result.await().failure != null) throw error
+                    awaitSonyBond(context, device, systemPairing) {
+                        if (!systemPairing) {
+                            progress("正在发送配对请求，请在手机和机身上确认")
+                            try { write(command, byteArrayOf(6, 8, 1, 0, 0, 0, 0), 30_000) }
+                            catch (error: SonyBluetoothFailure) {
+                                if (error.gattStatus != FailCallback.REASON_DEVICE_DISCONNECTED || !result.isCompleted ||
+                                    result.await().failure != null) throw error
+                            }
                         }
+                        progress("正在等待系统配对，请核对手机和机身的提示")
                     }
-                    progress("正在等待系统配对，请核对手机和机身的提示")
-                    awaitBond(device, requestBond = systemPairing)
                 }
                 try {
                     select<Unit> {
@@ -311,36 +366,133 @@ internal class SonyBleSession(
             false
         }
 
-    suspend fun awaitBond(device: BluetoothDevice, requestBond: Boolean) {
-        currentCoroutineContext().ensureActive()
-        if (requestBond && device.bondState == BluetoothDevice.BOND_NONE) {
-            check(device.createBond() || device.bondState != BluetoothDevice.BOND_NONE) { "手机未能启动系统配对，请在机身重新打开「智能手机连接」" }
+    private suspend fun optionalInfo(id: Int): ByteArray? {
+        val field = control.find(id)?.takeIf { it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 } ?: return null
+        return try { read(field, 15_000) }
+        catch (failure: SonyBluetoothFailure) { if (!live) throw failure else null }
+    }
+
+    /** Re-subscribe on the verified control link only. No discovery or paired-device changes are performed here. */
+    suspend fun resumeNotifications(): Boolean {
+        if (transferObserved || !controlReady || transferUnsupported) return false
+        val field = control.find(0xcc03) ?: return false
+        if (field.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE) == 0) return false
+        observeInfo(0xcc03)
+        if (controlReady) report(this, true)
+        return !transferObserved && !transferUnsupported && controlReady
+    }
+
+    /** Each optional characteristic gets one initial read after its subscription, with newer notifications taking priority. */
+    private suspend fun observeInfo(id: Int, initial: Boolean = true) {
+        val field = control.find(id) ?: return
+        if (field.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE) == 0) return
+        suspend fun subscribe() {
+            client.observe(field, "订阅${field.displayName()}", 15_000) { bytes -> recordInfo(id, bytes, false) }
         }
-        var bonding = false
-        val bonded = withTimeoutOrNull(45_000) {
-            var state = device.bondState
-            while (state != BluetoothDevice.BOND_BONDED) {
-                check(!bonding || state != BluetoothDevice.BOND_NONE) { "系统配对已取消或未获确认，请在两端重新核对配对请求" }
-                bonding = state == BluetoothDevice.BOND_BONDING
-                // Android owns an accepted createBond request even if the pairing GATT link has already closed.
-                if (!requestBond && !bonding && !live) throw sonyGattFailure("等待系统配对", FailCallback.REASON_DEVICE_DISCONNECTED)
-                delay(150)
-                state = device.bondState
+        try {
+            try { subscribe() }
+            catch (failure: SonyBluetoothFailure) {
+                if (id != 0xcc03 || failure.attributeRejected || !live) throw failure
+                delay(300)
+                if (!live || control.find(id) !== field) throw failure
+                subscribe()
             }
-            true
-        } ?: false
-        check(bonded) { "等待系统配对确认超时，请查看手机和机身上的配对请求" }
+            if (id == 0xcc03) transferObserved = true
+            if (initial) optionalInfo(id)?.let { recordInfo(id, it, true) }
+        } catch (failure: SonyBluetoothFailure) {
+            if (!live) throw failure
+            if (id == 0xcc03 && failure.attributeRejected) transferUnsupported = true
+            Log.i("ProofTray.Bluetooth", "Sony optional notification unavailable: ${failure.diagnostic}")
+        }
     }
 
-    suspend fun networkId(): UUID? {
-        if (!supportsFunction(SonyControlData.ACCESS_POINT, 0xcca2)) return null
-        val id = control.find(0xcca2) ?: return null
-        val bytes = try { read(id) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { return null }
-        if (bytes.size != 16 || bytes.all { it == 0.toByte() }) return null
-        return ByteBuffer.wrap(bytes).let { UUID(it.long, it.long) }
+    @Synchronized private fun recordInfo(id: Int, bytes: ByteArray, initial: Boolean) {
+        if (!live || (initial && id in cameraInfo)) return
+        cameraInfo[id] = bytes
+        if (id == 0xcc03) {
+            transferReady = SonyControlData.pushReady(bytes) ?: return
+            if (controlReady) report(this, true)
+        }
     }
 
-    suspend fun access(device: BluetoothDevice): SonyAccess? =
+    private suspend fun observeCameraStatus() {
+        val status = control.find(0xcc09) ?: return
+        try {
+            client.observe(status, "订阅机身状态（CC09）", 30_000) { data ->
+                updateStatus(SonyControlData.cameraStatus(data))
+            }
+            if (status.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) {
+                updateStatus(SonyControlData.cameraStatus(read(status, 30_000)), initial = true)
+            }
+            wifiObserved = true
+        } catch (error: SonyBluetoothFailure) {
+            if (!live) throw error
+            Log.i("ProofTray.Bluetooth", "Sony camera status unavailable: ${error.diagnostic}")
+        }
+    }
+
+    @Synchronized private fun updateStatus(status: SonyControlData.CameraStatus, initial: Boolean = false) {
+        // A notification can arrive before the initial read completes. Merge independently reported fields by age.
+        cameraStatus = if (initial) status.merge(cameraStatus) else cameraStatus.merge(status)
+        if (!initial) status.wifi?.let { hotspotStatus?.notified(it) }
+    }
+
+    @Synchronized fun checkImportAvailable() {
+        if (!cameraStatus.permitsImport(backgroundTransfer)) {
+            val mode = if (backgroundTransfer) "后台传输" else "照片传输"
+            throw SonyBluetoothFailure("机身当前未允许$mode，请确认机身状态和智能手机连接设置", "索尼机身状态（CC09）· $mode 暂不可用")
+        }
+    }
+
+    suspend fun networkSsid(): String? {
+        if (!supportsFunction(SonyControlData.ACCESS_POINT, 0xcca1)) return null
+        val network = control.find(0xcca1) ?: return null
+        return try { SonyControlData.networkSsid(read(network, 30_000)) }
+        catch (error: SonyBluetoothFailure) { if (!live) throw error else null }
+    }
+
+    suspend fun prepareLan(): UUID? = hotspotRequests.withLock {
+        if (!supportsFunction(SonyControlData.SMARTPHONE_CONTROL, 0xcca3)) return@withLock null
+        val command = control.find(0xcca3) ?: return@withLock null
+        val status = control.find(0xcc0e) ?: return@withLock null
+        val id = control.find(0xcca2) ?: return@withLock null
+        val result = CompletableDeferred<Boolean>()
+        lanConfirmation = result
+        var subscribed = false
+        try {
+            val accepted = withTimeoutOrNull(30_000) {
+                client.observe(status, "订阅机身控制结果（CC0E）", 30_000) { data ->
+                    SonyControlData.smartphoneControlResult(data)?.let(result::complete)
+                }
+                subscribed = true
+                write(command, byteArrayOf(3, 0, 0, 1), 30_000)
+                result.await()
+            }
+            if (accepted != true) return@withLock null
+        } catch (error: SonyBluetoothFailure) {
+            if (!live) throw error
+            return@withLock null
+        } finally {
+            lanConfirmation = null
+            if (subscribed) stopObserving(status)
+        }
+        val bytes = try { read(id, 30_000) }
+        catch (error: SonyBluetoothFailure) { if (!live) throw error else return@withLock null }
+        if (bytes.size != 16 || bytes.all { it == 0.toByte() }) return@withLock null
+        ByteBuffer.wrap(bytes).let { UUID(it.long, it.long) }
+    }
+
+    suspend fun connection(manual: CameraConnection? = null): CameraConnection {
+        val device = checkNotNull(bluetoothDevice)
+        check(live && device.bondState == BluetoothDevice.BOND_BONDED) { "索尼蓝牙连接已结束，请重新连接" }
+        if (manual != null) return manual.copy(sonyAccess = access(device), make = CameraMake.SONY)
+        val config = hotspot()
+        val credentials = access(device)
+        check(wifiManager?.is5GHzBandSupported != false || !needs5GHz) { "手机不支持机身当前的 5 GHz 热点，请在机身选择 2.4 GHz" }
+        return config.copy(sonyAccess = credentials)
+    }
+
+    private suspend fun access(device: BluetoothDevice): SonyAccess? =
         if (supportsFunction(SonyControlData.SSH_INFO, 0xcc17)) readAccess(device) else null
 
     private suspend fun readAccess(device: BluetoothDevice): SonyAccess? {
@@ -348,17 +500,19 @@ internal class SonyBleSession(
         return SonyControlData.access(read(required(0xcc17), 30_000))
     }
 
-    suspend fun hotspot(device: BluetoothDevice): CameraConnection = hotspotRequests.withLock {
-        check(device.bondState == BluetoothDevice.BOND_BONDED) { "请先在手机和机身上确认索尼配对" }
-        val status = required(0xcc09)
+    private suspend fun hotspot(): CameraConnection = hotspotRequests.withLock {
+        check(wifiObserved) { "未能订阅索尼机身状态（CC09），请重新连接蓝牙" }
         val watch = SonyHotspotStatus()
-        hotspotStatus = watch
+        synchronized(this) {
+            check(live) { "索尼蓝牙连接已结束" }
+            watch.read(cameraStatus.wifi, watch.revision())
+            hotspotStatus = watch
+        }
         try {
             watch.guard {
-                client.observe(status, "订阅机身热点状态（CC09）", 6000) { data -> SonyControlData.wifiStatus(data)?.let(watch::notified) }
-                startHotspot(watch, status)
+                startHotspot(watch)
                 watch.beginInfo()
-                val hotspot = withTimeoutOrNull(15_000) {
+                withTimeoutOrNull(15_000) {
                     val ssid = wifiText(0xcc06)
                     val passphrase = wifiText(0xcc07)
                     val bssid = control.find(0xcc0c)?.takeIf { it.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0 }?.let {
@@ -368,36 +522,25 @@ internal class SonyBleSession(
                             null // Android could not start the optional read. A returned ATT error still ends the exchange.
                         }
                     }
-                    CameraConnection(ssid = ssid, password = passphrase, sonyCamera = true, bssid = bssid)
+                    CameraConnection(ssid = ssid, password = passphrase, make = CameraMake.SONY, bssid = bssid)
                 } ?: throw IOException("读取索尼热点参数超时（CC06/CC07/CC0C）")
-                hotspot.copy(sonyAccess = access(device))
             }
-        } catch (error: Exception) {
-            close()
-            throw error
         } finally {
+            synchronized(this) { hotspotStatus = null }
             watch.close()
-            if (hotspotStatus === watch) hotspotStatus = null
-            stopObserving(status)
         }
     }
 
-    private suspend fun startHotspot(watch: SonyHotspotStatus, status: BluetoothGattCharacteristic) {
-        val readable = status.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0
-        suspend fun refresh() {
-            val revision = watch.revision()
-            watch.read(SonyControlData.wifiStatus(read(status)), revision)
-        }
+    private suspend fun startHotspot(watch: SonyHotspotStatus) {
         val ready = withTimeoutOrNull(30_000) {
-            if (readable) refresh()
             var startSent = watch.beginStart()
-            if (startSent) write(required(0xcc08), byteArrayOf(1))
+            if (startSent) write(required(0xcc08), byteArrayOf(1), 30_000)
             watch.checkFailure()
             while (watch.latest()?.ready != true) {
                 if (!startSent && watch.latest()?.terminated == true) {
-                    write(required(0xcc08), byteArrayOf(1))
+                    write(required(0xcc08), byteArrayOf(1), 30_000)
                     startSent = true
-                } else if (!watch.changed() && readable) refresh()
+                } else watch.awaitChange()
                 watch.checkFailure()
             }
             true
@@ -424,6 +567,11 @@ internal class SonyBleSession(
         val name = when (id) {
             0xee01 -> "机身配对请求"
             0xee04 -> "机身配对信息"
+            0xcc03 -> "机身选片状态"
+            0xcc0f -> "存储卡信息"
+            0xcc10 -> "电池信息"
+            0xcca6 -> "镜头信息"
+            0xcca7 -> "机身标识"
             0xcc06 -> "机身热点名称"
             0xcc07 -> "机身热点密码"
             0xcc08 -> "机身热点开关"
@@ -431,8 +579,12 @@ internal class SonyBleSession(
             0xcc0a -> "机身固件信息"
             0xcc0b -> "机身型号"
             0xcc0d -> "机身功能列表"
+            0xcc0e -> "机身控制结果"
             0xcc17 -> "机身访问认证信息"
+            0xcca1 -> "机身网络设置"
             0xcca2 -> "机身网络标识"
+            0xcca3 -> "智能手机控制"
+            0xccab -> "热点频段"
             else -> "蓝牙特征"
         }
         return "$name（${id.toString(16).uppercase()}）"

@@ -157,7 +157,7 @@ internal class BluetoothPairingCoordinator(
         registered: Boolean, known: SavedCamera?, registerPhone: Boolean = false): BleState {
         var current = address
         var wakeAttempted = false
-        for (attempt in 0..2) {
+        for (attempt in 0..4) {
             try {
                 if (!wakeAttempted && names.isNotEmpty() && ble.latestAdvertisement(current)?.needsWakeConnection == true) {
                     wakeAttempted = true
@@ -175,10 +175,12 @@ internal class BluetoothPairingCoordinator(
             }
             catch (error: Exception) {
                 currentCoroutineContext().ensureActive()
-                if (attempt == 2 || names.isEmpty() || !retryableBleFailure(error)) throw error
-                progress("控制连接中断，重新扫描后重试（${attempt + 2}/3）")
-                delay(1000L shl attempt)
-                current = ble.rediscover(names, current, expectedSerial, registered, retryLastAddress = true, knownId = known?.id).address
+                if (attempt == 4 || !retryableBleFailure(error)) throw error
+                progress("控制连接中断，正在重试（${attempt + 2}/5）")
+                delay(1000)
+                if (names.isNotEmpty()) {
+                    current = ble.rediscover(names, current, expectedSerial, registered, retryLastAddress = true, knownId = known?.id).address
+                }
             }
         }
         error("BLE 控制连接未能建立")

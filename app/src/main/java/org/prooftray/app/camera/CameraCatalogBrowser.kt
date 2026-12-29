@@ -54,17 +54,20 @@ internal class CameraCatalogBrowser(
             { handle -> readPhoto(connection, handle) }, { batch -> publish(connection, batch) })
     }
 
+    private suspend fun <T> read(connection: CameraBrowseSession, block: () -> T): T =
+        connection.link.transferGate.browse { operations.withLock { requireSession(connection); block() } }
+
     private suspend fun enumerate(connection: CameraBrowseSession, direction: CatalogDirection, day: SonyCaptureDay?): CatalogDirectory {
-        val sony = operations.withLock { requireSession(connection); connection.link.sonyCatalogCursor(direction = direction, startAt = day) }
+        val sony = read(connection) { connection.link.sonyCatalogCursor(direction = direction, startAt = day) }
         if (sony != null) return CatalogDirectory(dates = sony.dates, morePages = { sony.hasMore }) {
-            operations.withLock { requireSession(connection); connection.link.nextSonyPage(sony) }
+            read(connection) { connection.link.nextSonyPage(sony) }
         }
         check(day == null) { "这台相机的目录不支持按日期跳转" }
-        val storages = operations.withLock { requireSession(connection); connection.link.storageIds() }
+        val storages = read(connection) { connection.link.storageIds() }
         val handles = linkedSetOf<Long>()
         for (storage in storages) {
             currentCoroutineContext().ensureActive()
-            val ids = operations.withLock { requireSession(connection); connection.link.objectHandles(storage) }
+            val ids = read(connection) { connection.link.objectHandles(storage) }
             handles.addAll(orderedMtpHandles(ids, direction))
         }
         requireSession(connection)
@@ -72,7 +75,7 @@ internal class CameraCatalogBrowser(
     }
 
     private suspend fun readPhoto(connection: CameraBrowseSession, handle: Long): RemotePhoto? {
-        val info = try { operations.withLock { requireSession(connection); connection.link.objectInfo(handle) } }
+        val info = try { read(connection) { connection.link.objectInfo(handle) } }
         catch (error: PtpResponseException) { if (error.response == 0x2009) return null else throw error }
         requireSession(connection)
         return cameraPhoto(info, handle, connection) { id -> photos[id]?.asset?.previewUri ?: previews.cachedUri(id) }

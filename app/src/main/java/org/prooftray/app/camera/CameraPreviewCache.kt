@@ -34,7 +34,7 @@ internal class CameraPreviewCache(
     context: Context, private val repository: PhotoRepository, private val scope: CoroutineScope, private val operations: Mutex,
     private val session: () -> CameraBrowseSession?, private val publish: suspend (RemotePhoto) -> Unit
 ) {
-    private class Request(val assetId: String, var observers: Int = 1, var started: Boolean = false, var job: Job? = null)
+    private class Request(val assetId: String, var observers: Int = 1, var job: Job? = null)
 
     private val appContext = context.applicationContext
     private val directory = File(appContext.cacheDir, "camera-previews-v2")
@@ -60,7 +60,6 @@ internal class CameraPreviewCache(
                     try {
                         delay(if (detailed) 0 else 120)
                         decoder.withPermit {
-                            synchronized(lock) { item.started = true }
                             fetch(photo, detailed, connection)
                             synchronized(lock) {
                                 completed += key
@@ -81,7 +80,7 @@ internal class CameraPreviewCache(
         return {
             synchronized(lock) {
                 request.observers--
-                if (request.observers == 0 && !request.started) request.job?.cancel()
+                if (request.observers == 0) request.job?.cancel()
             }
         }
     }
@@ -89,9 +88,13 @@ internal class CameraPreviewCache(
     private suspend fun fetch(photo: RemotePhoto, detailed: Boolean, connection: CameraBrowseSession) {
         val cached = cachedPreview(photo.asset.id)
         if (cached?.second?.sufficient(detailed) != true) {
-            val preview = operations.withLock {
+            val caller = currentCoroutineContext()
+            fun read(): CameraPreview = connection.link.preview(photo, detailed) {
+                caller.ensureActive()
                 check(session()?.generation == connection.generation) { "相机预览所属会话已失效" }
-                connection.link.preview(photo, detailed)
+            }
+            val preview = if (connection.link.make == CameraMake.NIKON) read() else connection.link.transferGate.browse {
+                operations.withLock { caller.ensureActive(); read() }
             }
             currentCoroutineContext().ensureActive()
             if (preview.dimensions.improves(cached?.second)) {

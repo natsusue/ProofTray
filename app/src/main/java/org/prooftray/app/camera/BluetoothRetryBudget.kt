@@ -1,9 +1,15 @@
 package org.prooftray.app.camera
 
+import java.io.IOException
+
+internal class BluetoothLinkFailure(message: String, cause: Throwable) : IOException(message, cause)
+
 /** Kept across BLE collector restarts; reconnecting the control link is not a successful photo transfer. */
 internal class BluetoothRetryBudget {
+    companion object { const val LIMIT = 10 }
+
     data class State(val failures: Int = 0, val retryAt: Long = 0, val blockedReason: String? = null) {
-        val exhausted: Boolean get() = failures >= 3 || blockedReason != null
+        val exhausted: Boolean get() = failures > LIMIT || blockedReason != null
         fun delayMillis(now: Long): Long = (retryAt - now).coerceAtLeast(0)
     }
     private var current = State()
@@ -11,10 +17,11 @@ internal class BluetoothRetryBudget {
     @Synchronized fun state(): State = current
     @Synchronized fun reset() { current = State() }
     @Synchronized fun block(reason: String) { current = current.copy(blockedReason = reason) }
-    @Synchronized fun failed(now: Long, baseDelayMillis: Long): State {
-        val failures = (current.failures + 1).coerceAtMost(3)
-        val delay = (baseDelayMillis.coerceIn(1000, 120000) * (1L shl (failures - 1))).coerceAtMost(120000)
-        current = State(failures, now + delay)
+    @Synchronized fun failed(now: Long, error: Throwable): State {
+        val busy = error is PtpResponseException && error.receivedBytes == 0L && error.response in setOf(0x2013, 0x2019, 0xa20c)
+        val retryable = busy || error is BluetoothLinkFailure || retryableBleFailure(error)
+        current = if (retryable) State(current.failures + 1, now + 1000)
+            else current.copy(blockedReason = error.message ?: "蓝牙传输未完成，请检查机身后手动重试")
         return current
     }
 }

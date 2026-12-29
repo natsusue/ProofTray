@@ -6,18 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BluetoothRetryBudgetTest {
-    @Test fun repeatedObserversDoNotResetFailureOrBackoff() {
+    @Test fun communicationCanRetryTenTimesWithoutRetryingLocalStorageFailures() {
         val budget = BluetoothRetryBudget()
-        budget.failed(1000, 30000)
-        assertEquals(30000L, budget.state().delayMillis(1000))
-        assertEquals(1, budget.state().failures)
-        budget.failed(40000, 30000)
-        assertEquals(60000L, budget.state().delayMillis(40000))
-        budget.failed(110000, 30000)
+        val transport = BluetoothLinkFailure("lost", java.io.EOFException())
+        repeat(10) {
+            assertFalse(budget.failed(1000, transport).exhausted)
+            assertEquals(1000L, budget.state().delayMillis(1000))
+        }
+        budget.failed(1000, transport)
         assertTrue(budget.state().exhausted)
         budget.reset()
         assertFalse(budget.state().exhausted)
-        assertEquals(0L, budget.state().delayMillis(200000))
+        assertTrue(budget.failed(1000, java.io.IOException("storage")).exhausted)
     }
 
     @Test fun unsupportedPendingItemsRequireAnExplicitRearm() {

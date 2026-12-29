@@ -24,11 +24,11 @@ import org.prooftray.app.data.AppSettingsRepository
 
 /** Runs camera actions once the runtime permissions and the phone Wi-Fi they depend on are available. */
 internal interface CameraAccess {
-    fun withPermissions(bluetooth: Boolean, scanning: Boolean = false, wifi: Boolean = !bluetooth, action: () -> Unit)
+    fun withPermissions(bluetooth: Boolean, scanning: Boolean = false, wifi: Boolean = !bluetooth, notify: Boolean = false, action: () -> Unit)
     fun withPhoneWifi(action: () -> Unit)
     fun openWifiPanel()
     /** Connects to the selected camera's Wi-Fi, first turning on the phone's Wi-Fi if needed. */
-    fun switchToCameraWifi()
+    fun switchToCameraWifi(receiveSelection: Boolean = false)
 }
 
 @Composable
@@ -42,6 +42,7 @@ internal fun rememberCameraAccess(model: LibraryViewModel): CameraAccess {
     var requiredPermissions by rememberSaveable { mutableStateOf(emptyArray<String>()) }
     var pairedWifiTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var pairedWifiGeneration by rememberSaveable { mutableStateOf(-1) }
+    var receiveSelectionOnce by rememberSaveable { mutableStateOf(false) }
 
     fun granted(permission: String) = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     fun runCameraAction(action: () -> Unit) {
@@ -54,7 +55,7 @@ internal fun rememberCameraAccess(model: LibraryViewModel): CameraAccess {
         pairedWifiTarget = null
         val camera = model.camera.state.value
         if (settings.state.value.selectedCameraId == target && camera.generation == pairedWifiGeneration &&
-            !camera.connected && !camera.connecting) model.camera.wakeWifi()
+            !camera.connected && !camera.connecting) model.camera.wakeWifi(receiveSelectionOnce)
     }
     fun forCurrentCamera(action: () -> Unit): () -> Unit {
         val target = settings.state.value.selectedCameraId
@@ -101,7 +102,7 @@ internal fun rememberCameraAccess(model: LibraryViewModel): CameraAccess {
             model.showError("连接功能需要附近设备权限；Android 12 及以下的 Wi‑Fi 连接还需要定位权限。", needsSettings = true)
         }
     }
-    fun requestPermissions(bluetooth: Boolean, scanning: Boolean, wifi: Boolean, action: () -> Unit) {
+    fun requestPermissions(bluetooth: Boolean, scanning: Boolean, wifi: Boolean, notify: Boolean = false, action: () -> Unit) {
         if (pendingCameraAction != null) return
         val required = buildList {
             if (bluetooth && Build.VERSION.SDK_INT >= 31) {
@@ -114,25 +115,28 @@ internal fun rememberCameraAccess(model: LibraryViewModel): CameraAccess {
                 add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
         }
-        if (required.all(::granted)) {
+        val notifications = if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+            listOf(Manifest.permission.POST_NOTIFICATIONS)
+        } else emptyList()
+        if (required.all(::granted) && (!notify || notifications.isEmpty())) {
             runCameraAction(action)
             return
         }
         requiredPermissions = required.toTypedArray()
         pendingCameraAction = forCurrentCamera(action)
-        val notifications = if (Build.VERSION.SDK_INT >= 33) listOf(Manifest.permission.POST_NOTIFICATIONS) else emptyList()
-        permissions.launch((required + notifications).toTypedArray())
+        permissions.launch((required.filterNot(::granted) + notifications).toTypedArray())
     }
 
     return object : CameraAccess {
-        override fun withPermissions(bluetooth: Boolean, scanning: Boolean, wifi: Boolean, action: () -> Unit) =
-            requestPermissions(bluetooth, scanning, wifi, action)
+        override fun withPermissions(bluetooth: Boolean, scanning: Boolean, wifi: Boolean, notify: Boolean, action: () -> Unit) =
+            requestPermissions(bluetooth, scanning, wifi, notify, action)
         override fun withPhoneWifi(action: () -> Unit) = ensurePhoneWifi(action)
         override fun openWifiPanel() = showWifiPanel()
-        override fun switchToCameraWifi() {
+        override fun switchToCameraWifi(receiveSelection: Boolean) {
             val target = settings.state.value.selectedCameraId ?: return
             if (pairedWifiTarget != null || pendingCameraAction != null || pendingWifiAction != null) return
             pairedWifiTarget = target
+            receiveSelectionOnce = receiveSelection
             pairedWifiGeneration = model.camera.state.value.generation
             requestPermissions(bluetooth = true, scanning = true, wifi = true) { ensurePhoneWifi(::connectRequestedCamera) }
         }

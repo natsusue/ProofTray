@@ -1,12 +1,8 @@
 package org.prooftray.app.camera
 
-import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
-import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.util.Log
-import java.io.FileNotFoundException
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -15,8 +11,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -30,18 +28,19 @@ import org.prooftray.app.data.sourceGeometry
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.PhotoAsset
-import org.prooftray.app.domain.photoMimeType
+import org.prooftray.app.domain.jpegRepresentationKey
 
 /** The Wi-Fi session that queued downloads read from. Connection lifecycle stays with [CameraController]. */
 internal interface DownloadSource {
     val identity: String
     fun photo(id: String): RemotePhoto?
     fun remember(photo: RemotePhoto)
+    fun session(): CameraBrowseSession?
     fun active(): PtpLink
     fun isLive(link: PtpLink): Boolean
 }
 
-/** Persistent import queue: Wi-Fi originals and portable JPEGs, Bluetooth JPEG copies, cancellation and retry. */
+/** Persistent import queue for Wi-Fi originals, portable copies and Bluetooth transfers. */
 internal class CameraDownloadQueue(
     private val context: Context, private val scope: CoroutineScope, private val state: MutableStateFlow<CameraState>,
     private val requests: Mutex, private val source: DownloadSource, private val published: suspend () -> Unit
@@ -49,8 +48,10 @@ internal class CameraDownloadQueue(
     private val repository = PhotoRepository.get(context)
     private val gallery = GalleryPublisher(context)
     private val journal = CameraJournal(context)
-    private val jpegSaver = CameraJpegSaver(context)
-    private val fileReceiver = CameraFileReceiver(context, requests, source::active)
+    private val outputs = CameraOutputStore(context, gallery)
+    private val publication = CameraPublication(context, outputs)
+    private val portableSaver = CameraPortableSaver(context, outputs)
+    private val fileReceiver = CameraFileReceiver(outputs, requests, source::active)
     private val taskLock = Mutex()
     private val cancelled = ConcurrentHashMap.newKeySet<String>()
     private val signals = Channel<Unit>(Channel.CONFLATED)
@@ -63,12 +64,20 @@ internal class CameraDownloadQueue(
                 var completed = 0
                 var lastPhoto: String? = null
                 try {
+                    resumePublication()
                     while (true) {
-                        val next = nextWifiTask() ?: break
-                        download(next)?.let { id ->
-                            if (next.automatic) announceImports(1, id, automatic = true)
-                            else { completed++; lastPhoto = id }
-                        }
+                        val first = nextWifiTask() ?: break
+                        try {
+                            var work: Work? = first
+                            while (work != null) {
+                                val next = work
+                                download(next)?.let { id ->
+                                    if (next.task.automatic) announceImports(1, id, automatic = true)
+                                    else { completed++; lastPhoto = id }
+                                }
+                                work = if (first.pull) nextInBatch(first) else null
+                            }
+                        } finally { if (first.pull) first.session.link.transferGate.endPull(first.task.batchId) }
                     }
                 } catch (stop: CancellationException) {
                     throw stop
@@ -85,25 +94,144 @@ internal class CameraDownloadQueue(
 
     fun pause(paused: Boolean) {
         state.update { it.copy(paused = paused) }
-        if (!paused) wake()
+        wake()
     }
 
-    private suspend fun nextWifiTask(): CameraDownload? = withTasks { tasks ->
-        val camera = state.value
-        if (!camera.connected || camera.connecting || camera.paused) return@withTasks null
-        tasks.firstOrNull {
-            it.channel == DownloadChannel.WIFI && it.status == DownloadStatus.QUEUED && it.photo.cameraIdentity == camera.sourceId
+    fun sessionEnded(sourceId: String, generation: Int) {
+        scope.launch {
+            withTasks { tasks ->
+                attempted.entries.removeAll { it.value.generation == generation }
+                val camera = state.value
+                if (camera.connected && camera.sourceId == sourceId && camera.generation != generation) return@withTasks
+                // An active writer owns its final fsync, publication or cancellation. Only move unclaimed work here.
+                val waiting = tasks.map {
+                    if (it.channel == DownloadChannel.WIFI && it.photo.cameraIdentity == sourceId &&
+                        it.status == DownloadStatus.QUEUED && !it.cancelRequested && it.id !in cancelled) it.awaitSource() else it
+                }
+                if (waiting != tasks) saveTasks(waiting)
+            }
+            wake()
         }
     }
 
-    suspend fun enqueue(photos: List<RemotePhoto>, variant: DownloadVariant, automatic: Boolean): Int {
+    /** The queue has one consumer. Only this consumer may continue a lease between files. */
+    private data class Work(val task: CameraDownload, val session: CameraBrowseSession, val pull: Boolean, val recovering: Boolean)
+    private class WifiAttempt(val generation: Int) {
+        val busy = CatalogRetry()
+        var delayed = false
+    }
+    private val attempted = mutableMapOf<String, WifiAttempt>()
+
+    private suspend fun nextInBatch(first: Work): Work? {
+        val session = first.session
+        while (source.isLive(session.link)) {
+            nextWifiTask(first)?.let { return it }
+            val camera = state.value
+            if (camera.paused || !camera.connected || camera.connecting || camera.generation != session.generation) return null
+            // A delayed busy retry still owns this batch. Cancellation, pause, disconnect and the timer all wake us.
+            if (camera.tasks.none { it.batchId == first.task.batchId && it.status == DownloadStatus.QUEUED &&
+                    it.id !in cancelled && !it.cancelRequested && !it.protectedOutput }) return null
+            signals.receive()
+        }
+        return null
+    }
+
+    private suspend fun nextWifiTask(owner: Work? = null): Work? = withTasks { tasks ->
+        val camera = state.value
+        val session = source.session() ?: return@withTasks null
+        if (!camera.connected || camera.connecting || camera.paused || (owner != null && owner.session.link !== session.link)) {
+            return@withTasks null
+        }
+        val gate = session.link.transferGate
+        if (owner == null && !gate.selecting && session.link.virtualSelection &&
+            session.link.sonySignals.value.state == SonySelectionState.START) return@withTasks null
+        val task = tasks.firstOrNull {
+            val previous = attempted[it.id]?.takeIf { attempt -> attempt.generation == session.generation }
+            (owner == null || it.batchId == owner.task.batchId) &&
+                it.channel == DownloadChannel.WIFI && it.photo.cameraIdentity == session.sourceId && it.id !in cancelled &&
+                !it.cancelRequested && !it.protectedOutput && !it.confirmResume && it.preparedBytes == 0L && gate.accepts(it) &&
+                previous?.delayed != true &&
+                (it.status == DownloadStatus.QUEUED || (it.status == DownloadStatus.WAITING && it.resumeOnConnect &&
+                    it.photo.sonySelection == null && previous == null))
+        } ?: return@withTasks null
+        val pull = task.photo.sonySelection == null && session.link.make == CameraMake.SONY
+        if (pull && owner == null && !gate.tryPull(task.batchId)) return@withTasks null
+        try {
+            val recovery = task.status == DownloadStatus.WAITING || task.syncedBytes != 0L ||
+                (task.photo.sonySelection == null && source.photo(task.photo.asset.id) == null)
+            val active = task.copy(status = DownloadStatus.RUNNING, resumeOnConnect = false,
+                message = if (recovery) "正在复核相机、存储卡和断点" else "正在确认相机文件")
+            replaceTask(tasks, active)
+            if (attempted[task.id]?.generation != session.generation) attempted[task.id] = WifiAttempt(session.generation)
+            Work(active, session, pull, recovery)
+        } catch (error: Throwable) {
+            if (pull && owner == null) gate.endPull(task.batchId)
+            throw error
+        }
+    }
+
+    /** A busy file releases the command lock while the batch retains its position. */
+    private fun deferBusy(task: CameraDownload, session: CameraBrowseSession): CameraDownload {
+        val attempt = attempted[task.id] ?: return task
+        if (attempt.generation != session.generation || !source.isLive(session.link)) return task
+        val wait = attempt.busy.next() ?: return task
+        attempt.delayed = true
+        scope.launch {
+            delay(wait)
+            taskLock.withLock {
+                if (attempted[task.id] !== attempt) return@launch
+                attempt.delayed = false
+            }
+            wake()
+        }
+        return task.copy(status = DownloadStatus.QUEUED, message = "机身忙，${wait / 1000} 秒后重试")
+    }
+
+    /** A complete, synced copy needs no camera connection even if the app was previously paused. */
+    private suspend fun resumePublication() {
+        val changed = withTasks { tasks ->
+            if (state.value.paused) return@withTasks false
+            val updated = tasks.map { task ->
+                if (task.status != DownloadStatus.WAITING || task.preparedBytes <= 0 || task.protectedOutput ||
+                    task.id in cancelled || task.cancelRequested || state.value.paused) task
+                else publication.reconcile(task, allowPublish = true)
+            }
+            if (updated != tasks) saveTasks(updated)
+            updated != tasks
+        }
+        if (changed) published()
+    }
+
+    suspend fun enqueue(photos: List<RemotePhoto>, variant: DownloadVariant, automaticSession: CameraBrowseSession? = null): Int {
+        val batchId = UUID.randomUUID().toString()
         val added = withTasks { tasks ->
-            if (automatic) photos.forEach(source::remember)
-            else check(photos.all { source.photo(it.asset.id)?.cameraIdentity == it.cameraIdentity }) { "选片列表已更新，请重新选择照片" }
-            val open = tasks.filter { it.pending }.mapTo(hashSetOf()) { it.photo.asset.id to it.variant }
-            val fresh = photos.filter { open.add(it.asset.id to variant) }
-                .map { CameraDownload(UUID.randomUUID().toString(), it, variant = variant, automatic = automatic) }
-            if (fresh.isNotEmpty()) saveTasks(tasks + fresh)
+            if (automaticSession != null) {
+                val camera = state.value
+                if (!camera.connected || camera.connecting || camera.generation != automaticSession.generation ||
+                    !source.isLive(automaticSession.link) || camera.sourceId != automaticSession.sourceId ||
+                    photos.any { it.cameraIdentity != camera.sourceId }) throw CancellationException("自动导入所属会话已结束")
+                photos.filter { it.sonySelection == null }.forEach(source::remember)
+            } else check(photos.all { it.sonySelection == null && source.photo(it.asset.id)?.cameraIdentity == it.cameraIdentity }) {
+                "选片列表已更新，请刷新目录后重新选择照片"
+            }
+            val sony = automaticSession?.link?.make == CameraMake.SONY
+            val available = if (sony) photos.associateBy { it.asset.id } else emptyMap()
+            val resumed = tasks.map { task ->
+                val current = available[task.photo.asset.id]
+                if (current != null && task.preparedBytes == 0L && !task.protectedOutput && !task.cancelRequested && task.id !in cancelled &&
+                    task.automatic && task.variant == variant && task.status == DownloadStatus.WAITING &&
+                    task.photo.matchesOffer(current)) {
+                    task.copy(photo = current.copy(volume = task.photo.volume ?: current.volume), batchId = batchId,
+                        status = DownloadStatus.QUEUED, message = "已重新确认机身文件，等待续传")
+                } else task
+            }
+            fun identity(photo: RemotePhoto, size: DownloadVariant) =
+                if (size == DownloadVariant.ORIGINAL) photo.asset.id else jpegRepresentationKey(photo.asset, size)
+            val open = resumed.filter { it.pending || (sony && it.status == DownloadStatus.CANCELLED) }
+                .mapTo(hashSetOf()) { identity(it.photo, it.variant) }
+            val fresh = photos.filter { open.add(identity(it, variant)) }
+                .map { CameraDownload(UUID.randomUUID().toString(), it, variant = variant, automatic = automaticSession != null, batchId = batchId) }
+            if (fresh.isNotEmpty() || resumed != tasks) saveTasks(resumed + fresh)
             fresh
         }
         try {
@@ -113,11 +241,38 @@ internal class CameraDownloadQueue(
         return added.size
     }
 
+    suspend fun receiveSelection(session: CameraBrowseSession, photo: RemotePhoto, variant: DownloadVariant,
+        selection: SonySelectionSession, signal: SonySelectionSignal): DownloadStatus? {
+        fun matches(task: CameraDownload) = task.photo.asset.id == photo.asset.id && task.variant == variant &&
+            task.photo.sonySelection == photo.sonySelection
+        try {
+            return session.link.transferGate.offer(photo, variant) {
+                enqueue(listOf(photo), variant, session)
+                val camera = combine(state, selection.events) { value, event -> value to event }.first { (value, event) ->
+                    event != signal || !value.connected || value.generation != session.generation || value.tasks.none {
+                        matches(it) && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
+                    }
+                }.first
+                if (selection.current != signal || !camera.connected || camera.generation != session.generation) null
+                else camera.tasks.lastOrNull(::matches)?.status
+            }
+        } finally {
+            // The camera may withdraw the batch while the download worker is paused, before it claims this file.
+            withContext(NonCancellable) {
+                withTasks { tasks ->
+                    val queued = tasks.firstOrNull { matches(it) && it.status == DownloadStatus.QUEUED }
+                    if (queued != null) replaceTask(tasks, queued.copy(status = DownloadStatus.WAITING, resumeOnConnect = false,
+                        message = "本批选片已结束，请在机身重新发送"))
+                }
+            }
+        }
+    }
+
     suspend fun clearHistory() {
         val removed = withTasks { tasks ->
             val (ended, remaining) = tasks.partition { it.canClearHistory }
             saveTasks(remaining)
-            cancelled.removeAll(ended.mapTo(hashSetOf()) { it.id })
+            ended.forEach { cancelled.remove(it.id); attempted.remove(it.id) }
             ended
         }
         publishRemote(removed.filter { it.status == DownloadStatus.WAITING && it.variant == DownloadVariant.ORIGINAL })
@@ -143,63 +298,88 @@ internal class CameraDownloadQueue(
         repository.hideImportSelection(sourceId, ids)
     }
 
+    /** Called after the task confirmation dialog. A writer already publishing wins over a late cancellation. */
     fun cancel(id: String, cancelBluetooth: () -> Unit) {
+        val entry = state.value.tasks.firstOrNull { it.id == id } ?: return
+        if (entry.status == DownloadStatus.COMPLETED) return
         cancelled += id
-        if (state.value.tasks.any { it.id == id && it.channel == DownloadChannel.BLUETOOTH && it.status == DownloadStatus.RUNNING }) {
-            cancelBluetooth()
-        }
+        if (entry.channel == DownloadChannel.BLUETOOTH && entry.status == DownloadStatus.RUNNING) cancelBluetooth()
         scope.launch {
-            val task = withTasks { tasks -> tasks.find { it.id == id } } ?: return@launch
-            when (task.status) {
-                DownloadStatus.RUNNING -> updateTask(id) { it.copy(message = "正在取消导入") }
-                DownloadStatus.QUEUED, DownloadStatus.WAITING -> finishCancelled(task, task.outputUri)
-                DownloadStatus.CANCELLED -> if (task.outputUri != null) finishCancelled(task, task.outputUri)
-                DownloadStatus.COMPLETED -> Unit
+            val stopped = withTasks { tasks ->
+                val task = tasks.firstOrNull { it.id == id } ?: return@withTasks null
+                if (task.status == DownloadStatus.COMPLETED) return@withTasks null
+                val stopping = task.copy(cancelRequested = true, resumeOnConnect = false, message = "正在取消导入")
+                if (task.status == DownloadStatus.RUNNING) {
+                    replaceTask(tasks, stopping)
+                    null
+                } else cancelConfirmed(tasks, stopping)
             }
+            wake()
+            stopped?.let { notifyCancelled(it) }
         }
+    }
+
+    suspend fun resumeSonyBatch(generation: Int, batch: String) {
+        withTasks { tasks ->
+            val session = source.session() ?: return@withTasks
+            if (session.generation != generation || session.link.make != CameraMake.SONY) return@withTasks
+            val resumed = tasks.map { task ->
+                if (task.batchId != batch || task.photo.cameraIdentity != session.sourceId || !task.confirmResume ||
+                    task.status != DownloadStatus.WAITING || task.cancelRequested || task.protectedOutput || task.id in cancelled) task
+                else {
+                    attempted.remove(task.id)
+                    task.copy(confirmResume = false, resumeOnConnect = true, message = "正在复核上次的存储卡与照片")
+                }
+            }
+            if (resumed != tasks) saveTasks(resumed)
+        }
+        wake()
     }
 
     fun retry(id: String, retryBluetooth: (String) -> Unit) {
         scope.launch {
-            val task = withTasks { tasks -> tasks.find { it.id == id } } ?: return@launch
-            check(task.status == DownloadStatus.WAITING || task.status == DownloadStatus.CANCELLED) { "只有中断或取消的任务可以重试" }
-            if (task.status == DownloadStatus.CANCELLED) {
-                if (!removeOutput(task.outputUri)) {
-                    updateTask(id) { it.copy(message = "请先清理上次的未完成副本") }
-                    return@launch
+            val task = withTasks { tasks ->
+                val old = tasks.firstOrNull { it.id == id } ?: return@withTasks null
+                if (old.status != DownloadStatus.WAITING && old.status != DownloadStatus.CANCELLED) return@withTasks null
+                if (tasks.sharedOutput(old)) {
+                    replaceTask(tasks, old.copy(protectedOutput = true, resumeOnConnect = false, message = "多条任务引用同一文件，已保留"))
+                    return@withTasks null
+                }
+                val checked = publication.reconcile(old, allowPublish = !state.value.paused)
+                if (checked.status == DownloadStatus.COMPLETED || checked.protectedOutput || checked.preparedBytes > 0 ||
+                    (checked.status == DownloadStatus.CANCELLED && checked.outputUri != null)) {
+                    replaceTask(tasks, checked)
+                    return@withTasks null
                 }
                 cancelled -= id
-                updateTask(id) { it.copy(status = DownloadStatus.WAITING, outputUri = null, received = 0, payloadBytes = 0) }
+                attempted.remove(id)
+                val selection = checked.photo.sonySelection != null
+                val retry = checked.copy(status = DownloadStatus.WAITING, cancelRequested = false, confirmResume = false,
+                    resumeOnConnect = !selection, message = if (selection) "请在机身重新发送本批选片" else "等待重新确认相机文件")
+                replaceTask(tasks, retry)
+                retry
             }
-            if (task.channel == DownloadChannel.BLUETOOTH) {
-                retryBluetooth(task.photo.cameraIdentity)
-                return@launch
-            }
-            val identity = source.identity
-            val current = source.photo(task.photo.asset.id)
-            if (!state.value.connected || current == null || current.cameraIdentity != identity || task.photo.cameraIdentity != identity) {
-                val message = if (state.value.connected && identity == task.photo.cameraIdentity) "请刷新导入列表；若照片已重新编目，请重新选择原片导入"
-                    else "请连接原来的相机，刷新导入列表后重试"
-                updateTask(id) { it.copy(status = DownloadStatus.WAITING, message = message) }
-                return@launch
-            }
-            cancelled -= id
-            updateTask(id) { it.copy(photo = current, status = DownloadStatus.QUEUED, message = "等待重试") }
-            wake()
+            if (task == null) { published(); return@launch }
+            if (task.channel == DownloadChannel.BLUETOOTH) retryBluetooth(task.photo.cameraIdentity)
+            else wake()
         }
     }
 
-    suspend fun receiveBluetooth(photo: RemotePhoto, bytes: () -> ByteArray): String {
+    suspend fun receiveBluetooth(photo: RemotePhoto, variant: DownloadVariant, receive: () -> NikonReceivedImage): String {
         val task = withTasks { tasks ->
             val previous = tasks.firstOrNull {
                 val sameFile = it.photo.asset.id == photo.asset.id ||
                     (photo.asset.cameraFileKey != null && it.photo.asset.cameraFileKey == photo.asset.cameraFileKey)
-                it.channel == DownloadChannel.BLUETOOTH && sameFile && it.status == DownloadStatus.WAITING
+                it.channel == DownloadChannel.BLUETOOTH && it.requestedVariant == variant && sameFile && it.status == DownloadStatus.WAITING
             }
-            val message = "蓝牙正在接收便携 JPEG"
-            val next = previous?.copy(photo = photo, status = DownloadStatus.RUNNING, message = message)
+            check(previous == null || (!previous.cancelRequested && !previous.protectedOutput && previous.id !in cancelled &&
+                previous.preparedBytes == 0L)) {
+                "上次保存的相册文件需要先核对"
+            }
+            val message = "蓝牙正在接收便携副本"
+            val next = previous?.copy(photo = photo, status = DownloadStatus.RUNNING, message = message, resumeOnConnect = false)
                 ?: CameraDownload(UUID.randomUUID().toString(), photo, DownloadStatus.RUNNING, message = message,
-                    variant = DownloadVariant.CAMERA_JPEG, automatic = true, channel = DownloadChannel.BLUETOOTH)
+                    variant = variant, automatic = true, channel = DownloadChannel.BLUETOOTH)
             saveTasks(tasks.filterNot { it.id == next.id } + next)
             next
         }
@@ -207,15 +387,11 @@ internal class CameraDownloadQueue(
             currentCoroutineContext().ensureActive()
             checkNotCancelled(task.id)
             publish(listOf(photo.asset))
-            val completed = jpegSaver.save(task, bytes(), { updateTask(task.id, it) }, { task.id in cancelled })
-            publish(listOf(completed))
-            updateTask(task.id) { it.copy(status = DownloadStatus.COMPLETED, message = "蓝牙便携 JPEG 已保存；原片未导入") }
-            return completed.id
+            val image = receive()
+            return saveCameraImage(task.copy(variant = image.variant), image.bytes)
         } catch (error: Exception) {
-            withContext(NonCancellable) {
-                if (task.id in cancelled) finishCancelled(task, state.value.tasks.find { it.id == task.id }?.outputUri)
-                else updateTask(task.id) { it.copy(status = DownloadStatus.WAITING, message = "蓝牙传图中断：${error.message}；小图重试会重新接收") }
-            }
+            val final = interrupted(task.id, error, recoverable = error is BluetoothLinkFailure)
+            if (final?.status == DownloadStatus.COMPLETED) return final.outputAsset().id
             throw error
         }
     }
@@ -228,82 +404,136 @@ internal class CameraDownloadQueue(
         }
     }
 
-    private fun restore() {
-        val recovered = journal.load().map { task ->
-            if (task.status == DownloadStatus.RUNNING || task.status == DownloadStatus.QUEUED) {
-                task.copy(status = DownloadStatus.WAITING, message = "上次任务中断，连接同一相机并刷新目录后重试")
-            } else task
+    private suspend fun restore() {
+        val stored = journal.load()
+        val duplicate = stored.mapNotNull { cameraOutputId(it.outputUri) }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+        val recovered = stored.map { old ->
+            if (old.status == DownloadStatus.COMPLETED) return@map old
+            val task = when {
+                old.cancelRequested || old.status == DownloadStatus.CANCELLED -> old.copy(status = DownloadStatus.CANCELLED,
+                    cancelRequested = true, resumeOnConnect = false, message = if (old.outputUri == null) "已取消" else "已取消，待确认是否清理副本")
+                old.status == DownloadStatus.RUNNING || old.status == DownloadStatus.QUEUED -> old.awaitSource()
+                else -> old
+            }
+            if (cameraOutputId(task.outputUri) in duplicate) task.copy(protectedOutput = true, resumeOnConnect = false,
+                message = "多条任务引用同一文件，已保留")
+            else publication.reconcile(task, allowPublish = !state.value.paused)
         }
         saveTasks(recovered)
         restored = true
         val originals = recovered.filter { it.status == DownloadStatus.COMPLETED && it.variant == DownloadVariant.ORIGINAL }
             .mapNotNull { it.outputUri?.let(Uri::parse) }
-        scope.launch { gallery.restoreIndexOnce("camera-originals-v1", originals) }
+        scope.launch {
+            if (recovered != stored) published()
+            gallery.restoreIndexOnce("camera-originals-v1", originals)
+        }
     }
 
-    private suspend fun download(task: CameraDownload): String? {
-        var current = task
+    private suspend fun reserve(task: CameraDownload, payload: Long = 0L): CameraDownload = withTasks { tasks ->
+        val current = tasks.first { it.id == task.id }
+        checkNotCancelled(task.id)
+        check(current.status == DownloadStatus.RUNNING && !current.cancelRequested && !current.protectedOutput)
+        if (current.outputUri != null && (task.portableFormat != current.portableFormat || task.variant != current.variant)) {
+            throw CameraOutputException("相机返回的副本格式已变化，请确认上次未完成的副本")
+        }
+        val row = if (current.outputUri == null) outputs.create(task) else outputs.pending(current)
+        check(!tasks.sharedOutput(current.copy(outputUri = row.uri.toString()))) { "该相册文件已关联其他任务" }
+        if (repository.assetForUri(row.uri.toString()) != null) throw CameraOutputException("该相册文件已有图库记录，文件已保留")
+        if (current.preparedBytes > 0 || cameraOutputAction(current, true, row.bytes) != CameraOutputAction.KEEP_PENDING) {
+            throw CameraOutputException("待写入文件与断点记录不一致，文件已保留")
+        }
+        val writer = current.copy(photo = task.photo, outputUri = row.uri.toString(), outputStamp = row.stamp,
+            variant = task.variant, portableFormat = task.portableFormat,
+            preparedBytes = 0, payloadBytes = payload, message = if (payload == 0L) "正在接收原片" else "正在保存便携副本")
+        replaceTask(tasks, writer)
+        writer
+    }
+
+    private suspend fun saveCameraImage(task: CameraDownload, bytes: ByteArray, link: PtpLink? = null): String {
+        val format = portableFormat(bytes)
+        val variant = when {
+            task.variant == DownloadVariant.ORIGINAL -> {
+                check(format == task.photo.asset.format && bytes.size.toLong() == task.photo.asset.sizeBytes) { "原片格式或长度已变化" }
+                DownloadVariant.ORIGINAL
+            }
+            else -> nikonDeliveredSize(task.variant, task.photo.asset.format, format)
+        }
+        val writer = reserve(task.copy(portableFormat = format, variant = variant), bytes.size.toLong())
+        val size = portableSaver.write(writer, bytes, { task.id in cancelled }) {
+            requests.withLock {
+                if (link != null && link.make == CameraMake.NIKON && source.isLive(link)) link.nikonPhotoHeader(task.photo)
+                else null
+            }?.sourceGeometry(task.photo.asset.format)
+        }
+        return finishWriting(writer.id, size)
+    }
+
+    private suspend fun finishWriting(id: String, size: Long): String = withContext(NonCancellable) {
+        val final = withTasks { tasks ->
+            val current = tasks.first { it.id == id }
+            checkNotCancelled(id)
+            check(current.status == DownloadStatus.RUNNING && !current.cancelRequested)
+            val prepared = current.copy(received = size, syncedBytes = size, preparedBytes = size, message = "正在完成保存",
+                payloadBytes = if (current.variant == DownloadVariant.ORIGINAL) 0 else size)
+            // This journal commit must precede clearing IS_PENDING, including after an EXIF rewrite.
+            replaceTask(tasks, prepared)
+            val saved = publication.reconcile(prepared, allowPublish = true)
+            replaceTask(state.value.tasks, saved)
+            saved
+        }
+        check(final.status == DownloadStatus.COMPLETED) { final.message }
+        published()
+        final.outputAsset().id
+    }
+
+    private suspend fun download(work: Work): String? {
+        val task = work.task
+        val link = work.session.link
         try {
             checkNotCancelled(task.id)
-            val link = source.active()
-            val photo = source.photo(task.photo.asset.id) ?: error("目录尚未重新确认，请刷新相机目录后重试")
-            check(photo.cameraIdentity == source.identity && task.photo.cameraIdentity == source.identity) { "已连接的相机与任务不一致" }
-            val latest = request(link) { it.objectInfo(photo.handle, verify = true) }
-            check(latest.getString("name") == photo.asset.name && latest.getLong("size") == photo.asset.sizeBytes &&
-                latest.getString("captured") == photo.captured) { "相机文件已改变，不能继续旧任务" }
-            val sony = latest.has("sonyMedia")
-            if (sony) check(cameraObjectId(latest, photo.cameraIdentity) == task.photo.asset.id) { "存储卡或原片已变化，请刷新后重新选择原片" }
-            if (task.variant == DownloadVariant.CAMERA_JPEG) {
-                updateTask(task.id) { it.copy(status = DownloadStatus.RUNNING, message = "正在通过 Wi-Fi 获取机内便携 JPEG") }
-                val bytes = request(link) { it.portableJpeg(photo.handle) }
-                val complete = jpegSaver.save(task.copy(photo = photo), bytes, { updateTask(task.id, it) }, { task.id in cancelled }) {
-                    requests.withLock { if (source.isLive(link)) link.nikonPhotoHeader(photo) else null }?.sourceGeometry(photo.asset.format)
-                }
-                publish(listOf(complete))
-                updateTask(task.id) { it.copy(status = DownloadStatus.COMPLETED, message = "便携 JPEG 已保存；原片未导入") }
-                return complete.id
+            val current = if (task.photo.sonySelection != null) task.photo else source.photo(task.photo.asset.id) ?: task.photo
+            check(current.cameraIdentity == source.identity && task.photo.cameraIdentity == source.identity) { "已连接的相机与任务不一致" }
+            val photo = request(link) { session ->
+                session.confirmDownload(current, task.photo, work.session, work.recovering, hasCheckpoint = task.syncedBytes > 0)
             }
-            check(photo.asset.sizeBytes > 0 && (sony || photo.asset.sizeBytes != 0xffff_ffffL)) { "当前机身未提供可验证的文件大小，暂不导入此文件" }
-            val uri = task.outputUri?.let(Uri::parse) ?: createPendingOriginal(photo).also { output ->
-                current = task.copy(outputUri = output.toString())
-                try { updateTask(task.id) { current } } catch (error: Exception) {
-                    context.contentResolver.delete(output, null, null)
-                    throw error
+            checkNotCancelled(task.id)
+            check(source.isLive(link)) { "相机连接已更换" }
+            if (photo.sonySelection == null) source.remember(photo)
+            val verified = task.copy(photo = photo)
+            if (task.variant != DownloadVariant.ORIGINAL) {
+                updateTask(task.id) { it.copy(message = "正在通过 Wi-Fi 获取机内便携副本") }
+                val variant = link.portableSize(photo, task.variant, task.batchId)
+                val bytes = link.portableImage(photo.handle, photo.sonySelection, variant == DownloadVariant.CAMERA_JPEG_8MP) {
+                    checkNotCancelled(task.id)
+                    check(source.isLive(link)) { "机身传图会话已变化" }
                 }
+                return saveCameraImage(verified.copy(variant = variant), bytes, link)
             }
-            updateTask(task.id) { it.copy(status = DownloadStatus.RUNNING, message = "正在接收原片") }
-            fileReceiver.receive(photo, link, uri, task.received, object : CameraTransferProgress {
+            check(photo.asset.sizeBytes > 0 && (link.make == CameraMake.SONY || photo.asset.sizeBytes != 0xffff_ffffL)) {
+                "机身未提供可验证的文件大小，暂不导入此文件"
+            }
+            val writer = reserve(verified)
+            if (work.recovering && writer.received > 0L && link.supportsPartial(photo.asset.sizeBytes)) {
+                fileReceiver.confirmCheckpoint(writer, link) { checkNotCancelled(task.id) }
+            }
+            fileReceiver.receive(writer, link, object : CameraTransferProgress {
                 override fun checkCancelled() = checkNotCancelled(task.id)
                 override fun received(bytes: Long) {
                     state.update { value -> value.copy(tasks = value.tasks.map { if (it.id == task.id) it.copy(received = bytes) else it }) }
                 }
                 override suspend fun checkpoint(bytes: Long, message: String) {
-                    updateTask(task.id) { it.copy(received = bytes, message = message) }
+                    updateTask(task.id) { it.copy(received = bytes, syncedBytes = bytes, message = message) }
                 }
-                override suspend fun awaitResume() = awaitUnpaused(task.id)
+                override suspend fun awaitResume() = awaitUnpaused(task.id, photo, link)
             })
-            checkNotCancelled(task.id)
-            gallery.publish(uri)
-            publish(listOf(repository.readCameraDownload(photo.asset, uri)))
-            updateTask(task.id) { it.copy(status = DownloadStatus.COMPLETED, message = "原片已保存") }
-            Log.i("ProofTray.Camera", "download stage=complete; bytes=${photo.asset.sizeBytes}")
-            return photo.asset.id
+            return finishWriting(task.id, photo.asset.sizeBytes)
         } catch (error: Exception) {
-            Log.w("ProofTray.Camera", "download interrupted; cancelled=${task.id in cancelled}", error)
-            if (task.id in cancelled) finishCancelled(task, (state.value.tasks.find { it.id == task.id } ?: current).outputUri)
-            else updateTask(task.id) { it.copy(status = DownloadStatus.WAITING, message = error.message ?: "连接中断，请重试") }
-            return null
+            val lost = !source.isLive(link) || !state.value.connected || state.value.connecting || state.value.generation != work.session.generation
+            Log.w("ProofTray.Camera", "download interrupted; session=${work.session.generation} lost=$lost cancelled=${task.id in cancelled}")
+            val busy = retryableCatalogError(error)
+            val final = interrupted(task.id, error, recoverable = lost || busy, retry = work.session.takeIf { !lost && busy }, lost = lost)
+            return if (final?.status == DownloadStatus.COMPLETED) final.outputAsset().id else null
         }
-    }
-
-    private fun createPendingOriginal(photo: RemotePhoto): Uri {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, photo.asset.name)
-            put(MediaStore.MediaColumns.MIME_TYPE, requireNotNull(photoMimeType(photo.asset.name)) { "无法确定原片格式" })
-            put(MediaStore.MediaColumns.RELATIVE_PATH, GalleryPublisher.relativePath)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        return context.contentResolver.insert(GalleryPublisher.collection, values) ?: error("无法创建待导入文件")
     }
 
     private suspend fun <T> request(link: PtpLink, read: (PtpLink) -> T): T = requests.withLock {
@@ -311,11 +541,21 @@ internal class CameraDownloadQueue(
         read(link)
     }
 
-    private suspend fun awaitUnpaused(id: String) {
+    private suspend fun awaitUnpaused(id: String, photo: RemotePhoto, link: PtpLink) {
         if (!state.value.paused) return
         state.update { it.copy(transmissionPaused = true) }
-        updateTask(id) { it.copy(message = "已暂停，保留断点") }
-        try { state.first { !it.paused || !it.connected || id in cancelled } }
+        try {
+            updateTask(id) { it.copy(message = "已暂停，保留断点") }
+            fun released(camera: CameraState) = !camera.paused || !camera.connected || id in cancelled || !source.isLive(link)
+            if (photo.sonySelection == null) state.first(::released)
+            else {
+                val selection = link.sonySelection()
+                val signal = selection.current
+                selection.checkSelected(photo.handle, photo.sonySelection)
+                combine(state, selection.events) { camera, event -> released(camera) || event != signal }.first { it }
+                selection.checkSelected(photo.handle, photo.sonySelection)
+            }
+        }
         finally { state.update { it.copy(transmissionPaused = false) } }
         checkNotCancelled(id)
     }
@@ -324,25 +564,52 @@ internal class CameraDownloadQueue(
         if (id in cancelled) throw CancellationException("已取消导入")
     }
 
-    /** Removes the partial file of a cancelled task and, for originals, returns the photo to the remote list. */
-    private suspend fun finishCancelled(task: CameraDownload, outputUri: String?) {
-        val removed = removeOutput(outputUri)
-        updateTask(task.id) {
-            it.copy(status = DownloadStatus.CANCELLED, outputUri = if (removed) null else it.outputUri,
-                message = if (removed) "已取消" else "已取消，未完成文件待清理")
+    private suspend fun interrupted(id: String, error: Exception, recoverable: Boolean,
+        retry: CameraBrowseSession? = null, lost: Boolean = false): CameraDownload? = withContext(NonCancellable) {
+        val result = withTasks { tasks ->
+            val current = tasks.firstOrNull { it.id == id } ?: return@withTasks null
+            if (current.status == DownloadStatus.COMPLETED) return@withTasks current
+            if (id in cancelled || current.cancelRequested) return@withTasks cancelConfirmed(tasks, current)
+            if (current.protectedOutput) return@withTasks current
+            val selection = current.photo.sonySelection != null
+            val reason = if (selection && recoverable) "选片发送中断，请在机身重新发送" else error.message ?: "传输中断"
+            val waiting = if (lost) current.awaitSource() else current.copy(status = DownloadStatus.WAITING, received = current.syncedBytes,
+                message = reason, resumeOnConnect = recoverable && !selection && !current.protectedOutput)
+            val checked = publication.reconcile(waiting)
+            val next = if (retry != null && checked.status == DownloadStatus.WAITING && !checked.protectedOutput &&
+                checked.preparedBytes == 0L && (current.photo.sonySelection == null || retry.link.transferGate.accepts(current))) {
+                deferBusy(checked, retry)
+            } else checked
+            replaceTask(tasks, next)
+            next
         }
-        if (task.variant == DownloadVariant.ORIGINAL) publishRemote(listOf(task))
+        if (result != null && !result.pending) notifyCancelled(result)
+        result
     }
 
-    /** True once the output no longer exists. */
-    private fun removeOutput(value: String?): Boolean {
-        if (value == null) return true
-        val uri = Uri.parse(value)
-        return try {
-            context.contentResolver.delete(uri, null, null) > 0 ||
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { !it.moveToFirst() } ?: false
-        } catch (_: FileNotFoundException) { true }
-        catch (_: Exception) { false }
+    private fun List<CameraDownload>.sharedOutput(task: CameraDownload): Boolean {
+        val id = cameraOutputId(task.outputUri) ?: return task.outputUri != null
+        return any { it.id != task.id && cameraOutputId(it.outputUri) == id }
+    }
+
+    private suspend fun cancelConfirmed(tasks: List<CameraDownload>, task: CameraDownload): CameraDownload {
+        val stopped = task.copy(cancelRequested = true, resumeOnConnect = false, confirmResume = false,
+            status = DownloadStatus.CANCELLED, message = "已取消")
+        replaceTask(tasks, stopped)
+        val checked = if (tasks.sharedOutput(stopped)) stopped.copy(protectedOutput = true, message = "存在其他关联任务，保留相册文件")
+            else publication.reconcile(stopped, cleanup = true)
+        replaceTask(state.value.tasks, checked)
+        return checked
+    }
+
+    private suspend fun notifyCancelled(task: CameraDownload) {
+        if (task.status == DownloadStatus.COMPLETED) published()
+        else if (task.variant == DownloadVariant.ORIGINAL) publishRemote(listOf(task))
+    }
+
+    private fun replaceTask(tasks: List<CameraDownload>, updated: CameraDownload) {
+        saveTasks(tasks.map { if (it.id == updated.id) updated else it })
+        if (!updated.pending) attempted.remove(updated.id)
     }
 
     private suspend fun updateTask(id: String, change: (CameraDownload) -> CameraDownload): Unit = withTasks { tasks ->
