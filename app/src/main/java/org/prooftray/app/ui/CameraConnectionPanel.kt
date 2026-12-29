@@ -159,7 +159,7 @@ private fun ConnectionConfirmationDialog(prompt: CameraConfirmation, actions: Li
         CameraPrompt.NIKON_STATION -> Triple("核对机身配对码", "与相机显示一致，并在机身确认后继续。", "已核对，完成登记")
         CameraPrompt.SONY_WIFI_PAIRING -> Triple("登记这台手机",
             "$target 要求单独进行 Wi-Fi 配对。请确认机身名称，继续后在相机上允许这台手机连接。", "开始 Wi-Fi 配对")
-        CameraPrompt.SONY_HOTSPOT -> Triple("改用相机热点", "未能通过当前 Wi-Fi 连接相机。改用机身热点时，手机可能暂时无法上网。", "切换")
+        CameraPrompt.SONY_HOTSPOT -> Triple("改用相机热点", "$target。改用机身热点时，手机可能暂时无法上网。", "切换")
     }
     val cancel = { actions.onAnswerCameraPrompt(prompt.id, false, false) }
     AlertDialog(onDismissRequest = { if (!station) cancel() }, title = { Text(title) }, text = {

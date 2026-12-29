@@ -1,6 +1,5 @@
 package org.prooftray.app.camera
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
@@ -9,8 +8,7 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
+import android.os.ParcelUuid
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -71,7 +69,7 @@ internal class SonyBleStandby(
                     control.close { current(target) }
                     return@collectLatest
                 }
-                if (!canScan(context)) { issue("缺少附近设备或蓝牙扫描权限，请在系统设置中允许"); return@collectLatest }
+                if (!canScanCameras(context)) { issue("缺少附近设备或蓝牙扫描权限，请在系统设置中允许"); return@collectLatest }
                 try { watch(target) }
                 catch (stop: CancellationException) { throw stop }
                 catch (error: Exception) {
@@ -92,7 +90,7 @@ internal class SonyBleStandby(
     )
 
     private suspend fun watch(target: SonyStandbyTarget) {
-        while (current(target) && canScan(context)) {
+        while (current(target) && canScanCameras(context)) {
             if (target.notify && camera.value.sonyControlConnected && !camera.value.sonyNotificationsActive) {
                 val retries = CatalogRetry()
                 while (current(target) && camera.value.sonyControlConnected && !camera.value.sonyNotificationsActive) {
@@ -110,7 +108,7 @@ internal class SonyBleStandby(
             currentCoroutineContext().ensureActive()
             if (!current(target)) return
             val device = CameraBleScanning.standby(issue) {
-                if (current(target) && canScan(context)) awaitPoweredCamera(target) else null
+                if (current(target) && canScanCameras(context)) awaitPoweredCamera(target) else null
             } ?: return
             currentCoroutineContext().ensureActive()
             if (!current(target)) return
@@ -160,12 +158,22 @@ internal class SonyBleStandby(
             runCatching { scanner.stopScan(callback) }
         }
     }
+}
 
-    companion object {
-        fun canScan(context: Context): Boolean {
-            fun granted(permission: String) = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
-            return if (Build.VERSION.SDK_INT >= 31) granted(Manifest.permission.BLUETOOTH_SCAN) && granted(Manifest.permission.BLUETOOTH_CONNECT)
-            else granted(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+internal fun sonyScanFilters() = listOf(
+    ScanFilter.Builder().setManufacturerData(SonyControlData.COMPANY_ID, byteArrayOf(3, 0)).build(),
+    ScanFilter.Builder().setServiceUuid(ParcelUuid(SonyControlData.pairingService)).build()
+)
+
+@SuppressLint("MissingPermission")
+internal fun sonyScanResult(result: ScanResult): BleCamera? {
+    val name = cameraBluetoothName(result.scanRecord?.deviceName).ifBlank { cameraBluetoothName(result.device.name) }
+    val sony = result.scanRecord?.getManufacturerSpecificData(SonyControlData.COMPANY_ID)
+    val pairingService = result.scanRecord?.serviceUuids?.contains(ParcelUuid(SonyControlData.pairingService)) == true
+    if ((sony != null && sony.size >= 2 && sony[0].toInt() == 3 && sony[1].toInt() == 0) || pairingService) {
+        val available = result.device.bondState == BluetoothDevice.BOND_BONDED || SonyControlData.advertisesPairing(sony, pairingService)
+        return BleCamera(result.device.address, name.ifBlank { "Sony α" }, make = CameraMake.SONY, pairingAvailable = available,
+            sonyBackgroundTransfer = SonyControlData.advertisement(sony)?.backgroundTransfer)
     }
+    return null
 }

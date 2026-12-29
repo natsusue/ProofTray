@@ -55,12 +55,12 @@ internal class CameraCatalogBrowser(
     }
 
     private suspend fun <T> read(connection: CameraBrowseSession, block: () -> T): T =
-        connection.link.transferGate.browse { operations.withLock { requireSession(connection); block() } }
+        connection.link.protocol.browse { operations.withLock { requireSession(connection); block() } }
 
     private suspend fun enumerate(connection: CameraBrowseSession, direction: CatalogDirection, day: SonyCaptureDay?): CatalogDirectory {
-        val sony = read(connection) { connection.link.sonyCatalogCursor(direction = direction, startAt = day) }
-        if (sony != null) return CatalogDirectory(dates = sony.dates, morePages = { sony.hasMore }) {
-            read(connection) { connection.link.nextSonyPage(sony) }
+        val cursor = read(connection) { connection.link.protocol.directory(direction, day) }
+        if (cursor != null) return CatalogDirectory(dates = cursor.dates, morePages = cursor.hasMore) {
+            read(connection) { cursor.next() }
         }
         check(day == null) { "这台相机的目录不支持按日期跳转" }
         val storages = read(connection) { connection.link.storageIds() }

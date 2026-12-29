@@ -1,100 +1,37 @@
 package org.prooftray.app.camera
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.MacAddress
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
-import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import android.util.Log
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.URI
-import java.util.Base64
-import java.util.UUID
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 
-data class CameraEndpoint(
-    val name: String, val host: String, val port: Int = 15740, val make: CameraMake = CameraMake.OTHER, val registration: Boolean = false,
-    val guid: String? = null, val sonyId: UUID? = null, val description: URI? = null
-)
-
-internal fun stationEndpoint(name: String, host: String, port: Int, apps: ByteArray?): CameraEndpoint =
-    when (apps?.toString(Charsets.US_ASCII)) {
-        "NSPP" -> CameraEndpoint(name, host, port, CameraMake.NIKON, registration = true)
-        "NSCC" -> CameraEndpoint(name, host, port, CameraMake.NIKON)
-        else -> CameraEndpoint(name, host, port)
-    }
-
+/** Own Android callbacks and process routing. Discovery and radio selection are controlled by the caller. */
 @Suppress("DEPRECATION")
-internal class CameraNetwork(context: Context, private val scope: CoroutineScope, private val identities: CameraIdentityStore) {
-    private data class Discovery(val generation: Int, val service: NsdServiceInfo)
+internal class CameraNetwork(private val context: Context) {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private val wifiManager = context.applicationContext.getSystemService(WifiManager::class.java)
-    private val nsd = context.getSystemService(NsdManager::class.java)
     private var binding: CameraWifiSession? = null
-    private var sonyRoute: Network? = null
-    private var previousRoute: Network? = null
-    @Volatile private var discoveryGeneration = 0
-    private var discoveryJob: Job? = null
-    private var sonyDiscovery: Job? = null
-    private var discoveryLock: WifiManager.MulticastLock? = null
-    private var stationDiscovery: NsdManager.DiscoveryListener? = null
-    private val mutableEndpoints = MutableStateFlow<List<CameraEndpoint>>(emptyList())
-    val endpoints = mutableEndpoints.asStateFlow()
-    private val toResolve = Channel<Discovery>(32)
+    private var processRoute: Network? = null
 
-    init {
-        scope.launch {
-            for (candidate in toResolve) {
-                if (candidate.generation != discoveryGeneration) continue
-                runCatching {
-                    val result = CompletableDeferred<NsdServiceInfo>()
-                    nsd.resolveService(candidate.service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(info: NsdServiceInfo, code: Int) { result.completeExceptionally(IOException("mDNS 解析失败 $code")) }
-                        override fun onServiceResolved(info: NsdServiceInfo) { result.complete(info) }
-                    })
-                    val info = withTimeoutOrNull(8000) { result.await() } ?: return@runCatching
-                    if (candidate.generation != discoveryGeneration) return@runCatching
-                    val host = info.host?.hostAddress ?: return@runCatching
-                    if (info.port !in 1..65535) return@runCatching
-                    val endpoint = stationEndpoint(info.serviceName, host, info.port, info.attributes["apps"])
-                    if (endpoint.make != CameraMake.NIKON) return@runCatching
-                    val guid = info.attributes["guid"]?.takeIf { it.isNotEmpty() }?.let { Base64.getEncoder().encodeToString(it) }
-                    val station = endpoint.copy(guid = guid)
-                    if (station.registration || identities.registered(station)) addEndpoint(candidate.generation, station)
-                }
-            }
-        }
-    }
-
-    private fun acquireMulticast(): WifiManager.MulticastLock? = try {
+    fun acquireMulticast(): WifiManager.MulticastLock? = try {
         wifiManager?.createMulticastLock("ProofTray:camera-discovery")?.apply { setReferenceCounted(false); acquire() }
     } catch (_: SecurityException) { null }
 
-    private fun releaseMulticast(lock: WifiManager.MulticastLock?) {
+    fun releaseMulticast(lock: WifiManager.MulticastLock?) {
         if (lock != null) runCatching { if (lock.isHeld) lock.release() }
-    }
-
-    suspend fun findSony(network: Network, id: UUID?): SonyLanCamera {
-        val lock = acquireMulticast()
-        return try { findSonyCamera(network, id) } finally { releaseMulticast(lock) }
     }
 
     fun wifi(): Network {
@@ -109,32 +46,35 @@ internal class CameraNetwork(context: Context, private val scope: CoroutineScope
         } else "手机存在多个 Wi-Fi 网络，请使用自动连接相机热点入口")
     }
 
-    suspend fun awaitAddress(network: Network) {
-        withTimeoutOrNull(6000) {
-            while (true) {
-                if (manager.getLinkProperties(network)?.linkAddresses?.any { it.address is Inet4Address } == true) return@withTimeoutOrNull true
-                delay(100)
-            }
-        } ?: throw IOException("Wi-Fi 已响应，但尚未分配 IPv4 地址，请重试")
+    suspend fun awaitRoute(session: CameraWifiSession, timeoutMillis: Int?, returning: WifiRouteId?): Network {
+        if (returning != null) {
+            // Observe only. Automatic recovery must never open Android's hotspot consent sheet.
+            return session.await(45_000) { it.usable && returning.matches(routeId(it)) }?.network
+                ?: throw IOException("原 Wi-Fi 未恢复，请在前台重新连接相机")
+        }
+        if (session.requested) {
+            session.await(timeoutMillis?.toLong() ?: 180_000L) { true }
+                ?: throw IOException("等待 Android 连接机身热点超时，请在前台重试")
+        }
+        val route = session.await(6000) { it.usable } ?: throw IOException("相机 Wi-Fi 尚未取得可用的 IPv4 地址，请重试")
+        if (session.expected?.conflicts(routeId(route)) == true) throw CameraNetworkLost()
+        return route.network
     }
 
-    suspend fun hotspotAddress(network: Network, preferDhcp: Boolean): String {
-        repeat(24) {
-            val props = manager.getLinkProperties(network)
-            if (props != null) {
-                val dhcp = when {
-                    !preferDhcp -> null
-                    Build.VERSION.SDK_INT >= 30 -> props.dhcpServerAddress
-                    else -> matchingDhcpServer(props)
-                }
-                val routes = props.routes.filter { it.hasGateway() && it.gateway is Inet4Address }
-                val gateway = routes.firstOrNull { it.isDefaultRoute }?.gateway ?: routes.mapNotNull { it.gateway }.distinct().singleOrNull()
-                listOfNotNull(dhcp, gateway).firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isMulticastAddress }
-                    ?.hostAddress?.let { return it }
+    suspend fun hotspotAddress(session: CameraWifiSession, preferDhcp: Boolean): String {
+        fun address(route: CameraWifiRoute): String? {
+            val props = route.properties ?: return null
+            val dhcp = when {
+                !preferDhcp -> null
+                Build.VERSION.SDK_INT >= 30 -> props.dhcpServerAddress
+                else -> matchingDhcpServer(props)
             }
-            delay(200)
+            val routes = props.routes.filter { it.hasGateway() && it.gateway is Inet4Address }
+            val gateway = routes.firstOrNull { it.isDefaultRoute }?.gateway ?: routes.mapNotNull { it.gateway }.distinct().singleOrNull()
+            return listOfNotNull(dhcp, gateway).firstOrNull { !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isMulticastAddress }?.hostAddress
         }
-        throw IOException("已连上热点，但尚未取得机身地址，请重试或在手动连接中填写相机 IP")
+        return session.await(4800) { it.usable && address(it) != null }?.let(::address)
+            ?: throw IOException("已连上热点，但尚未取得机身地址，请重试或在手动连接中填写相机 IP")
     }
 
     private fun matchingDhcpServer(props: LinkProperties): InetAddress? {
@@ -145,27 +85,31 @@ internal class CameraNetwork(context: Context, private val scope: CoroutineScope
 
     private fun ipv4(value: Int): InetAddress = InetAddress.getByAddress(ByteArray(4) { (value ushr (8 * it)).toByte() })
 
-    fun matchingSonyWifi(targetSsid: String, targetBssid: String?, sharedLan: Boolean = false): Network? {
-        fun WifiInfo.matches() = ssid?.removeSurrounding("\"") == targetSsid &&
-            (targetBssid == null || targetBssid.equals(bssid, true))
-        return try {
-            val routes = manager.allNetworks.mapNotNull { route ->
-                val capabilities = manager.getNetworkCapabilities(route) ?: return@mapNotNull null
-                if (!capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    return@mapNotNull null
-                }
-                // A local-only network's lifetime belongs to its request. Reacquire it if the previous session just released its callback.
-                if (!sharedLan && !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
-                route to (capabilities.transportInfo as? WifiInfo)
+    private fun observeWifi() = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+
+    private fun includeLocation() = Build.VERSION.SDK_INT >= 31 &&
+        context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    suspend fun selectWifi(expected: WifiRouteId, select: (List<Pair<Network, WifiRouteId>>, Network?) -> Network?): WifiSelection? {
+        val candidates = try {
+            manager.allNetworks.filterTo(mutableSetOf()) { network ->
+                val caps = manager.getNetworkCapabilities(network) ?: return@filterTo false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             }
-            val matches = routes.filter { it.second?.matches() == true }
-            if (matches.isNotEmpty()) return matches.singleOrNull()?.first
-            // Older Android versions may only expose the current SSID through WifiManager.
-            val route = routes.singleOrNull()?.first ?: return null
-            val info = wifiManager?.connectionInfo ?: return null
-            val props = manager.getLinkProperties(route) ?: return null
-            route.takeIf { info.matches() && info.ipAddress != 0 && props.linkAddresses.any { it.address == ipv4(info.ipAddress) } }
-        } catch (_: SecurityException) { null }
+        } catch (_: SecurityException) { return null }
+        if (candidates.isEmpty()) return null
+        val session = CameraWifiSession(null, requested = false, includeLocation = includeLocation(), expected = expected)
+        try {
+            manager.registerNetworkCallback(observeWifi(), session.callback)
+            val visible = session.inspect(candidates).mapNotNull { route -> routeId(route)?.let { route.network to it } }
+            val route = select(visible, manager.activeNetwork) ?: return null
+            return WifiSelection(route, expected)
+        } catch (_: SecurityException) {
+            return null
+        } finally {
+            session.release()
+            runCatching { manager.unregisterNetworkCallback(session.callback) }
+        }
     }
 
     fun checkApSecurity(security: CameraWifiSecurity) {
@@ -193,170 +137,72 @@ internal class CameraNetwork(context: Context, private val scope: CoroutineScope
     }
 
     @Synchronized
-    fun bind(config: CameraConnection, preferred: Network?, lost: (CameraWifiSession, Throwable) -> Unit): CameraWifiSession {
+    fun bind(config: CameraConnection, preferred: WifiSelection?, returning: WifiRouteId?, timeoutMillis: Int?,
+        lost: (CameraWifiSession, Throwable) -> Unit): CameraWifiSession {
         check(binding == null) { "上一次系统热点连接仍在进行" }
-        val fixed = preferred ?: when {
-            config.mode != CameraMode.AP || config.ssid.isEmpty() -> wifi()
-            config.sonyCamera -> matchingSonyWifi(config.ssid, config.bssid)
+        val hotspot = if (config.mode == CameraMode.AP && config.ssid.isNotEmpty()) WifiRouteId(config.ssid, config.bssid) else null
+        val fixed = when {
+            returning != null -> null
+            preferred != null -> preferred.network
+            hotspot == null -> wifi()
             else -> null
         }
-        val callback = CameraWifiSession(fixed, config.sonyCamera, lost)
+        val session = CameraWifiSession(fixed, fixed == null && returning == null, includeLocation(), returning ?: preferred?.id ?: hotspot, lost)
         try {
-            if (fixed == null) {
-                manager.requestNetwork(hotspotRequest(config.ssid, config.password, config.security, config.bssid), callback)
-            } else {
-                val watch = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
-                manager.registerNetworkCallback(watch, callback)
-            }
+            if (session.requested) {
+                val request = hotspotRequest(config.ssid, config.password, config.security, config.bssid)
+                if (timeoutMillis != null) manager.requestNetwork(request, session.callback, timeoutMillis)
+                else manager.requestNetwork(request, session.callback)
+            } else manager.registerNetworkCallback(observeWifi(), session.callback)
         } catch (error: SecurityException) {
             throw IOException("Android 未允许连接热点，请在应用设置中允许附近设备权限后重试", error)
         }
-        binding = callback
-        return callback
+        binding = session
+        return session
     }
 
     @Synchronized fun owns(session: CameraWifiSession) = binding === session
 
-    @Synchronized fun retaining(route: Network): Boolean = try {
-        binding?.activeOn(route) == true && manager.getNetworkCapabilities(route)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-    } catch (_: SecurityException) { false }
-
-    fun routeId(route: Network): WifiRouteId? = try {
-        val caps = manager.getNetworkCapabilities(route)
-        val properties = manager.getLinkProperties(route)
-        if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-            null
-        } else {
-            val current = wifiManager?.connectionInfo?.takeIf { wifi ->
-                wifi.ipAddress != 0 && properties?.linkAddresses?.any { it.address == ipv4(wifi.ipAddress) } == true
-            }
-            val info = caps.transportInfo as? WifiInfo
-            listOfNotNull(info, current).firstNotNullOfOrNull { wifi ->
-                val name = wifi.ssid?.removeSurrounding("\"")?.takeUnless { it.isBlank() || it.equals("<unknown ssid>", true) }
-                val hardware = wifi.bssid?.takeUnless { it == "02:00:00:00:00:00" || it == "00:00:00:00:00:00" }
-                name?.let { WifiRouteId(it, hardware) }
-            }
-        }
-    } catch (_: SecurityException) { null }
-
-    /** Passive observation only. A fresh hotspot request requiring user consent belongs to the foreground UI. */
-    suspend fun awaitReturn(expected: WifiRouteId): Network {
-        val available = CompletableDeferred<Network>()
-        val watch = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            private fun checkRoute(route: Network) {
-                if (available.isActive && expected.matches(routeId(route))) available.complete(route)
-            }
-            override fun onAvailable(network: Network) = checkRoute(network)
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = checkRoute(network)
-            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = checkRoute(network)
-        }
-        manager.registerNetworkCallback(watch, callback)
-        return try {
-            withTimeoutOrNull(45_000) { available.await() } ?: throw IOException("原 Wi-Fi 未恢复，请在前台重新连接相机")
-        } finally {
-            available.cancel()
-            runCatching { manager.unregisterNetworkCallback(callback) }
-        }
+    private fun routeId(route: CameraWifiRoute): WifiRouteId? {
+        route.id?.let { return it }
+        // Android 10 and 11 expose the current SSID through WifiManager. Verify the lease belongs to this network.
+        if (Build.VERSION.SDK_INT >= 31) return null
+        val info = try { wifiManager?.connectionInfo } catch (_: SecurityException) { null } ?: return null
+        if (info.ipAddress == 0 || route.properties?.linkAddresses?.none { it.address == ipv4(info.ipAddress) } != false) return null
+        return WifiRouteId.observed(info.ssid, info.bssid)
     }
 
-    /** Bind only for the active Sony IP session, after discovery and before opening SSH or PTP. */
-    @Synchronized fun bindSony(session: CameraWifiSession, route: Network) {
+    @Synchronized fun routeId(session: CameraWifiSession): WifiRouteId? {
+        if (binding !== session) throw CameraNetworkLost()
+        val route = session.current()?.takeIf { it.usable } ?: throw CameraNetworkLost()
+        val observed = routeId(route)
+        return session.expected?.confirmedBy(observed) ?: observed
+    }
+
+    @Synchronized fun bindProcess(session: CameraWifiSession, route: Network) {
         check(binding === session) { "相机网络已变化" }
         val previous = manager.boundNetworkForProcess
-        if (previous == route || (previous == null && manager.activeNetwork == route)) return
+        if (previous == null && manager.activeNetwork == route) return
+        if (previous == route) {
+            processRoute = route
+            return
+        }
         if (!manager.bindProcessToNetwork(route)) throw IOException("未能切换到索尼相机网络")
-        previousRoute = previous
-        sonyRoute = route
+        processRoute = route
     }
 
     @Synchronized
-    private fun addEndpoint(generation: Int, endpoint: CameraEndpoint) {
-        if (generation != discoveryGeneration) return
-        val previous = mutableEndpoints.value.firstOrNull {
-            (it.host == endpoint.host && it.port == endpoint.port) || (endpoint.make == CameraMake.NIKON && it.make == endpoint.make &&
-                it.name == endpoint.name)
-        }
-        if (previous == endpoint) return
-        mutableEndpoints.update { items -> (items.filterNot { it == previous } + endpoint).takeLast(30) }
-        if (endpoint.make == CameraMake.NIKON) scheduleDiscoveryEnd(generation)
-    }
-
-    private fun scheduleDiscoveryEnd(generation: Int) {
-        discoveryJob?.cancel()
-        discoveryJob = scope.launch {
-            delay(180_000)
-            synchronized(this@CameraNetwork) { if (generation == discoveryGeneration) stopDiscovery() }
-        }
-    }
-
-    @Synchronized
-    fun discover() {
-        stopDiscovery()
-        mutableEndpoints.value = emptyList()
-        val generation = discoveryGeneration
-        discoveryLock = acquireMulticast()
-        try { startDiscovery(generation) } catch (failure: Exception) {
-            stopDiscovery()
-            throw failure
-        }
-    }
-
-    private fun startDiscovery(generation: Int) {
-        sonyDiscovery = scope.launch {
-            try {
-                withTimeoutOrNull(30_000) {
-                    discoverSonyCameras(wifi()).collect { camera ->
-                        addEndpoint(generation, CameraEndpoint(camera.name, camera.host, make = CameraMake.SONY,
-                            sonyId = camera.id, description = camera.service))
-                    }
-                }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-            catch (_: IOException) { /* The manual address field remains available on networks blocking SSDP. */ }
-            catch (_: IllegalStateException) { /* No unique Wi-Fi network selected. */ }
-            catch (_: SecurityException) { /* Local network discovery is unavailable. */ }
-        }
-        val listener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(type: String) = Unit
-            override fun onDiscoveryStopped(type: String) = Unit
-            override fun onServiceFound(info: NsdServiceInfo) {
-                if (generation == discoveryGeneration) toResolve.trySend(Discovery(generation, info))
-            }
-            override fun onServiceLost(info: NsdServiceInfo) {
-                if (generation != discoveryGeneration) return
-                mutableEndpoints.update { items -> items.filterNot { it.make == CameraMake.NIKON && it.name == info.serviceName } }
-            }
-            override fun onStartDiscoveryFailed(type: String, error: Int) = Unit
-            override fun onStopDiscoveryFailed(type: String, error: Int) = Unit
-        }
-        stationDiscovery = listener
-        nsd.discoverServices("_ptp._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
-        scheduleDiscoveryEnd(generation)
-    }
-
-    @Synchronized
-    fun stopDiscovery() {
-        discoveryGeneration++
-        sonyDiscovery?.cancel()
-        sonyDiscovery = null
-        discoveryJob?.cancel()
-        discoveryJob = null
-        stationDiscovery?.let { runCatching { nsd.stopServiceDiscovery(it) } }
-        stationDiscovery = null
-        releaseMulticast(discoveryLock)
-        discoveryLock = null
-    }
-
-    @Synchronized
-    fun release() {
+    fun release(expected: CameraWifiSession? = null) {
+        if (expected != null && expected !== binding) throw CancellationException("网络已更换")
         val previous = binding ?: return
         binding = null
         previous.release()
-        sonyRoute?.let { owned ->
-            runCatching { if (manager.boundNetworkForProcess == owned) manager.bindProcessToNetwork(previousRoute) }
-            sonyRoute = null
-            previousRoute = null
+        processRoute?.let { owned ->
+            // The isolated camera process must resume Android's default route, even after a Wi-Fi handover.
+            runCatching { if (manager.boundNetworkForProcess == owned) manager.bindProcessToNetwork(null) }
+            processRoute = null
         }
-        runCatching { manager.unregisterNetworkCallback(previous) }
+        runCatching { manager.unregisterNetworkCallback(previous.callback) }
+            .onFailure { Log.w("ProofTray.Camera", "Network callback cleanup failed: ${it.javaClass.simpleName}") }
     }
 }

@@ -14,7 +14,9 @@ import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineStart
@@ -23,6 +25,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
@@ -43,8 +46,11 @@ import org.xml.sax.helpers.DefaultHandler
 private const val SONY_IMAGING_SERVICE = "urn:schemas-sony-com:service:DigitalImaging:1"
 private const val DESCRIPTION_LIMIT = 256L * 1024
 private const val SEARCH_INTERVAL_MS = 3000L
+private const val DESCRIPTION_TIMEOUT_MS = 30_000
 
-internal data class SonyLanCamera(val id: UUID, val name: String, val host: String, val service: URI? = null)
+internal data class SonyLanCamera(
+    val id: UUID, val name: String, val host: String, val service: URI? = null, val info: SonyDescription? = null
+)
 private data class DescriptionLocation(val address: Inet4Address, val uri: URI)
 
 internal fun sonyDescriptionLocation(response: String, sender: String): URI? {
@@ -78,7 +84,8 @@ internal fun sonyLanCamera(xml: String, host: String, location: URI? = null): So
     val udn = field("UDN")
     if (!udn.startsWith("uuid:", true)) return null
     val id = runCatching { UUID.fromString(udn.substring(5)) }.getOrNull() ?: return null
-    return SonyLanCamera(id, field("friendlyName").ifBlank { field("modelName").ifBlank { "Sony α" } }, host, descriptor)
+    val inline = if (xml.contains("X_DigitalImagingDeviceInfo")) sonyDescription(xml.toByteArray(), SonyDescriptionFile.DEVICE) else null
+    return SonyLanCamera(id, field("friendlyName").ifBlank { field("modelName").ifBlank { "Sony α" } }, host, descriptor, inline)
 }
 
 private suspend fun Network.resolvesToResponder(host: String, sender: Inet4Address): Boolean {
@@ -101,12 +108,13 @@ private suspend fun loadDescription(network: Network, location: DescriptionLocat
     network.socketFactory.createSocket().use { socket ->
         val closer = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { socket.close() } }
         try {
-            socket.connect(InetSocketAddress(location.address, if (uri.port == -1) 80 else uri.port), 1800)
+            socket.connect(InetSocketAddress(location.address, if (uri.port == -1) 80 else uri.port), DESCRIPTION_TIMEOUT_MS)
+            socket.soTimeout = DESCRIPTION_TIMEOUT_MS
             val path = uri.rawPath.ifEmpty { "/" } + (uri.rawQuery?.let { "?$it" } ?: "")
             val request = "GET $path HTTP/1.1\r\nHost: ${uri.rawAuthority}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
             socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
             val source = socket.source().buffer()
-            source.timeout().deadline(3, TimeUnit.SECONDS)
+            source.timeout().deadline(DESCRIPTION_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             readSonyDescriptionBody(source)
         } finally { closer.cancel() }
     }
@@ -121,16 +129,22 @@ internal fun sonyNetworkMatches(expected: UUID, advertised: UUID): Boolean {
 
 /** Match the camera on shared Wi-Fi. Direct connections already select the camera's SSID and BSSID. */
 internal suspend fun findSonyCamera(network: Network, id: UUID?): SonyLanCamera =
-    withTimeoutOrNull(30_000) { discoverSonyCameras(network).first { id == null || sonyNetworkMatches(id, it.id) } }
+    withTimeoutOrNull(30_000) { discoverSonyCameras(network, id).first() }
         ?: throw IOException("未收到所选索尼机身的设备描述，请检查相机 Wi-Fi 和网络隔离设置")
 
-internal suspend fun SonyLanCamera.readCapabilities(network: Network): SonyDescription? {
-    val uri = service ?: return null
-    val address = InetAddress.getByName(host) as? Inet4Address ?: return null
-    val xml = try { loadDescription(network, DescriptionLocation(address, uri)) } catch (_: IOException) { null } ?: return null
-    return try { sonyDescription(xml.toByteArray()) }
-    catch (_: SAXException) { null }
-    catch (_: IllegalArgumentException) { null }
+internal suspend fun SonyLanCamera.readCapabilities(network: Network): SonyDescription {
+    val path = service?.takeIf { it.port == SonyService.HTTP.port }?.let {
+        it.rawPath.ifEmpty { "/" } + (it.rawQuery?.let { query -> "?$query" } ?: "")
+    }
+    val known = SonyDescription(deviceId = id, hasDevice = true, imagingPath = path)
+    if (info != null) return known.merge(info)
+    val uri = service ?: return known
+    val address = InetAddress.getByName(host) as? Inet4Address ?: return known
+    val xml = try { loadDescription(network, DescriptionLocation(address, uri)) } catch (_: IOException) { null } ?: return known
+    val imaging = try { sonyDescription(xml.toByteArray(), SonyDescriptionFile.IMAGING) }
+    catch (_: SAXException) { return known }
+    catch (_: IllegalArgumentException) { return known }
+    return known.merge(imaging)
 }
 
 internal fun readSonyDescriptionBody(source: BufferedSource): String? {
@@ -166,14 +180,46 @@ internal fun readSonyDescriptionBody(source: BufferedSource): String? {
     return body.readUtf8()
 }
 
-internal fun discoverSonyCameras(network: Network): Flow<SonyLanCamera> = channelFlow<SonyLanCamera> {
+internal fun discoverSonyCameras(network: Network, expected: UUID?): Flow<SonyLanCamera> = channelFlow {
     val locations = Channel<DescriptionLocation>(32)
+    val loading = ConcurrentHashMap.newKeySet<URI>()
+    val failures = ConcurrentHashMap<URI, Int>()
+    val rescan = AtomicBoolean()
     repeat(4) {
         launch {
             for (location in locations) {
-                val xml = try { loadDescription(network, location) } catch (_: IOException) { null } ?: continue
-                val host = location.address.hostAddress ?: continue
-                sonyLanCamera(xml, host, location.uri)?.let { send(it) }
+                val reminder = launch { delay(5000); rescan.set(true) }
+                var recognized = false
+                try {
+                    val xml = loadDescription(network, location) ?: continue
+                    val host = location.address.hostAddress ?: continue
+                    val camera = sonyLanCamera(xml, host, location.uri) ?: continue
+                    if (expected != null && !sonyNetworkMatches(expected, camera.id)) {
+                        recognized = true
+                        continue
+                    }
+                    val result = camera.copy(info = camera.readCapabilities(network))
+                    recognized = true
+                    send(result)
+                } catch (_: IOException) {
+                    currentCoroutineContext().ensureActive()
+                } catch (_: SAXException) {
+                    // Ignore a malformed advertisement without cancelling the other responders.
+                } catch (_: IllegalArgumentException) {
+                    // The responder did not supply a usable camera description.
+                } catch (_: IllegalStateException) {
+                    currentCoroutineContext().ensureActive()
+                    // A responder whose DD and DID identities disagree cannot represent the requested camera.
+                } finally {
+                    reminder.cancel()
+                    // Limit accelerated searches, not the camera's chances to become ready within this discovery window.
+                    if (recognized) failures.remove(location.uri)
+                    else if (failures.size < 128) {
+                        val attempts = failures.merge(location.uri, 1) { count, _ -> count + 1 } ?: 1
+                        if (attempts < 3) rescan.set(true)
+                    }
+                    loading.remove(location.uri)
+                }
             }
         }
     }
@@ -189,11 +235,14 @@ internal fun discoverSonyCameras(network: Network): Flow<SonyLanCamera> = channe
             val packet = DatagramPacket(buffer, buffer.size)
             val seen = mutableSetOf<URI>()
             var nextSearch = 0L
+            var lastSearch = 0L
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val now = SystemClock.elapsedRealtime()
-                if (now >= nextSearch) {
+                if (now >= nextSearch || (now - lastSearch >= 1000 && rescan.get())) {
+                    rescan.set(false)
                     socket.send(DatagramPacket(query, query.size, group, 1900))
+                    lastSearch = now
                     nextSearch = now + SEARCH_INTERVAL_MS
                     seen.clear()
                 }
@@ -203,8 +252,40 @@ internal fun discoverSonyCameras(network: Network): Flow<SonyLanCamera> = channe
                 val host = address.hostAddress ?: continue
                 if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isMulticastAddress) continue
                 val uri = sonyDescriptionLocation(String(buffer, 0, packet.length, Charsets.US_ASCII), host) ?: continue
-                if (uri !in seen && seen.size < 64 && locations.trySend(DescriptionLocation(address, uri)).isSuccess) seen.add(uri)
+                if (seen.size >= 64 || !seen.add(uri) || !loading.add(uri)) continue
+                if (!locations.trySend(DescriptionLocation(address, uri)).isSuccess) loading.remove(uri)
             }
         }
     } finally { locations.close() }
 }.flowOn(Dispatchers.IO)
+
+/** Reuse an existing Sony SSID even on local-only Wi-Fi. A visible conflicting BSSID is never a match. */
+internal fun <T : Any> selectSonyWifi(expected: WifiRouteId, candidates: List<Pair<T, WifiRouteId>>, active: T?): T? {
+    val exact = candidates.filter { expected.matches(it.second) }
+    if (exact.isNotEmpty()) return exact.singleOrNull()?.first ?: exact.firstOrNull { it.first == active }?.first
+    val sameName = candidates.singleOrNull { it.second.ssid == expected.ssid } ?: return null
+    return sameName.first.takeUnless { expected.conflicts(sameName.second) }
+}
+
+internal suspend fun CameraNetwork.matchingSonyWifi(ssid: String, bssid: String? = null, sharedLan: Boolean = false): WifiSelection? {
+    val expected = WifiRouteId(ssid, bssid)
+    return selectWifi(expected) { visible, active -> selectSonyWifi(expected, visible, if (sharedLan) active else null) }
+}
+
+internal suspend fun CameraNetwork.findSony(network: Network, id: UUID?): SonyLanCamera {
+    val lock = acquireMulticast()
+    return try { findSonyCamera(network, id) } finally { releaseMulticast(lock) }
+}
+
+internal suspend fun CameraNetwork.discoverSony(found: (CameraEndpoint) -> Unit) {
+    val lock = acquireMulticast()
+    try {
+        withTimeoutOrNull(30_000) {
+            val route = wifi()
+            discoverSonyCameras(route, expected = null).collect { camera ->
+                found(CameraEndpoint(camera.name, camera.host, make = CameraMake.SONY,
+                    sonyId = camera.id, description = camera.service, network = route, sonyInfo = camera.info))
+            }
+        }
+    } finally { releaseMulticast(lock) }
+}

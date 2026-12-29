@@ -61,7 +61,7 @@ class SonyStandbyService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val options = settings.value
-        if (!options.sonyTransferNotifications || options.sonyAddress.isBlank() || !SonyBleStandby.canScan(this) ||
+        if (!options.sonyTransferNotifications || options.sonyAddress.isBlank() || !canScanCameras(this) ||
             controller.state.value.manuallyDisconnected || !controller.sonyStandbyAllowed.value) {
             running = false
             stopSelf(startId)

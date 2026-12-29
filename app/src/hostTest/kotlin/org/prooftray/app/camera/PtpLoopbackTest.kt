@@ -26,14 +26,17 @@ import org.junit.Test
 
 /** Opt-in desktop test: both sockets and PTP commands use the same transport and JNI codec as the app. */
 class PtpLoopbackTest {
-    private fun link(peer: Camera, make: CameraMake) = PtpLink(null, "127.0.0.1", peer.port, expectedMake = make, mode = CameraMode.STA,
-        initialSonyInfo = if (make == CameraMake.SONY) SonyDescription(4.0, "Enable") else null)
+    private fun link(peer: Camera, make: CameraMake) = when (make) {
+        CameraMake.SONY -> sonyPtpLink(null, "127.0.0.1", peer.port, CameraMode.STA, info = SonyDescription(4.0, "Enable"))
+        CameraMake.NIKON -> nikonPtpLink(null, "127.0.0.1", peer.port, CameraMode.STA)
+        CameraMake.OTHER -> error("Expected a test camera")
+    }
 
     @Test(timeout = 20_000) fun sonyAcknowledgesOnlyD30fByEventAndReleasesOnceAfterMultipleChunks() = runBlocking {
         Camera(sony = true).use { peer ->
             link(peer, CameraMake.SONY).use { session ->
                 session.connect(UUID.randomUUID())
-                val selection = session.sonySelection()
+                val selection = session.sony.selectionSession()
                 val signal = selection.current
                 assertTrue(selection.enable(signal))
                 val selected = selection.begin(signal).single().file
@@ -65,11 +68,11 @@ class PtpLoopbackTest {
                 session.connect(UUID.randomUUID())
                 assertArrayEquals(longArrayOf(1), session.storageIds())
                 peer.loseEvents()
-                withTimeout(3000) { while (!session.catalogDegraded) delay(10) }
+                withTimeout(3000) { while (!session.protocol.catalogDegraded) delay(10) }
                 assertTrue(session.connected)
                 assertArrayEquals(longArrayOf(1), session.storageIds())
-                assertTrue(session.restoreNikonEvents { true })
-                assertFalse(session.catalogDegraded)
+                assertTrue(session.protocol.restoreEvents { true })
+                assertFalse(session.protocol.catalogDegraded)
                 val sequence = session.catalogSequence
                 peer.event(0x4002, 88)
                 withTimeout(3000) { session.awaitCatalogChange(sequence, null) }
@@ -84,13 +87,13 @@ class PtpLoopbackTest {
 
     @Test(timeout = 20_000) fun nikonWmuReleasesListOnBusyAndSendsOnlyFhdRequestsForTheCopy() = runBlocking {
         Camera(sony = false, wmu = true).use { peer ->
-            PtpLink(null, "127.0.0.1", peer.port, expectedMake = CameraMake.NIKON, mode = CameraMode.AP).use { session ->
+            nikonPtpLink(null, "127.0.0.1", peer.port, CameraMode.AP).use { session ->
                 session.connect(UUID.randomUUID())
-                assertTrue(session.nikonWmu)
-                val busy = assertThrows(PtpResponseException::class.java) { session.nikonMarkedHandles() }
+                assertTrue(session.nikon.wmu)
+                val busy = assertThrows(PtpResponseException::class.java) { session.nikon.markedHandles() }
                 assertEquals(0x2019, busy.response)
                 assertEquals(listOf(3, 0), peer.locks.toList())
-                assertArrayEquals(longArrayOf(93), session.nikonMarkedHandles())
+                assertArrayEquals(longArrayOf(93), session.nikon.markedHandles())
                 assertEquals(listOf(3, 0, 3, 0), peer.locks.toList())
                 val bytes = session.portableImage(93, null, false) {}
                 assertArrayEquals(byteArrayOf(1, 2, 3), bytes)
@@ -106,7 +109,7 @@ class PtpLoopbackTest {
         Camera(sony = true, dropFirstEnableResult = true).use { peer ->
             link(peer, CameraMake.SONY).use { session ->
                 session.connect(UUID.randomUUID())
-                val selection = session.sonySelection()
+                val selection = session.sony.selectionSession()
                 try {
                     selection.enable(selection.current)
                     error("Missing result must not be accepted")

@@ -2,8 +2,8 @@ package org.prooftray.app.camera
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.AppSettings
@@ -16,19 +16,13 @@ internal fun supportsNikonWmu(operations: Set<Int>): Boolean =
         (GET_LSS_IMAGE in operations || GET_PARTIAL_SPECIFIC_THUMB in operations || GET_FHD_PICTURE in operations)
 
 internal fun AppSettings.nikonWifiPolicy(station: Boolean, legacyForeground: Boolean = false): WifiImportPolicy? {
-    if (sonySelected || !automaticEnabled) return null
+    if (!automaticEnabled || (selectedCamera != null && selectedCamera?.make != CameraMake.NIKON)) return null
     if (autoKind == AutoDownloadKind.CAMERA_JPEG) {
         if (!station) return if (legacyForeground) WifiImportPolicy(DownloadVariant.CAMERA_JPEG, setOf(MediaFormat.JPEG)) else null
         return WifiImportPolicy(DownloadVariant.CAMERA_JPEG, setOf(MediaFormat.JPEG, MediaFormat.HEIF))
     }
     if (!station && !nikonHotspotImport) return null
-    val formats = when (autoKind) {
-        AutoDownloadKind.RAW -> setOf(MediaFormat.RAW)
-        AutoDownloadKind.JPEG -> setOf(MediaFormat.JPEG)
-        AutoDownloadKind.BOTH -> setOf(MediaFormat.JPEG, MediaFormat.RAW)
-        else -> return null
-    }
-    return WifiImportPolicy(DownloadVariant.ORIGINAL, formats)
+    return originalWifiPolicy()
 }
 
 internal class NikonWifiAutomation(
@@ -44,7 +38,7 @@ internal class NikonWifiAutomation(
             }
         }
         checkActive()
-        val handles = session.link.nikonMarkedHandles()
+        val handles = session.link.nikon.markedHandles()
         val policy = WifiImportPolicy(DownloadVariant.CAMERA_JPEG, setOf(MediaFormat.JPEG))
         val history = repository.importedKeys()
         var count = 0
@@ -62,11 +56,9 @@ internal class NikonWifiAutomation(
     }
 
     suspend fun run(session: CameraBrowseSession) {
-        val station = session.link.nikonStation
+        val station = session.link.nikon.station
         combine(settings.state, host.visible) { options, foreground ->
-            val policy = if (session.link.make == CameraMake.NIKON) {
-                options.nikonWifiPolicy(station, foreground && session.link.nikonWmu)
-            } else options.nikonWifiPolicy(station = true)?.takeIf { it.variant == DownloadVariant.ORIGINAL }
+            val policy = options.nikonWifiPolicy(station, foreground && session.link.nikon.wmu)
             options.automaticEnabled to policy
         }.distinctUntilChanged().collectLatest { (enabled, policy) ->
             if (policy == null) {

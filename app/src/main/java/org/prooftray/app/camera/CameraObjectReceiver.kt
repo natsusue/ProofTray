@@ -7,12 +7,25 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.data.PhotoRepository
+import org.prooftray.app.domain.AppSettings
+import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.NewObjectTracker
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.jpegRepresentationKey
 import org.prooftray.app.domain.representationKey
+
+internal fun AppSettings.originalWifiPolicy(): WifiImportPolicy? {
+    if (!automaticEnabled) return null
+    val formats = when (autoKind) {
+        AutoDownloadKind.RAW -> setOf(MediaFormat.RAW)
+        AutoDownloadKind.JPEG -> setOf(MediaFormat.JPEG)
+        AutoDownloadKind.BOTH -> setOf(MediaFormat.JPEG, MediaFormat.RAW)
+        else -> return null
+    }
+    return WifiImportPolicy(DownloadVariant.ORIGINAL, formats)
+}
 
 internal data class WifiImportPolicy(val variant: DownloadVariant, val formats: Set<MediaFormat>) {
     fun key(asset: PhotoAsset): String? =
@@ -54,14 +67,14 @@ internal class CameraObjectReceiver(
         while (link.connected) {
             currentCoroutineContext().ensureActive()
             var fallback = false
-            if (!link.catalogDegraded) degraded.reset()
+            if (!link.protocol.catalogDegraded) degraded.reset()
             if (!initial && (retryFile != null || !tracker.hasPending) && observed == link.catalogSequence) {
                 val timeout = when {
                     retryFile != null -> retryFile
-                    link.catalogDegraded -> degraded.next()
+                    link.protocol.catalogDegraded -> degraded.next()
                     else -> genericPoll
                 }
-                if (timeout == null && link.catalogDegraded) {
+                if (timeout == null && link.protocol.catalogDegraded) {
                     val caller = currentCoroutineContext()
                     fun idle(camera: CameraState) = !camera.busy && !camera.paused && camera.tasks.none {
                         it.channel == DownloadChannel.WIFI && it.status == DownloadStatus.RUNNING
@@ -69,11 +82,11 @@ internal class CameraObjectReceiver(
                     host.camera.first { it.generation != session.generation || !it.connected || it.connecting || idle(it) }
                     if (host.wifiSession()?.link !== link) return
                     report(true, "正在恢复机身事件通道")
-                    if (link.restoreNikonEvents { caller.isActive && idle(host.camera.value) && host.wifiSession()?.link === link }) {
+                    if (link.protocol.restoreEvents { caller.isActive && idle(host.camera.value) && host.wifiSession()?.link === link }) {
                         degraded.reset()
                         continue
                     }
-                    if (link.catalogDegraded) report(false, "机身事件通道不可用，可继续手动导入，请刷新目录或重新连接")
+                    if (link.protocol.catalogDegraded) report(false, "机身事件通道不可用，可继续手动导入，请刷新目录或重新连接")
                 }
                 link.awaitCatalogChange(observed, timeout)
                 fallback = retryFile == null && observed == link.catalogSequence
@@ -93,7 +106,7 @@ internal class CameraObjectReceiver(
                     while (link.connected) {
                         val sequence = link.catalogSequence
                         val card = link.catalogRevision
-                        val snapshot = try { link.transferGate.browse { host.handles(session, null) } }
+                        val snapshot = try { link.protocol.browse { host.handles(session) } }
                         catch (error: Exception) {
                             if (!retryableCatalogError(error)) throw error
                             val delayMillis = busy.next()
@@ -135,7 +148,7 @@ internal class CameraObjectReceiver(
             }
             for (handle in tracker.nextBatch(minOf(10, capacity))) {
                 if (revision != link.catalogRevision || host.camera.value.paused) break
-                val photo = try { link.transferGate.browse { host.photo(session, handle) } }
+                val photo = try { link.protocol.browse { host.photo(session, handle) } }
                 catch (error: PtpResponseException) {
                     if (error.response !in setOf(0x2019, 0x2013, 0x2009)) throw error
                     awaitFile(handle)

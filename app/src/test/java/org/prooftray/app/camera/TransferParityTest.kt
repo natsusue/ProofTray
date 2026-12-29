@@ -31,6 +31,34 @@ class TransferParityTest {
     private val large = DownloadVariant.CAMERA_JPEG_8MP
     private val small = DownloadVariant.CAMERA_JPEG
 
+    @Test fun aRedactedWifiCallbackCannotReplaceTheCamerasBssidOrProveTheOldRouteReturned() {
+        val hotspot = WifiRouteId("Camera", "12:34:56:78:9A:BC")
+        val hidden = WifiRouteId.observed("\"Camera\"", "02:00:00:00:00:00")
+        val same = WifiRouteId.observed("Camera", "12:34:56:78:9a:bc")
+        val other = WifiRouteId.observed("Camera", "12:34:56:78:9a:bd")
+        val original = hotspot.confirmedBy(hidden)
+        assertNull(WifiRouteId.observed("<unknown ssid>", null))
+        assertTrue(WifiRouteId("Camera", null).matches(hidden))
+        assertTrue(original.matches(same))
+        assertFalse(original.matches(hidden))
+        assertFalse(original.matches(other))
+        assertThrows(CameraNetworkLost::class.java) { original.confirmedBy(other) }
+        assertThrows(CameraNetworkLost::class.java) { original.confirmedBy(WifiRouteId("Other", null)) }
+    }
+
+    @Test fun recoveryRechecksUserIntentWhileWaitingForTheOriginalNetwork() {
+        val owner = WifiRecoveryOwner("camera", body.id, 1000, false, false)
+        val options = AppSettings().withCamera(body).copy(keepSonyWifi = true)
+        val waiting = CameraState(connecting = true, recovering = true, connectionMake = CameraMake.SONY, tasks = listOf(task))
+        assertTrue(owner.canContinue(waiting, options, false))
+        assertFalse(owner.canContinue(waiting.copy(tasks = emptyList()), options, false))
+        assertFalse(owner.canContinue(waiting.copy(paused = true), options, true))
+        assertFalse(owner.canContinue(waiting.copy(manuallyDisconnected = true), options, true))
+        assertFalse(owner.canContinue(waiting, options.copy(selectedCameraId = "second"), true))
+        assertFalse(owner.copy(registration = true).canContinue(waiting, options, true))
+        assertFalse(owner.canContinue(waiting.copy(recovering = false), options, true))
+    }
+
     @Test fun wifiRecoveryRejectsAnonymousSwitchedPausedAndDisconnectedSessions() {
         val active = CameraState(connected = true, make = CameraMake.SONY, sourceId = "camera", activeCameraId = body.id, wifiMode = CameraMode.AP)
         val owner = WifiRecoveryOwner("camera", body.id, 1000, false, false)

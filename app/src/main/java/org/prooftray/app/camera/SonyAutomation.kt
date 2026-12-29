@@ -15,7 +15,7 @@ import org.prooftray.app.data.PhotoRepository
 
 /** The push subscription stays alive when the user starts or changes a difference import. */
 internal class SonyAutomation(
-    private val host: AutomaticTransferHost, private val settings: AppSettingsRepository, private val repository: PhotoRepository,
+    private val host: SonyTransferHost, private val settings: AppSettingsRepository, private val repository: PhotoRepository,
     private val report: (Boolean, String) -> Unit
 ) {
     private val selection = SonySelectionReceiver(host, repository, ::pushStatus)
@@ -67,7 +67,7 @@ internal class SonyAutomation(
                 return@collectLatest
             }
             val owner = host.camera.value.activeCameraId ?: session.sourceId
-            val changes = session.link.sonyChanges { media -> settings.sonyCompletedThrough(owner, media) }
+            val changes = session.link.sony.changes { media -> settings.sonyCompletedThrough(owner, media) }
             if (changes == null) legacy.run(session, policy)
             else monitorSession(host, session, ::differenceStatus) { differences(session, owner, changes, policy) }
         }
@@ -89,10 +89,10 @@ internal class SonyAutomation(
             val revision = link.catalogRevision
             differenceStatus(true, "正在检查机身待补传的照片")
             val files = try {
-                link.transferGate.browse {
+                link.protocol.browse {
                     if (refreshProperties) {
                         refreshProperties = false
-                        link.recheckSonyCatalog()
+                        link.sony.recheckCatalog()
                     }
                     host.handles(session, changes)
                 }

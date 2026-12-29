@@ -7,6 +7,7 @@ import android.util.Log
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -36,25 +37,30 @@ import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.SavedCamera
 
 /** Bluetooth checks pending images once on connection, then waits for camera notifications instead of polling. */
 internal class NikonBluetoothAutomation(
-    private val context: Context, scope: CoroutineScope, private val settings: AppSettingsRepository, private val host: AutomaticTransferHost
+    private val context: Context, scope: CoroutineScope, private val settings: AppSettingsRepository,
+    private val host: NikonTransferHost, reports: NikonReports
 ) {
     private data class Policy(
         val enabled: Boolean, val kind: AutoDownloadKind,
         val control: String, val transfer: String, val role: BluetoothRole
     )
-    private val mutableState = MutableStateFlow(AutoDownloadState())
+    private val mutableState = reports.automatic
     val state = mutableState.asStateFlow()
-    private data class ActiveTransfer(val connection: BluetoothLssLink, val manual: Boolean)
+    private class ActiveTransfer(val connection: BluetoothLssLink, val manual: Boolean) {
+        val migrated = CompletableDeferred<Unit>()
+        var offer: NikonWifiHandoff? = null
+    }
     private val bluetooth = AtomicReference<ActiveTransfer?>(null)
     private val bluetoothTransfers = Mutex()
     private val retryVersion = AtomicInteger()
     private val transferIntent = AtomicInteger()
     private val transferRetry = BluetoothRetryBudget()
     private val manualRetryFinished = Channel<Unit>(Channel.CONFLATED)
-    private val standbyAllowed = MutableStateFlow(true)
+    private val standbyAllowed = reports.standbyAllowed
     val standbyEnabled = standbyAllowed.asStateFlow()
     private val standbyRestart = MutableStateFlow(0)
     private var backgroundState = AutoDownloadState()
@@ -71,7 +77,7 @@ internal class NikonBluetoothAutomation(
     init {
         scope.launch {
             val policy = settings.state.map {
-                Policy(!it.sonySelected && it.autoDownload && it.autoKind == AutoDownloadKind.CAMERA_JPEG, it.autoKind,
+                Policy(it.selectedCamera?.make == CameraMake.NIKON && it.autoDownload && it.autoKind == AutoDownloadKind.CAMERA_JPEG, it.autoKind,
                     it.controlAddress, it.transferAddress, it.bluetoothRole)
             }.distinctUntilChanged()
             val connection = host.camera.map {
@@ -125,7 +131,8 @@ internal class NikonBluetoothAutomation(
             !host.ble.state.value.dataReady && !host.ble.state.value.pairingInProgress) standbyRestart.value++
     }
 
-    fun canReconnectAutomatically(): Boolean = !settings.state.value.sonySelected && standbyAllowed.value && host.ble.state.value.adapterEnabled &&
+    fun canReconnectAutomatically(): Boolean = settings.state.value.selectedCamera?.make == CameraMake.NIKON && standbyAllowed.value &&
+        host.ble.state.value.adapterEnabled &&
         !host.ble.state.value.pairingInProgress && !state.value.checking && !transferRetry.state().exhausted &&
         !host.ble.state.value.scanning && !host.ble.state.value.wifiRequested && !host.camera.value.connected &&
         !host.camera.value.connecting && !host.camera.value.manuallyDisconnected &&
@@ -184,6 +191,17 @@ internal class NikonBluetoothAutomation(
         val saved = settings.state.value
         val policy = Policy(true, AutoDownloadKind.CAMERA_JPEG, saved.controlAddress, saved.transferAddress, saved.bluetoothRole)
         return checkNotNull(transferBluetoothBatch(policy, manual = true, expectedSource = expectedSource, progress = ::manualProgress))
+    }
+
+    /** The import coroutine offers its RFCOMM socket only between completed batches. */
+    fun takeWifiHandoff(camera: SavedCamera): NikonWifiHandoff? {
+        val active = bluetooth.get() ?: return null
+        return synchronized(active) {
+            val offer = active.offer ?: return null
+            if (!offer.matches(camera) || !active.connection.canMigrate || !bluetooth.compareAndSet(active, null)) return null
+            active.migrated.complete(Unit)
+            offer
+        }
     }
 
     fun cancelActiveBluetooth() {
@@ -266,8 +284,9 @@ internal class NikonBluetoothAutomation(
 
     /** Receive a new batch immediately. On expiry check the current owner and work, including a location fix in flight. */
     private suspend fun waitForClassicTransfer(
-        connection: BluetoothLssLink, notifications: ReceiveChannel<Unit>
+        active: ActiveTransfer, notifications: ReceiveChannel<Unit>
     ): Boolean = coroutineScope {
+        val connection = active.connection
         fun leave(camera: CameraState, auto: AutoDownloadState, control: BleState) =
             camera.paused || camera.manuallyDisconnected || auto.checking || !control.adapterEnabled ||
                 wifiHasPriority(control.wifiRequested, camera.connecting, camera.connected)
@@ -280,6 +299,7 @@ internal class NikonBluetoothAutomation(
                     withTimeoutOrNull(NikonIdleAlarm.IDLE_MILLIS) {
                         select {
                             stopping.onAwait { IdleResult.LEAVE }
+                            active.migrated.onAwait { IdleResult.LEAVE }
                             connection.transferSignals.onReceiveCatching {
                                 if (it.getOrNull() == true) IdleResult.TRANSFER else IdleResult.LEAVE
                             }
@@ -321,6 +341,7 @@ internal class NikonBluetoothAutomation(
         wake.acquire(10 * 60 * 1000L)
         val role = host.ble.transferRole(policy.role)
         val canHold = !manual && policy.enabled && host.ble.supportsClassicCooperation()
+        val cameraId = settings.state.value.selectedCameraId
         val connection = BluetoothLssLink(context, policy.transfer, role)
         val active = ActiveTransfer(connection, manual)
         bluetooth.set(active)
@@ -373,10 +394,18 @@ internal class NikonBluetoothAutomation(
                 }
                 if (!canHold || notifications == null || connection.transferStopped || !connection.live) break
                 connection.awaitNextBatch()
-                setTransferring(false)
-                if (wake.isHeld) wake.release()
-                report(true, "$result · 等待下一批，空闲两分钟后释放蓝牙数据连接")
-                if (!waitForClassicTransfer(connection, notifications)) break
+                synchronized(active) {
+                    if (cameraId != null && batch.complete && connection.canMigrate && bluetooth.get() === active) {
+                        active.offer = NikonWifiHandoff(connection, cameraId, policy.control, policy.transfer, dataSerial ?: controlSerial)
+                    }
+                }
+                val again = try {
+                    setTransferring(false)
+                    if (wake.isHeld) wake.release()
+                    report(true, "$result · 等待下一批，空闲两分钟后释放蓝牙数据连接")
+                    waitForClassicTransfer(active, notifications)
+                } finally { synchronized(active) { active.offer = null } }
+                if (active.migrated.isCompleted || !again) break
             }
             report(settings.state.value.autoDownload, result)
             result
@@ -392,8 +421,10 @@ internal class NikonBluetoothAutomation(
             throw error
         } finally {
             lastImportedId?.let { host.announceImports(downloaded, it, automatic = false) }
-            if (bluetooth.get() === active && currentCoroutineContext().isActive) connection.finishSession()
-            connection.close()
+            if (!active.migrated.isCompleted) {
+                if (bluetooth.get() === active && currentCoroutineContext().isActive) connection.finishSession()
+                connection.close()
+            }
             try {
                 if (handedOff && currentCoroutineContext().isActive && bluetooth.get() === active && !host.ble.state.value.wifiRequested) {
                     progress("蓝牙数据通道已关闭，正在恢复 BLE 待机")
@@ -402,7 +433,7 @@ internal class NikonBluetoothAutomation(
                     Log.i("ProofTray.Bluetooth", "BLE standby restored after data transfer")
                 }
                 // Closing RFCOMM ended the handed-off session. Releasing on the restored GATT link would disconnect standby again.
-                if (!handedOff && host.wifiSession() == null) runCatching { host.ble.releaseBluetoothTransfer() }
+                if (!active.migrated.isCompleted && !handedOff && host.wifiSession() == null) runCatching { host.ble.releaseBluetoothTransfer() }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { Log.w("ProofTray.Bluetooth", "BLE standby recovery failed", error) }
             finally {
@@ -422,7 +453,7 @@ internal class NikonBluetoothAutomation(
         fun checkOwner() {
             val wifi = host.camera.value
             val latest = settings.state.value
-            if (wifi.manuallyDisconnected || latest.selectedCameraId != target.id || latest.sonySelected ||
+            if (wifi.manuallyDisconnected || latest.selectedCameraId != target.id || latest.selectedCamera?.make != CameraMake.NIKON ||
                 latest.controlAddress != policy.control || latest.transferAddress != policy.transfer ||
                 wifiHasPriority(host.ble.state.value.wifiRequested, wifi.connecting, wifi.connected)) {
                 throw CancellationException("当前操作已结束蓝牙待机恢复")

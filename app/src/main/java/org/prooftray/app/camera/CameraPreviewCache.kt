@@ -93,7 +93,7 @@ internal class CameraPreviewCache(
                 caller.ensureActive()
                 check(session()?.generation == connection.generation) { "相机预览所属会话已失效" }
             }
-            val preview = if (connection.link.make == CameraMake.NIKON) read() else connection.link.transferGate.browse {
+            val preview = if (connection.link.make == CameraMake.NIKON) read() else connection.link.protocol.browse {
                 operations.withLock { caller.ensureActive(); read() }
             }
             currentCoroutineContext().ensureActive()
@@ -116,7 +116,7 @@ internal class CameraPreviewCache(
         val previewTag = exif?.orientationTag()
         if (connection.link.make == CameraMake.NIKON && asset.sourceOrientation == null && (previewTag ?: 0) !in 2..4) {
             val header = operations.withLock {
-                if (session()?.generation == connection.generation) connection.link.nikonPhotoHeader(photo) else null
+                if (session()?.generation == connection.generation) connection.link.protocol.photoHeader(photo) else null
             }
             if (header != null) {
                 val originalExif = readImageExif(header)

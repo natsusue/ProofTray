@@ -49,12 +49,13 @@ internal fun decodeDevice(data: JSONObject) = with(data) {
 internal fun encodeEndpoint(endpoint: CameraEndpoint) = JSONObject().apply {
     put("name", endpoint.name); put("host", endpoint.host); put("port", endpoint.port); put("make", endpoint.make.name)
     put("registration", endpoint.registration); put("guid", endpoint.guid); put("sonyId", endpoint.sonyId?.toString())
-    put("description", endpoint.description?.toString())
+    put("description", endpoint.description?.toString()); put("wifiPairing", endpoint.sonyWifiPairing)
 }
 
 internal fun decodeEndpoint(data: JSONObject) = with(data) {
     CameraEndpoint(getString("name"), getString("host"), getInt("port"), CameraMake.valueOf(getString("make")),
-        getBoolean("registration"), optional("guid"), optional("sonyId")?.let(UUID::fromString), optional("description")?.let(::URI))
+        getBoolean("registration"), optional("guid"), optional("sonyId")?.let(UUID::fromString), optional("description")?.let(::URI),
+        sonyWifiPairing = optBoolean("wifiPairing"))
 }
 
 internal fun encodeBle(value: BleState) = JSONObject().apply {

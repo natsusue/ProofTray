@@ -1,11 +1,10 @@
 package org.prooftray.app.camera
 
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
 
-internal class SonyInitiatorRejected : IOException("相机未接受这台手机的 Wi-Fi 登记，请在机身开启智能手机连接后重新配对")
+internal class SonyInitiatorRejected : PtpInitFailure("相机未接受这台手机的 Wi-Fi 登记，请在机身开启智能手机连接后重新配对")
 
 internal fun sonyResponderId(ack: ByteArray, initiator: UUID): UUID? {
     if (ack.size < 20) return null

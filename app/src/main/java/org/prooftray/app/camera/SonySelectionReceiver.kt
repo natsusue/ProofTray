@@ -11,12 +11,12 @@ import org.prooftray.app.domain.jpegRepresentationKey
 
 /** One listener per live Sony session. A failed batch never consumes the next notification. */
 internal class SonySelectionReceiver(
-    private val host: AutomaticTransferHost, private val repository: PhotoRepository, private val report: (Boolean, String) -> Unit
+    private val host: SonyTransferHost, private val repository: PhotoRepository, private val report: (Boolean, String) -> Unit
 ) {
     suspend fun listen(session: CameraBrowseSession, once: Boolean = false) {
-        val selection = session.link.sonySelection()
+        val selection = session.link.sony.selectionSession()
         if (once || (host.camera.value.sonyTransferReady && selection.current.state == SonySelectionState.WAITING)) {
-            session.link.sonyTransferNotified()
+            session.link.sony.transferNotified()
         }
         if (once) return receive(session, selection, selection.current)
 
@@ -44,12 +44,12 @@ internal class SonySelectionReceiver(
         val stamp = signal.version.toLong()
         var complete = false
         try {
-            val handles = link.beginVirtualSelection(signal)
+            val handles = link.sony.beginVirtualSelection(signal)
             val history = repository.importedKeys().toMutableSet()
             for ((index, handle) in handles.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 if (!link.connected || signal != selection.current) return
-                val (info, reduced) = link.virtualSelectionInfo(handle, stamp)
+                val (info, reduced) = link.sony.virtualSelectionInfo(handle, stamp)
                 val remote = cameraPhoto(info, handle, session) { null } ?: continue
                 val photo = remote.copy(asset = remote.asset.copy(inImportList = false), sonySelection = stamp)
                 val variant = if (reduced) DownloadVariant.CAMERA_JPEG else DownloadVariant.ORIGINAL
@@ -64,7 +64,7 @@ internal class SonySelectionReceiver(
             complete = true
             report(true, "本批机身选片接收完成")
         } finally {
-            if (link.connected) link.endVirtualSelection(cancelled = !complete)
+            if (link.connected) link.sony.endVirtualSelection(cancelled = !complete)
         }
     }
 
@@ -72,7 +72,7 @@ internal class SonySelectionReceiver(
         report(true, "等待手机选片收尾，再接收机身选片")
         combine(host.visible, selection.events) { visible, event -> visible || event != signal }.first { it }
         if (selection.current != signal) return
-        session.link.transferGate.push {
+        session.link.sony.transferGate.push {
             currentCoroutineContext().ensureActive()
             if (selection.current != signal || host.wifiSession()?.link !== session.link) return@push
             host.selectionBatch(session.generation, signal.version)
@@ -81,7 +81,7 @@ internal class SonySelectionReceiver(
                     (visible && !camera.paused) || !camera.connected || camera.generation != session.generation || event != signal
                 }.first { it }
                 if (selection.current != signal || host.wifiSession()?.link !== session.link) return@push
-                if (session.link.virtualSelection) {
+                if (session.link.sony.virtualSelection) {
                     receiveVirtual(session, selection, signal)
                     return@push
                 }

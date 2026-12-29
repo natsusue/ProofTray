@@ -29,7 +29,12 @@ data class CameraConnection(
     val bssid: String? = null
 ) {
     val sonyCamera: Boolean get() = make == CameraMake.SONY
-    fun needsSonyControl(sonySelected: Boolean) = sonySelected && make != CameraMake.NIKON && sonyAccess == null
+    fun station(endpoints: List<CameraEndpoint>): CameraEndpoint? = if (mode == CameraMode.STA) endpoints.singleOrNull {
+        (make == CameraMake.OTHER || it.make == make) && it.host == host.trim() && it.port == port
+    } else null
+
+    fun needsSonyControl(sonySelected: Boolean, station: CameraEndpoint? = null) =
+        sonySelected && make != CameraMake.NIKON && station?.make != CameraMake.NIKON && sonyAccess == null && station?.sonyWifiPairing != true
     override fun toString(): String = "CameraConnection(mode=$mode, port=$port, security=$security)"
 }
 data class CameraState(

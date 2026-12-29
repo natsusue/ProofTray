@@ -157,7 +157,8 @@ class MainActivity : ComponentActivity() {
                     onShowNotice = { model.showNotice(it) }, onConsumeNotice = model::consumeNotice, onUndoEdit = model::undoPhotoEdit,
                     onDismissError = model::dismissError,
                     onConnectCamera = { config ->
-                        access.withPermissions(config.needsSonyControl(state.settings.sonySelected), wifi = true) {
+                        val station = config.station(state.cameraEndpoints)
+                        access.withPermissions(config.needsSonyControl(state.settings.sonySelected, station), wifi = true) {
                             access.withPhoneWifi { model.camera.connect(config) }
                         }
                     },

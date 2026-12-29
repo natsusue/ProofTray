@@ -77,7 +77,7 @@ internal class CameraDownloadQueue(
                                 }
                                 work = if (first.pull) nextInBatch(first) else null
                             }
-                        } finally { if (first.pull) first.session.link.transferGate.endPull(first.task.batchId) }
+                        } finally { if (first.pull) first.session.link.sony.transferGate.endPull(first.task.batchId) }
                     }
                 } catch (stop: CancellationException) {
                     throw stop
@@ -142,20 +142,22 @@ internal class CameraDownloadQueue(
         if (!camera.connected || camera.connecting || camera.paused || (owner != null && owner.session.link !== session.link)) {
             return@withTasks null
         }
-        val gate = session.link.transferGate
-        if (owner == null && !gate.selecting && session.link.virtualSelection &&
-            session.link.sonySignals.value.state == SonySelectionState.START) return@withTasks null
+        val sony = session.link.protocol as? SonyPtpSession
+        val gate = sony?.transferGate
+        if (owner == null && sony != null && !sony.transferGate.selecting && sony.virtualSelection &&
+            sony.signals.value.state == SonySelectionState.START) return@withTasks null
         val task = tasks.firstOrNull {
             val previous = attempted[it.id]?.takeIf { attempt -> attempt.generation == session.generation }
             (owner == null || it.batchId == owner.task.batchId) &&
                 it.channel == DownloadChannel.WIFI && it.photo.cameraIdentity == session.sourceId && it.id !in cancelled &&
-                !it.cancelRequested && !it.protectedOutput && !it.confirmResume && it.preparedBytes == 0L && gate.accepts(it) &&
+                !it.cancelRequested && !it.protectedOutput && !it.confirmResume && it.preparedBytes == 0L &&
+                (gate?.accepts(it) ?: (it.photo.sonySelection == null)) &&
                 previous?.delayed != true &&
                 (it.status == DownloadStatus.QUEUED || (it.status == DownloadStatus.WAITING && it.resumeOnConnect &&
                     it.photo.sonySelection == null && previous == null))
         } ?: return@withTasks null
-        val pull = task.photo.sonySelection == null && session.link.make == CameraMake.SONY
-        if (pull && owner == null && !gate.tryPull(task.batchId)) return@withTasks null
+        val pull = task.photo.sonySelection == null && gate != null
+        if (pull && owner == null && gate?.tryPull(task.batchId) != true) return@withTasks null
         try {
             val recovery = task.status == DownloadStatus.WAITING || task.syncedBytes != 0L ||
                 (task.photo.sonySelection == null && source.photo(task.photo.asset.id) == null)
@@ -165,7 +167,7 @@ internal class CameraDownloadQueue(
             if (attempted[task.id]?.generation != session.generation) attempted[task.id] = WifiAttempt(session.generation)
             Work(active, session, pull, recovery)
         } catch (error: Throwable) {
-            if (pull && owner == null) gate.endPull(task.batchId)
+            if (pull && owner == null) gate?.endPull(task.batchId)
             throw error
         }
     }
@@ -246,7 +248,7 @@ internal class CameraDownloadQueue(
         fun matches(task: CameraDownload) = task.photo.asset.id == photo.asset.id && task.variant == variant &&
             task.photo.sonySelection == photo.sonySelection
         try {
-            return session.link.transferGate.offer(photo, variant) {
+            return session.link.sony.transferGate.offer(photo, variant) {
                 enqueue(listOf(photo), variant, session)
                 val camera = combine(state, selection.events) { value, event -> value to event }.first { (value, event) ->
                     event != signal || !value.connected || value.generation != session.generation || value.tasks.none {
@@ -461,7 +463,7 @@ internal class CameraDownloadQueue(
         val writer = reserve(task.copy(portableFormat = format, variant = variant), bytes.size.toLong())
         val size = portableSaver.write(writer, bytes, { task.id in cancelled }) {
             requests.withLock {
-                if (link != null && link.make == CameraMake.NIKON && source.isLive(link)) link.nikonPhotoHeader(task.photo)
+                if (link != null && link.make == CameraMake.NIKON && source.isLive(link)) link.protocol.photoHeader(task.photo)
                 else null
             }?.sourceGeometry(task.photo.asset.format)
         }
@@ -549,7 +551,7 @@ internal class CameraDownloadQueue(
             fun released(camera: CameraState) = !camera.paused || !camera.connected || id in cancelled || !source.isLive(link)
             if (photo.sonySelection == null) state.first(::released)
             else {
-                val selection = link.sonySelection()
+                val selection = link.sony.selectionSession()
                 val signal = selection.current
                 selection.checkSelected(photo.handle, photo.sonySelection)
                 combine(state, selection.events) { camera, event -> released(camera) || event != signal }.first { it }
@@ -577,7 +579,7 @@ internal class CameraDownloadQueue(
                 message = reason, resumeOnConnect = recoverable && !selection && !current.protectedOutput)
             val checked = publication.reconcile(waiting)
             val next = if (retry != null && checked.status == DownloadStatus.WAITING && !checked.protectedOutput &&
-                checked.preparedBytes == 0L && (current.photo.sonySelection == null || retry.link.transferGate.accepts(current))) {
+                checked.preparedBytes == 0L && (current.photo.sonySelection == null || retry.link.sony.transferGate.accepts(current))) {
                 deferBusy(checked, retry)
             } else checked
             replaceTask(tasks, next)

@@ -22,8 +22,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
@@ -34,17 +32,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 @SuppressLint("MissingPermission")
 internal class SonyControl(private val context: Context, private val deviceForAddress: (String) -> BluetoothDevice,
-    private val report: (Boolean, Boolean, Boolean) -> Unit) {
+    reports: SonyReports, private val report: (Boolean, Boolean, Boolean) -> Unit) {
     private var current: SonyBleSession? = null
     private var retiring: SonyBleSession? = null
     private var generation = 0
     private val connections = Mutex()
     private data class SeenCamera(val address: String, val supportsBackground: Boolean, val time: Long)
     @Volatile private var seen: SeenCamera? = null
-    val standbyAllowed = MutableStateFlow(true)
-    val canScan: Boolean get() = SonyBleStandby.canScan(context)
-    private val locationRevision = MutableStateFlow(0)
-    val locationChanges = locationRevision.asStateFlow()
+    val standbyAllowed = reports.standbyAllowed
+    val canScan: Boolean get() = canScanCameras(context)
+    private val locationRevision = reports.locationRevision
 
     suspend fun pair(target: BleCamera, restoreOnly: Boolean, progress: (String) -> Unit): String {
         val device = deviceForAddress(target.address)
@@ -172,6 +169,10 @@ internal class SonyControl(private val context: Context, private val deviceForAd
         retiring = previous
         report(false, false, false)
         return previous
+    }
+
+    suspend fun awaitIdle() {
+        connections.withLock { synchronized(this) { retiring }?.awaitRelease() }
     }
 
     fun close(allowed: () -> Boolean = { true }) {
@@ -472,11 +473,12 @@ internal class SonyBleSession(
         catch (error: SonyBluetoothFailure) { if (!live) throw error else null }
     }
 
-    suspend fun prepareLan(): UUID? = hotspotRequests.withLock {
-        if (!supportsFunction(SonyControlData.SMARTPHONE_CONTROL, 0xcca3)) return@withLock null
-        val command = control.find(0xcca3) ?: return@withLock null
-        val status = control.find(0xcc0e) ?: return@withLock null
-        val id = control.find(0xcca2) ?: return@withLock null
+    suspend fun prepareLan(): SonyLanResult = hotspotRequests.withLock {
+        val unsupported = SonyLanResult.Unsupported
+        if (!supportsFunction(SonyControlData.SMARTPHONE_CONTROL, 0xcca3)) return@withLock unsupported
+        val command = control.find(0xcca3) ?: return@withLock unsupported
+        val status = control.find(0xcc0e) ?: return@withLock unsupported
+        val id = control.find(0xcca2) ?: return@withLock unsupported
         val result = CompletableDeferred<Boolean>()
         lanConfirmation = result
         var subscribed = false
@@ -489,28 +491,32 @@ internal class SonyBleSession(
                 write(command, byteArrayOf(3, 0, 0, 1), 30_000)
                 result.await()
             }
-            if (accepted != true) return@withLock null
-        } catch (error: SonyBluetoothFailure) {
-            if (!live) throw error
-            return@withLock null
+            if (accepted == false) return@withLock SonyLanResult.Rejected
+            if (accepted == null) return@withLock SonyLanResult.Timeout
         } finally {
             lanConfirmation = null
             if (subscribed) stopObserving(status)
         }
-        val bytes = try { read(id, 30_000) }
-        catch (error: SonyBluetoothFailure) { if (!live) throw error else return@withLock null }
-        if (bytes.size != 16 || bytes.all { it == 0.toByte() }) return@withLock null
-        ByteBuffer.wrap(bytes).let { UUID(it.long, it.long) }
+        val bytes = read(id, 30_000)
+        if (bytes.size != 16 || bytes.all { it == 0.toByte() }) return@withLock SonyLanResult.InvalidIdentity
+        SonyLanResult.Accepted(ByteBuffer.wrap(bytes).let { UUID(it.long, it.long) })
     }
 
-    suspend fun connection(manual: CameraConnection? = null): CameraConnection {
+    private fun pairedDevice(): BluetoothDevice {
         val device = checkNotNull(bluetoothDevice)
         check(live && device.bondState == BluetoothDevice.BOND_BONDED) { "索尼蓝牙连接已结束，请重新连接" }
-        if (manual != null) return manual.copy(sonyAccess = access(device), make = CameraMake.SONY)
-        val config = hotspot()
+        return device
+    }
+
+    suspend fun connection(manual: CameraConnection): CameraConnection =
+        manual.copy(sonyAccess = access(pairedDevice()), make = CameraMake.SONY)
+
+    suspend fun cameraHotspot(): SonyHotspot {
+        val device = pairedDevice()
+        val hotspot = hotspot()
         val credentials = access(device)
         check(wifiManager?.is5GHzBandSupported != false || !needs5GHz) { "手机不支持机身当前的 5 GHz 热点，请在机身选择 2.4 GHz" }
-        return config.copy(sonyAccess = credentials)
+        return SonyHotspot(hotspot.connection.copy(sonyAccess = credentials), hotspot.startedHere)
     }
 
     private suspend fun access(device: BluetoothDevice): SonyAccess? =
@@ -521,7 +527,7 @@ internal class SonyBleSession(
         return SonyControlData.access(read(required(0xcc17), 30_000))
     }
 
-    private suspend fun hotspot(): CameraConnection = hotspotRequests.withLock {
+    private suspend fun hotspot(): SonyHotspot = hotspotRequests.withLock {
         if (!wifiObserved) observeCameraStatus(forHotspot = true)
         check(wifiObserved) { "未能订阅索尼机身状态（CC09），请重新连接蓝牙" }
         val watch = SonyHotspotStatus()
@@ -532,7 +538,7 @@ internal class SonyBleSession(
         }
         try {
             watch.guard {
-                startHotspot(watch)
+                val startedHere = startHotspot(watch)
                 watch.beginInfo()
                 withTimeoutOrNull(15_000) {
                     val ssid = wifiText(0xcc06)
@@ -544,7 +550,7 @@ internal class SonyBleSession(
                             null // Android could not start the optional read. A returned ATT error still ends the exchange.
                         }
                     }
-                    CameraConnection(ssid = ssid, password = passphrase, make = CameraMake.SONY, bssid = bssid)
+                    SonyHotspot(CameraConnection(ssid = ssid, password = passphrase, make = CameraMake.SONY, bssid = bssid), startedHere)
                 } ?: throw IOException("读取索尼热点参数超时（CC06/CC07/CC0C）")
             }
         } finally {
@@ -553,22 +559,9 @@ internal class SonyBleSession(
         }
     }
 
-    private suspend fun startHotspot(watch: SonyHotspotStatus) {
-        val ready = withTimeoutOrNull(30_000) {
-            var startSent = watch.beginStart()
-            if (startSent) write(required(0xcc08), byteArrayOf(1), 30_000)
-            watch.checkFailure()
-            while (watch.latest()?.ready != true) {
-                if (!startSent && watch.latest()?.terminated == true) {
-                    write(required(0xcc08), byteArrayOf(1), 30_000)
-                    startSent = true
-                } else watch.awaitChange()
-                watch.checkFailure()
-            }
-            true
-        }
-        check(ready == true) { "等待机身开启 Wi-Fi 超时，请检查机身连接状态" }
-    }
+    private suspend fun startHotspot(watch: SonyHotspotStatus): Boolean = withTimeoutOrNull(30_000) {
+        watch.startAndWait { write(required(0xcc08), byteArrayOf(1), 30_000) }
+    } ?: throw IOException("等待机身开启 Wi-Fi 超时，请检查机身连接状态")
 
     private suspend fun wifiText(id: Int): String {
         val characteristic = required(id)
@@ -627,4 +620,14 @@ internal class SonyBleSession(
             catch (failure: SonyBluetoothFailure) { Log.i("ProofTray.Bluetooth", failure.diagnostic) }
         }
     }
+}
+
+internal class SonyHotspot(val connection: CameraConnection, val startedHere: Boolean)
+
+internal sealed interface SonyLanResult {
+    class Accepted(val id: UUID) : SonyLanResult
+    data object Rejected : SonyLanResult
+    data object Timeout : SonyLanResult
+    data object InvalidIdentity : SonyLanResult
+    data object Unsupported : SonyLanResult
 }

@@ -1,5 +1,6 @@
 package org.prooftray.app.camera
 
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -7,7 +8,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NikonGattProfileTest {
@@ -81,6 +81,37 @@ class NikonGattProfileTest {
             runBlocking { prepareNikonWifi<Unit>(reset = { calls += "retry" }) { throw BleTransportException(62) } }
         }
         assertEquals(1, calls.count { it == "retry" })
+    }
+
+    @Test fun scanFailureAfterStartupStillReachesWifiRetryPolicy() = runBlocking {
+        val scan = CameraScan()
+        scan.started.complete(Unit)
+        scan.started.await()
+        scan.fail(CameraScanFailed(3))
+        var resets = 0
+        prepareNikonWifi(reset = { resets++ }) {
+            if (resets == 0) scan.checkResult()
+        }
+        assertEquals(1, resets)
+        assertThrows(CameraScanFailed::class.java) {
+            runBlocking { prepareNikonWifi<Unit>(reset = { resets++ }) { throw CameraScanFailed(4) } }
+        }
+        assertEquals(1, resets)
+    }
+
+    @Test fun anUnacknowledgedClassicMigrationCannotBeRetriedAsANewHotspotRequest() {
+        val calls = mutableListOf<String>()
+        val link = object : NikonWifiTransport {
+            override fun readWifiConfiguration() = CameraWifiSettings("test", "", CameraWifiSecurity.OPEN)
+            override fun migrateToWifi() { calls += "migrate"; throw IOException("no acknowledgement") }
+            override fun close() { calls += "closed" }
+        }
+        val handoff = NikonWifiHandoff(link, "selected", "control", "transfer", null)
+        assertThrows(IOException::class.java) { runBlocking { handoff.migrate { calls += "validated" } } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { handoff.migrate { } } }
+        handoff.close()
+        handoff.close()
+        assertEquals(listOf("validated", "migrate", "closed"), calls)
     }
 
     @Test fun optionalNotificationCanBeAbsentButAuthenticationDescriptorMustComplete() {

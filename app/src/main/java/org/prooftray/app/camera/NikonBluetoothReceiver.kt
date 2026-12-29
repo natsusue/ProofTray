@@ -9,7 +9,7 @@ internal class NikonTransferPaused : Exception("导入队列已暂停，请先�
 
 /** Owns marked-file processing for one identified RFCOMM session, independently of radio handoff and idle timing. */
 internal class NikonBluetoothReceiver(
-    private val host: AutomaticTransferHost, private val link: BluetoothLssLink, private val address: String, private val source: String,
+    private val host: NikonTransferHost, private val link: BluetoothLssLink, private val address: String, private val source: String,
     private val model: String, private val history: MutableSet<String>, private val retry: Boolean
 ) {
     data class Batch(val complete: Boolean, val empty: Boolean)

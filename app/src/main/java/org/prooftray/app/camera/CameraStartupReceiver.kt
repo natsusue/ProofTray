@@ -11,7 +11,7 @@ class CameraStartupReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         if (context.getSharedPreferences("camera-browser", Context.MODE_PRIVATE).getBoolean("disconnected", false)) return
-        if (!SonyBleStandby.canScan(context)) return
+        if (!canScanCameras(context)) return
         val options = AppSettingsRepository.get(context).state.value
         if (!options.sonyTransferNotifications || options.sonyAddress.isBlank()) return
         try { SonyStandbyService.start(context) }

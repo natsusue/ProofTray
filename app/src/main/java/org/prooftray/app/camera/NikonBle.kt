@@ -46,7 +46,7 @@ internal const val NIKON_DISCONNECT_MS = 10_000L
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
 internal class NikonBle(
-    private val context: Context, private val scope: CoroutineScope, private val identities: CameraIdentityStore, val scanner: CameraBleScanner
+    private val context: Context, private val scope: CoroutineScope, private val identities: CameraIdentityStore, val scanner: NikonBleScanner
 ) {
     private val adapter = context.getSystemService(BluetoothManager::class.java).adapter
     private val mutableState = scanner.state
@@ -73,7 +73,6 @@ internal class NikonBle(
             if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                 val enabled = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) == BluetoothAdapter.STATE_ON
                 if (!enabled) disconnect()
-                mutableState.update { it.copy(adapterEnabled = enabled).record(if (enabled) "手机蓝牙已开启，等待连接" else "手机蓝牙已关闭") }
             } else if (intent.action == BluetoothDevice.ACTION_ACL_DISCONNECTED) {
                 val device = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) ?: return
                 if (device.address == receivingFrom) interruptedImages.add(device.address)
@@ -288,6 +287,8 @@ internal class NikonBle(
         synchronized(this) { if (previousRelease === previous) previousRelease = null }
     }
 
+    suspend fun awaitRelease() = awaitPreviousRelease(synchronized(this) { previousRelease })
+
     suspend fun disconnectForHandoff(address: String) {
         val caller = currentCoroutineContext()
         val previous = synchronized(this) {
@@ -387,29 +388,51 @@ internal class NikonBle(
         timeRequests.trySend(Unit)
     }
 
-    suspend fun startCameraHotspot(beforeWake: (CameraWifiSettings) -> Unit): CameraWifiSettings {
-        val (connection, key) = synchronized(this) {
-            check(state.value.dataReady) { "请先完成相机蓝牙连接" }
-            activeSession() to (sessionKey?.clone() ?: error("蓝牙认证密钥不可用，请重新连接"))
+    private fun ownsWifi(connection: NikonGattSession): Boolean {
+        val control = state.value
+        return session === connection && connection.live && control.wifiRequested && control.dataReady
+    }
+
+    suspend fun prepareCameraHotspot(control: BleState): NikonGattSession {
+        val connection = synchronized(this) {
+            if (!state.value.wifiRequested) throw CancellationException("已停止切换热点")
+            if (!state.value.dataReady) throw BleTransportException("准备热点前蓝牙已断开")
+            check(control.connectedAddress == state.value.connectedAddress && control.classicAddress == state.value.classicAddress) {
+                "所选相机已更换，已停止切换热点"
+            }
+            session?.takeIf(::ownsWifi) ?: throw BleTransportException("蓝牙控制已断开")
         }
-        fun ready(): Boolean {
-            val control = state.value
-            return session === connection && connection.live && control.wifiRequested && control.dataReady
+        try { acknowledgeConnectionRequest(connection) { ownsWifi(connection) } }
+        catch (error: IllegalStateException) {
+            currentCoroutineContext().ensureActive()
+            if (!ownsWifi(connection)) throw BleTransportException("蓝牙控制已断开")
+            Log.i("ProofTray.Bluetooth", "Camera did not acknowledge the pending data request")
+        }
+        requireSystemBond(control.classicAddress)
+        if (connection.readable("2001")) {
+            val power = try { connection.read("2001") } catch (error: IllegalStateException) {
+                currentCoroutineContext().ensureActive()
+                throw BleTransportException("机身电源状态暂不可用，请唤醒机身后重试")
+            }
+            if (power.isEmpty()) throw BleTransportException("相机尚未就绪，请唤醒机身后重试")
+        }
+        if (!ownsWifi(connection)) throw BleTransportException("准备热点时蓝牙连接已断开")
+        return connection
+    }
+
+    suspend fun startCameraHotspot(connection: NikonGattSession, beforeWake: (CameraWifiSettings) -> Unit): CameraWifiSettings {
+        val key = synchronized(this) {
+            check(ownsWifi(connection)) { "读取热点配置前蓝牙连接已变化" }
+            sessionKey?.clone() ?: error("蓝牙认证密钥不可用，请重新连接")
         }
         try {
-            check(ready()) { "Wi-Fi 切换已取消" }
-            try { acknowledgeConnectionRequest(connection, ::ready) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: IllegalStateException) {
-                if (!ready()) throw error
-                Log.i("ProofTray.Bluetooth", "Camera did not acknowledge the pending data request")
-            }
-            if (connection.readable("2001")) check(connection.read("2001").isNotEmpty()) { "相机尚未就绪，请唤醒机身后重试" }
             val packet = connection.read("2004")
-            check(ready()) { "读取热点配置时蓝牙连接已变化" }
+            check(ownsWifi(connection)) { "读取热点配置时蓝牙连接已变化" }
             val settings = decodeCameraWifiSettings(packet) { NativePtp.decryptConnectionField(key, it) }
             beforeWake(settings)
-            check(connection.write("2005", byteArrayOf(1), endsControlLink = true, allowed = ::ready)) { "开启热点前蓝牙会话已更换，请重新切换 Wi-Fi" }
+            check(connection.write("2005", byteArrayOf(1), endsControlLink = true) { ownsWifi(connection) }) {
+                "开启热点前蓝牙会话已更换，请重新切换 Wi-Fi"
+            }
             Log.i("ProofTray.Bluetooth", "Wi-Fi wake request accepted by GATT")
             mutableState.update { it.record("机身已接收开启热点请求，正在交给 Android 连接") }
             return settings
@@ -500,7 +523,7 @@ internal class NikonBle(
     }
 
     fun clearDeviceState() {
-        mutableState.update { BleState(adapterEnabled = it.adapterEnabled) }
+        mutableState.update { BleState(cameras = it.cameras, scanning = it.scanning, adapterEnabled = it.adapterEnabled, scanError = it.scanError) }
     }
 
     fun close() = disconnect()

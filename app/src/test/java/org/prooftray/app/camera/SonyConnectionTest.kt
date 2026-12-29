@@ -12,6 +12,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -66,6 +67,24 @@ class SonyConnectionTest {
         assertEquals(1, prompts)
         assertEquals(sonyWifiKey(id), sonyWifiKey(UUID.fromString("12345678-0000-0000-0000-000000000123")))
         assertEquals(id, sonyResponderId(ByteArray(4) + ptpClientGuid(id, CameraMake.SONY), UUID(1, 1)))
+    }
+
+    @Test fun reuseDoesNotConfuseAnAmbiguousSsidOrDifferentNetworkAndBody() {
+        val target = WifiRouteId("Camera", "12:34:56:78:9a:bc")
+        val other = WifiRouteId("Camera", "12:34:56:78:9a:bd")
+        val hidden = WifiRouteId("Camera", null)
+        assertEquals("a", selectSonyWifi(target, listOf("a" to target, "b" to hidden), null))
+        assertEquals("a", selectSonyWifi(target, listOf("a" to hidden), null))
+        assertNull(selectSonyWifi(target, listOf("a" to hidden, "b" to hidden), null))
+        assertNull(selectSonyWifi(target, listOf("a" to hidden, "b" to other), null))
+        assertNull(selectSonyWifi(target, listOf("a" to other), null))
+        val request = CameraConnection(ssid = "Camera", make = CameraMake.SONY, bssid = "12:34:56:78:9a:bc")
+        assertTrue(request.matchesLiveRoute(request, "192.0.2.1", target))
+        assertFalse(request.matchesLiveRoute(request, "192.0.2.1", other))
+        assertFalse(request.copy(make = CameraMake.NIKON).matchesLiveRoute(request, "192.0.2.1", target))
+        val station = CameraEndpoint("Camera", "192.0.2.1", make = CameraMake.SONY, sonyWifiPairing = true)
+        val manual = CameraConnection(mode = CameraMode.STA, host = station.host, make = CameraMake.SONY)
+        assertFalse(manual.needsSonyControl(true, manual.station(listOf(decodeEndpoint(encodeEndpoint(station))))))
     }
 
     @Test(timeout = 5000) fun blockedEventsDoNotStallCommandsAndClosingReleasesTheReader() {
