@@ -7,9 +7,9 @@ import org.junit.Test
 import org.prooftray.app.domain.PreviewDimensions
 
 class CameraPreviewPolicyTest {
-    @Test fun nikonCanProbeLargeThumbnailWhenDeviceInfoOmitsIt() {
+    @Test fun nikonDoesNotProbeLargeThumbnailWhenDeviceInfoOmitsIt() {
         val commands = previewCommands(false, setOf(GET_THUMB), nikon = true, rejected = emptySet())
-        assertEquals(listOf(GET_LARGE_THUMB, GET_THUMB), commands.map { it.operation })
+        assertEquals(listOf(GET_THUMB), commands.map { it.operation })
         assertTrue(commands.first().parameters(42).contentEquals(longArrayOf(42)))
     }
 
@@ -31,6 +31,16 @@ class CameraPreviewPolicyTest {
         assertTrue(detail.single { it.operation == GET_LSS_IMAGE }.parameters(42).contentEquals(longArrayOf(42, 3, 0)))
         assertEquals(GET_LARGE_THUMB, grid.first().operation)
         assertEquals(GET_LSS_IMAGE, detail.first().operation)
+    }
+
+    @Test fun partialThumbnailsAreNikonOnlyAndRequireAnAdvertisedCommand() {
+        val operations = setOf(GET_LSS_IMAGE, GET_PARTIAL_SPECIFIC_THUMB)
+        assertEquals(GET_PARTIAL_SPECIFIC_THUMB, nikonPortableCommands(operations, preferPartial = true).first().operation)
+        assertEquals(GET_LSS_IMAGE, nikonPortableCommands(operations, preferPartial = false).first().operation)
+        assertTrue(nikonPortableCommands(operations, true, eightMp = true).all { it.size == 4 })
+        assertEquals(1, previewCommands(false, operations, true, emptySet()).single { it.operation == GET_PARTIAL_SPECIFIC_THUMB }.size)
+        assertTrue(previewCommands(true, operations, false, emptySet()).none { it.operation == GET_PARTIAL_SPECIFIC_THUMB })
+        assertTrue(previewCommands(true, emptySet(), true, emptySet()).none { it.operation == GET_PARTIAL_SPECIFIC_THUMB })
     }
 
     @Test fun successfulTinyImageStillNeedsAnUpgrade() {
