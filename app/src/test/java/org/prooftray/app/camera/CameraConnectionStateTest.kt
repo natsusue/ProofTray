@@ -8,9 +8,12 @@ import org.junit.Test
 import org.prooftray.app.camera.task.FileCheckpoint
 import org.prooftray.app.camera.task.TransferOwner
 import org.prooftray.app.camera.task.TransferTask
+import org.prooftray.app.domain.AppSettings
+import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.SavedCamera
+import org.prooftray.app.domain.SonyImportOptions
 
 class CameraConnectionStateTest {
     @Test fun aManualRouteCannotCarryAnotherCamerasAutomaticWork() {
@@ -71,6 +74,23 @@ class CameraConnectionStateTest {
         assertEquals(8, reading.indexed)
         assertEquals(setOf("photo"), reading.catalogIds)
         assertFalse(reading.withCatalogProgress(BrowseProgress(3, 50, 100, false, true, setOf("photo"))).busy)
+    }
+
+    @Test fun manualImportUsesTheConnectedBodyAndCapsAnUnidentifiedPtpRouteAtOriginals() {
+        val saved = SavedCamera("selected", CameraMake.SONY, "A", "ble")
+        val other = SavedCamera("other", CameraMake.SONY, "B", "ble2", sonyImports = SonyImportOptions(phoneSize = DownloadVariant.ORIGINAL))
+        val settings = AppSettings(manualVariant = DownloadVariant.CAMERA_JPEG_8MP).withCamera(other).withCamera(saved)
+        val active = CameraState(connected = true, make = CameraMake.SONY, activeCameraId = other.id)
+        assertEquals(DownloadVariant.ORIGINAL, active.manualImportChoice(settings).variant)
+        assertTrue(active.manualImportChoice(settings).temporary)
+        assertEquals(DownloadVariant.CAMERA_JPEG, active.manualImportChoice(settings, DownloadVariant.CAMERA_JPEG).variant)
+        val selected = active.copy(activeCameraId = saved.id).manualImportChoice(settings)
+        assertFalse(selected.temporary)
+        assertEquals(DownloadVariant.CAMERA_JPEG, selected.variant)
+        val nikon = active.copy(make = CameraMake.NIKON, activeCameraId = null)
+        assertEquals(DownloadVariant.CAMERA_JPEG_8MP, nikon.manualImportChoice(settings).variant)
+        val standard = nikon.copy(make = CameraMake.OTHER)
+        assertEquals(DownloadVariant.ORIGINAL, standard.manualImportChoice(settings, DownloadVariant.CAMERA_JPEG).variant)
     }
 
     @Test fun lostConnectionPreservesTransferCheckpointAndPauseChoice() {

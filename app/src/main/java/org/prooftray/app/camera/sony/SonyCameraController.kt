@@ -118,8 +118,6 @@ internal class SonyCameraController(
         schedulerFor(session).resumeBatch(generation, batch)
     }
 
-    override fun manualVariant(options: AppSettings) = options.sonyOptions.phoneSize
-
     override fun knownCamera(device: BleCamera, saved: AppSettings): SavedCamera? = saved.cameras.firstOrNull {
         it.make == CameraMake.SONY && it.controlAddress.equals(device.address, true)
     }

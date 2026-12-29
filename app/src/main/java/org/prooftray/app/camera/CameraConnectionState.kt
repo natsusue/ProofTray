@@ -1,6 +1,9 @@
 package org.prooftray.app.camera
 
+import org.prooftray.app.domain.AppSettings
+import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SavedCamera
+import org.prooftray.app.domain.SonyImportOptions
 
 /** A manual Wi-Fi route may lead to a different camera from the one selected for Bluetooth. */
 internal fun CameraState.matchesSelection(target: SavedCamera?): Boolean {
@@ -9,6 +12,22 @@ internal fun CameraState.matchesSelection(target: SavedCamera?): Boolean {
     if (target == null) return true
     // A manual address and the brand alone cannot authorize automatic imports or location updates.
     return target.make == make && target.wifiSourceId.isNotBlank() && target.wifiSourceId == sourceId
+}
+
+/** Bind the request to what the photographer saw. A manual connection must not edit another body's preferences. */
+internal data class ManualImportChoice(val make: CameraMake?, val variant: DownloadVariant, val temporary: Boolean = false)
+
+internal fun CameraState.manualImportChoice(options: AppSettings, temporary: DownloadVariant? = null): ManualImportChoice {
+    val selected = options.selectedCamera
+    if (!connected) return ManualImportChoice(selected?.make, options.effectiveManualVariant)
+    if (make == CameraMake.OTHER) return ManualImportChoice(make, DownloadVariant.ORIGINAL, true)
+    if (selected != null && matchesSelection(selected)) return ManualImportChoice(make, options.effectiveManualVariant)
+    if (make == CameraMake.NIKON) return ManualImportChoice(make, temporary ?: options.manualVariant, true)
+    val saved = options.cameras.singleOrNull {
+        it.make == make && if (activeCameraId != null) it.id == activeCameraId else sourceId.isNotBlank() && it.wifiSourceId == sourceId
+    }
+    val size = temporary?.takeUnless { it == DownloadVariant.CAMERA_JPEG_8MP } ?: saved?.sonyImports?.phoneSize ?: SonyImportOptions().phoneSize
+    return ManualImportChoice(make, size, true)
 }
 
 internal data class BrowseProgress(

@@ -1,7 +1,6 @@
 package org.prooftray.app.camera
 
 import org.prooftray.app.domain.AppSettings
-import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SavedCamera
 
 /** A manual IP was identified on already-open sockets. Publish only after the vendor handshake completes. */
@@ -24,6 +23,5 @@ internal interface CameraDriver {
     fun resumeAutomatic()
     fun resumeLocation() = Unit
     fun setVisible(visible: Boolean) = Unit
-    fun manualVariant(options: AppSettings): DownloadVariant
     suspend fun location(owner: Any, selected: AppSettings, current: () -> Boolean): CameraLocationChannel?
 }

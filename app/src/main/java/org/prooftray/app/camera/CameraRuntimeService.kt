@@ -27,6 +27,7 @@ import org.json.JSONObject
 import org.prooftray.app.ImportFeedback
 import org.prooftray.app.ImportSummary
 import org.prooftray.app.data.AppSettingsRepository
+import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SortOrder
 
 /** Bound UI endpoint in :camera. Foreground services own ongoing jobs independently of the UI's lifetime. */
@@ -190,7 +191,10 @@ private class CameraPeer(
                 if (state.value.generation == generation()) previews[data.getLong("token")] = requestPreview(id(), flag())
             }
             CameraCommand.END_PREVIEW -> previews.remove(data.getLong("token"))?.invoke()
-            CameraCommand.ENQUEUE -> result.put("count", enqueue(generation(), ids()))
+            CameraCommand.ENQUEUE -> {
+                val size = DownloadVariant.valueOf(data.getString("variant"))
+                result.put("count", enqueue(generation(), data.getString("source"), ids(), size))
+            }
             CameraCommand.PAUSE -> pause(flag())
             CameraCommand.RETRY -> retry(ids())
             CameraCommand.CANCEL -> cancel(id())

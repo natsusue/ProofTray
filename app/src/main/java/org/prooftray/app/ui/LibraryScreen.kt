@@ -316,7 +316,7 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
                     Column {
                         if (!importing) EditSessionBar(state, actions, canEditSelection) { openEditor(it) }
                         SelectionBar(selected.size, visibleSelected, actions, importing, state.camera.connected, state.camera.catalogBatchSize,
-                        state.settings.effectiveManualVariant, canGrade = canEditSelection, canUngroup = selected.any { it.stackId != null },
+                        state.manualImport.variant, canGrade = canEditSelection, canUngroup = selected.any { it.stackId != null },
                         onPromote = if (exports) ({ actions.onPromoteExports(state.selectedIds) }) else null,
                         onCompare = { if (selected.size == 1) openViewer(selected.single().id) else openCompare() },
                         onExport = { actions.onSetExportSelection(selected.map { it.id }) },
@@ -367,7 +367,7 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
                 if (viewing.isNotEmpty()) {
                     PhotoViewer(viewing, previewId ?: viewing.first().id, state, actions, showNotices = true, onNoticeAction = ::followNotice,
                         detailOf = { originalOf(it).detail }, importing = importing,
-                        canImport = { state.camera.connected || (state.settings.effectiveManualVariant == DownloadVariant.ORIGINAL &&
+                        canImport = { state.camera.connected || (state.manualImport.variant == DownloadVariant.ORIGINAL &&
                             it.downloadState == DownloadState.DOWNLOADED) },
                         onExport = { actions.onSetExportSelection(listOf(it.id)) }, onImport = { actions.onDownloadPhoto(it.id) },
                         onCamera = { openCamera() }, onCompare = ::openCompare,

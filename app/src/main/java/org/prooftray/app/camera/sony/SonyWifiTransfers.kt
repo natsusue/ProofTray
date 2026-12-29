@@ -60,6 +60,7 @@ internal class SonyWifiTransfers(override val access: WifiTransfers) : WifiSched
     }
 
     private suspend fun pull(photos: List<RemotePhoto>, size: DownloadVariant, automatic: Boolean): Admission {
+        require(size != DownloadVariant.CAMERA_JPEG_8MP) { "索尼机内副本只支持 2MP" }
         require(photos.none { it.selectionStamp != null })
         return try { admit(photos, size, automatic) } finally { wake() }
     }

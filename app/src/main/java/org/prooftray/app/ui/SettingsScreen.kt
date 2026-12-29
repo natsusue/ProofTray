@@ -76,7 +76,7 @@ internal fun SettingsScreen(
                         settings.sonyTransferNotifications -> "机身选片通知"
                         else -> "差量导入"
                     }
-                    SettingsSection.IMPORT -> settings.effectiveManualVariant.label()
+                    SettingsSection.IMPORT -> state.manualImport.variant.label()
                     SettingsSection.LOCATION -> if (settings.locationSync) "开启" else "关闭"
                     SettingsSection.POWER -> settings.powerProfile.label()
                 }
@@ -137,8 +137,14 @@ internal fun SettingsScreen(
                 }
                 SettingsSection.IMPORT -> {
                     Text("手机选片的导入尺寸", style = MaterialTheme.typography.labelLarge)
-                    val sizes = if (settings.sonySelected) sonySizes else DownloadVariant.entries
-                    ChoiceRow(sizes, settings.effectiveManualVariant, DownloadVariant::label, actions.onSetManualVariant)
+                    val choice = state.manualImport
+                    if (choice.make == CameraMake.OTHER) {
+                        Text("当前标准 PTP 连接仅支持原片", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        val sizes = if (choice.make == CameraMake.SONY) sonySizes else DownloadVariant.entries
+                        ChoiceRow(sizes, choice.variant, DownloadVariant::label, actions.onSetManualVariant)
+                        if (choice.temporary) Text("导入尺寸仅对本次连接生效", style = MaterialTheme.typography.bodySmall)
+                    }
                     Text("每批加载与导入上限", style = MaterialTheme.typography.labelLarge)
                     CatalogBatchOptions(state.camera.catalogBatchSize, actions.onSetBatchSize)
                     ImportHistoryControl(state, actions.onClearImportHistory)

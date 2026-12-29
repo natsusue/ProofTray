@@ -21,6 +21,7 @@ import org.prooftray.app.camera.BleState
 import org.prooftray.app.camera.CameraConnection
 import org.prooftray.app.camera.CameraEndpoint
 import org.prooftray.app.camera.CameraState
+import org.prooftray.app.camera.manualImportChoice
 import org.prooftray.app.camera.CameraCaptureDay
 import org.prooftray.app.camera.AutoDownloadState
 import org.prooftray.app.camera.LocationSyncState
@@ -58,7 +59,7 @@ data class LibraryUiState(
     val errorNeedsSettings: Boolean = false,
     val importHistoryCount: Long = 0, val clearingImportHistory: Boolean = false,
     val exportPaused: Boolean = false,
-    val camera: CameraState = CameraState(),
+    val camera: CameraState = CameraState(), val sessionImportVariant: DownloadVariant? = null,
     val ble: BleState = BleState(),
     val cameraEndpoints: List<CameraEndpoint> = emptyList(),
     val look: ColorLookSettings = ColorLookSettings(),
@@ -80,6 +81,7 @@ data class LibraryUiState(
     val location: LocationSyncState = LocationSyncState(), val pairedDevices: List<BleCamera> = emptyList()
 ) {
     val filter: FilterSpec get() = browser.filter
+    internal val manualImport get() = camera.manualImportChoice(settings, sessionImportVariant)
 
     internal fun withEditSession(look: ColorLookSettings, frame: FrameTemplate?, ids: Set<String> = sessionPhotoIds) =
         copy(look = look, frame = frame, sessionPhotoIds = if (look.isIdentity && frame == null) emptySet() else ids)

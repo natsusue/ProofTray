@@ -102,9 +102,10 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             camera.state.collect { value ->
                 val previous = state.value.camera
-                mutableState.update { it.copy(camera = value) }
-                if (previous.connected != value.connected || previous.sourceId != value.sourceId ||
-                    previous.generation != value.generation || previous.catalogIds != value.catalogIds) {
+                val sameSession = previous.connected == value.connected && previous.sourceId == value.sourceId &&
+                    previous.generation == value.generation && previous.make == value.make && previous.activeCameraId == value.activeCameraId
+                mutableState.update { it.copy(camera = value, sessionImportVariant = if (sameSession) it.sessionImportVariant else null) }
+                if (!sameSession || previous.catalogIds != value.catalogIds) {
                     browser.refresh()
                 }
             }
@@ -112,9 +113,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { camera.bleState.collect { value -> mutableState.update { it.copy(ble = value) } } }
         viewModelScope.launch { camera.endpoints.collect { value -> mutableState.update { it.copy(cameraEndpoints = value) } } }
         viewModelScope.launch { preferences.state.collect { value ->
-            val previous = state.value.settings.effectiveManualVariant
+            val previous = state.value.manualImport.variant
             mutableState.update { it.copy(settings = value) }
-            if (previous != value.effectiveManualVariant) browser.refresh()
+            if (previous != state.value.manualImport.variant) browser.refresh()
         } }
         viewModelScope.launch { camera.autoState.collect { value -> mutableState.update { it.copy(automatic = value) } } }
         viewModelScope.launch { camera.locationState.collect { value -> mutableState.update { it.copy(location = value) } } }
@@ -487,10 +488,23 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         if (it.sonySelected) it.copy(keepSonyWifi = value) else it.copy(keepNikonHotspot = value)
     }
     fun setNikonHotspotImport(value: Boolean) = preferences.update { it.copy(nikonHotspotImport = value) }
-    fun setManualVariant(value: DownloadVariant) = preferences.update { options ->
-        val id = options.selectedCameraId
-        if (id != null && options.sonySelected) options.updateSonyImports(id) { it.copy(phoneSize = value) }
-        else options.copy(manualVariant = value)
+    fun setManualVariant(value: DownloadVariant) {
+        val shown = state.value
+        val choice = shown.manualImport
+        if (choice.make == CameraMake.OTHER || (choice.make == CameraMake.SONY && value == DownloadVariant.CAMERA_JPEG_8MP)) return
+        if (choice.temporary) {
+            mutableState.update {
+                if (it.camera.generation == shown.camera.generation && it.manualImport.temporary) it.copy(sessionImportVariant = value) else it
+            }
+            browser.refresh()
+            return
+        }
+        preferences.update { options ->
+            if (options.selectedCameraId != shown.settings.selectedCameraId) return@update options
+            val id = options.selectedCameraId
+            if (id != null && options.sonySelected) options.updateSonyImports(id) { it.copy(phoneSize = value) }
+            else options.copy(manualVariant = value)
+        }
     }
     fun setPowerProfile(value: PowerProfile) = preferences.update { it.copy(powerProfile = value) }
     fun setLocationSync(value: Boolean) = preferences.update { it.copy(locationSync = value) }
@@ -707,12 +721,13 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private fun downloadPhotos(current: LibraryUiState, selected: List<PhotoAsset>, clearSelection: Boolean) {
         if (selected.isEmpty()) { showNotice("请先选择要导入的照片"); return }
         runOperation {
-            val portable = current.settings.effectiveManualVariant != DownloadVariant.ORIGINAL
+            val variant = current.manualImport.variant
+            val portable = variant != DownloadVariant.ORIGINAL
             val local = selected.filter { !portable && it.downloadState == DownloadState.DOWNLOADED }.mapTo(hashSetOf()) { it.id }
             val remote = selected.filter { portable || it.downloadState != DownloadState.DOWNLOADED }.mapTo(linkedSetOf()) { it.id }
             if (remote.isNotEmpty()) {
                 check(camera.state.value.connected) { "离线预览可以选片；导入原片需要重新连接相机" }
-                val queued = camera.enqueue(remote)
+                val queued = camera.enqueue(current.camera, remote, variant)
                 if (queued > 0) showQueueConfirmation("已加入任务：导入 $queued 张", UiNoticeAction.VIEW_IMPORTS)
             }
             repository.setLibraryVisibility(local, true)

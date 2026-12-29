@@ -335,8 +335,6 @@ internal class NikonCameraController(
         }
     }
 
-    override fun manualVariant(options: AppSettings) = options.manualVariant
-
     fun discoverClassic() {
         if (host.changingSelection) return
         host.userConnected()

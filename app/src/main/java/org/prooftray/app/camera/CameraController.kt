@@ -416,13 +416,11 @@ class CameraController private constructor(private val context: Application) {
         return imports.catalog.hide(source, ids) { state.value.generation == generation }
     }
 
-    suspend fun enqueue(generation: Int, ids: Set<String>): Int {
+    suspend fun enqueue(generation: Int, source: String, ids: Set<String>, variant: DownloadVariant): Int {
         val session = checkNotNull(host.wifiSession()) { "请先连接相机" }
-        check(session.generation == generation) { "相机已重连，请重新选择" }
+        check(session.generation == generation && session.sourceId == source) { "相机已重连，请重新选择" }
         val photos = ids.mapNotNull { browser.photos[it] }
         check(photos.size == ids.size) { "请连接原相机并刷新目录后再添加导入" }
-        val options = settings.state.value
-        val variant = driver(session.link.make)?.manualVariant(options) ?: DownloadVariant.ORIGINAL
         return host.scheduler(session).enqueue(photos, variant, automatic = false)
     }
 

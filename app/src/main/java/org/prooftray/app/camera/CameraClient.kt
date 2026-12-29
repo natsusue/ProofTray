@@ -34,6 +34,7 @@ import org.json.JSONObject
 import org.prooftray.app.ImportFeedback
 import org.prooftray.app.ImportSummary
 import org.prooftray.app.data.AppSettingsRepository
+import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.PhotoListChange
 import org.prooftray.app.domain.SortOrder
 
@@ -295,8 +296,8 @@ class CameraClient private constructor(private val app: Application) {
         post(CameraCommand.PREVIEW) { put("token", token); put("id", id); put("flag", detailed); put("generation", generation) }
         return { post(CameraCommand.END_PREVIEW) { put("token", token) } }
     }
-    suspend fun enqueue(ids: Set<String>) = request(CameraCommand.ENQUEUE) {
-        put("ids", JSONArray(ids)); put("generation", camera.value.generation)
+    suspend fun enqueue(shown: CameraState, ids: Set<String>, variant: DownloadVariant) = request(CameraCommand.ENQUEUE) {
+        put("ids", JSONArray(ids)); put("generation", shown.generation); put("source", shown.sourceId); put("variant", variant.name)
     }.getInt("count")
     fun pause(paused: Boolean) = post(CameraCommand.PAUSE) { put("flag", paused) }
     fun retry(id: String) = retryAll(listOf(id))

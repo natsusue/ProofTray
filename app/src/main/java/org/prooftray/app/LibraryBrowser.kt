@@ -62,7 +62,7 @@ internal class LibraryBrowser(
     fun refresh(catalogCleared: Boolean = false) {
         val current = state.value
         val source = current.camera.sourceId.takeIf { current.camera.connected }
-        val members = collectionAssets(current.assets, current.browser, source, current.camera.catalogIds, current.settings.effectiveManualVariant)
+        val members = collectionAssets(current.assets, current.browser, source, current.camera.catalogIds, current.manualImport.variant)
         query.submit(members, current.filter, current.collapseStacks, catalogCleared)
     }
 

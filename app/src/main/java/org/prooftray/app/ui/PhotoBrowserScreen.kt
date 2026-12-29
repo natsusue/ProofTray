@@ -97,7 +97,7 @@ internal enum class OriginalState(val badge: String?, val detail: String) {
 @Composable
 internal fun rememberOriginalState(state: LibraryUiState): (PhotoAsset) -> OriginalState {
     val importing = state.browser.collection == PhotoCollection.CAMERA_IMPORT
-    val variant = state.settings.effectiveManualVariant
+    val variant = state.manualImport.variant
     return remember(state.assets, importing, variant) { originalStateResolver(state.assets, importing, variant) }
 }
 
