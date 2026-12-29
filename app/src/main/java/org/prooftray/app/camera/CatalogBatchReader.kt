@@ -33,7 +33,11 @@ internal class CatalogBatchReader(private val scope: CoroutineScope, private val
         var visible = emptySet<String>()
         var cursor = 0
         @Volatile var stopping = false
-        val hasMore get() = directory == null || cursor < handles.size || directory?.morePages() == true
+        val hasMore: Boolean
+            get() {
+                val active = directory ?: return true
+                return cursor < handles.size || active.morePages()
+            }
     }
 
     private val commands = Mutex()
@@ -54,8 +58,8 @@ internal class CatalogBatchReader(private val scope: CoroutineScope, private val
             if (!reset && sameSession && status != null && !status.busy && !status.hasMore && status.message == null) return@command
             if (autoReadId != null && (status == null || status.readId != autoReadId || status.busy || status.stopped ||
                     status.message != null || !status.hasMore || !sameSession)) return@command
-            val restart = reset || !sameSession || old?.direction != direction
-            if (restart) {
+            val resumable = old?.takeIf { !reset && sameSession && it.direction == direction }
+            if (resumable == null) {
                 // A complete, unscoped directory can be sorted locally without reading the card again.
                 if (sortChanged && sameSession && old?.day == null && status != null && !status.busy && !status.hasMore && status.message == null) {
                     return@command
@@ -66,7 +70,7 @@ internal class CatalogBatchReader(private val scope: CoroutineScope, private val
                 worker?.join()
             }
             if (!owner.current()) return@command
-            val read = if (restart) Traversal(owner, direction, day, ++revision) else old
+            val read = resumable ?: Traversal(owner, direction, day, ++revision)
             traversal = read
             if (!read.hasMore) return@command
             read.stopping = false
