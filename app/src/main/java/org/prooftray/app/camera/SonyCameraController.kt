@@ -243,6 +243,7 @@ internal class SonyCameraController(
 
     private suspend fun acquire(attempt: CameraSession, plan: SonyWifiPlan, preferred: WifiSelection?, returning: WifiRouteId?): Target {
         val config = plan.connection
+        attempt.awaitWifiRelease()
         return attempt.acquireWifi(config, preferred, returning, timeoutMillis = 60_000) { binding, route ->
             val discover = (plan.cameraId != null && config.host.isBlank()) || (returning != null && plan.id != null && config.sonyCamera)
             val found = if (discover) {

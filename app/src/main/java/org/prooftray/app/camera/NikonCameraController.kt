@@ -4,7 +4,6 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -175,15 +174,7 @@ internal class NikonCameraController(
             nikonImports.awaitBluetoothIdle()
             attempt.checkCurrent()
             val prepared = plan ?: prepareWifi(attempt, selected, handoff)
-            val config = prepared.connection
-            val deadline = if (previous == null && config.mode == CameraMode.AP && config.ssid.isNotEmpty()) {
-                attempt.deadline(180_000, "等待机身热点和传图会话超时")
-            } else null
-            try {
-                val route = if (previous == null) attempt.directRoute(config, prepared.station, null)
-                    else recoverRoute(attempt, previous)
-                open(attempt, prepared, route)
-            } finally { deadline?.cancel() }
+            attempt.withDirectRoute(prepared.connection, prepared.station, previous) { route -> open(attempt, prepared, route) }
         }
     }
 
@@ -226,13 +217,6 @@ internal class NikonCameraController(
     private fun hotspot(wifi: CameraWifiSettings, id: String, serial: String?, bond: String): NikonWifiPlan {
         val config = CameraConnection(ssid = wifi.ssid, password = wifi.password, security = wifi.security, make = CameraMake.NIKON)
         return NikonWifiPlan(config, id, serial, bond = bond)
-    }
-
-    private suspend fun recoverRoute(attempt: CameraSession, previous: WifiLease<NikonWifiPlan>): WifiRoute {
-        delay(1000)
-        attempt.checkRecovery()
-        if (previous.onOriginalRoute(host.network)) return previous.route
-        return attempt.directRoute(previous.plan.connection, previous.plan.station, attempt.returningRoute(previous))
     }
 
     private suspend fun open(attempt: CameraSession, plan: NikonWifiPlan, route: WifiRoute) {

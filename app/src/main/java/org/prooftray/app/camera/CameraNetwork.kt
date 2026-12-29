@@ -17,14 +17,20 @@ import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Own Android callbacks and process routing. Discovery and radio selection are controlled by the caller. */
 @Suppress("DEPRECATION")
-internal class CameraNetwork(private val context: Context) {
+internal class CameraNetwork(private val context: Context, private val scope: CoroutineScope) {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private val wifiManager = context.applicationContext.getSystemService(WifiManager::class.java)
     private var binding: CameraWifiSession? = null
     private var processRoute: Network? = null
+    private val retiring = mutableSetOf<ConnectivityManager.NetworkCallback>()
+    private var cleanup: Job? = null
 
     fun acquireMulticast(): WifiManager.MulticastLock? = try {
         wifiManager?.createMulticastLock("ProofTray:camera-discovery")?.apply { setReferenceCounted(false); acquire() }
@@ -99,8 +105,10 @@ internal class CameraNetwork(private val context: Context) {
         } catch (_: SecurityException) { return null }
         if (candidates.isEmpty()) return null
         val session = CameraWifiSession(null, requested = false, includeLocation = includeLocation(), expected = expected)
+        var registered = false
         try {
             manager.registerNetworkCallback(observeWifi(), session.callback)
+            registered = true
             val visible = session.inspect(candidates).mapNotNull { route -> routeId(route)?.let { route.network to it } }
             val route = select(visible, manager.activeNetwork) ?: return null
             return WifiSelection(route, expected)
@@ -108,7 +116,7 @@ internal class CameraNetwork(private val context: Context) {
             return null
         } finally {
             session.release()
-            runCatching { manager.unregisterNetworkCallback(session.callback) }
+            if (registered) unregister(session.callback)
         }
     }
 
@@ -140,6 +148,7 @@ internal class CameraNetwork(private val context: Context) {
     fun bind(config: CameraConnection, preferred: WifiSelection?, returning: WifiRouteId?, timeoutMillis: Int?,
         lost: (CameraWifiSession, Throwable) -> Unit): CameraWifiSession {
         check(binding == null) { "上一次系统热点连接仍在进行" }
+        check(retiring.isEmpty()) { "上一次相机网络仍未释放，请稍后重试" }
         val hotspot = if (config.mode == CameraMode.AP && config.ssid.isNotEmpty()) WifiRouteId(config.ssid, config.bssid) else null
         val fixed = when {
             returning != null -> null
@@ -202,7 +211,39 @@ internal class CameraNetwork(private val context: Context) {
             runCatching { if (manager.boundNetworkForProcess == owned) manager.bindProcessToNetwork(null) }
             processRoute = null
         }
-        runCatching { manager.unregisterNetworkCallback(previous.callback) }
-            .onFailure { Log.w("ProofTray.Camera", "Network callback cleanup failed: ${it.javaClass.simpleName}") }
+        unregister(previous.callback)
+    }
+
+    @Synchronized fun pendingCleanup(): Job? {
+        if (retiring.isEmpty()) return null
+        cleanup?.takeIf { it.isActive }?.let { return it }
+        return scope.launch {
+            repeat(60) {
+                delay(1000)
+                synchronized(this@CameraNetwork) {
+                    retiring.removeAll { tryUnregister(it) }
+                    if (retiring.isEmpty()) {
+                        cleanup = null
+                        return@launch
+                    }
+                }
+            }
+        }.also { cleanup = it }
+    }
+
+    @Synchronized private fun unregister(callback: ConnectivityManager.NetworkCallback) {
+        if (tryUnregister(callback)) return
+        retiring += callback
+        pendingCleanup()
+    }
+
+    // A callback can already be gone after onUnavailable. Never retry against the replacement session's callback.
+    private fun tryUnregister(callback: ConnectivityManager.NetworkCallback): Boolean = try {
+        manager.unregisterNetworkCallback(callback)
+        true
+    } catch (_: IllegalArgumentException) { true }
+    catch (error: RuntimeException) {
+        if (callback !in retiring) Log.w("ProofTray.Camera", "Wi-Fi callback cleanup pending: ${error.javaClass.simpleName}")
+        false
     }
 }

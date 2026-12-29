@@ -45,7 +45,7 @@ internal class CameraSessionHost(val context: Application, val ready: () -> Unit
     val identities = CameraIdentityStore(context)
     val settings = AppSettingsRepository.get(context)
     val scanner = CameraBleScanner(context, scope)
-    val network = CameraNetwork(context)
+    val network = CameraNetwork(context, scope)
     val discovery = CameraDiscovery(context, scope, identities, network) { message ->
         state.update { if (it.connected || it.connecting) it else it.copy(message = message) }
     }

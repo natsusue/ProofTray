@@ -2,7 +2,6 @@ package org.prooftray.app.camera
 
 import java.security.SecureRandom
 import java.util.UUID
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -29,18 +28,7 @@ internal class ManualCameraConnection(
             attempt.failed(error, retain)
             if (recovery != null && (retain || recovery.networkId != null)) start(config, station, recovery)
         }) {
-            val deadline = if (previous == null && config.ssid.isNotEmpty() && config.mode == CameraMode.AP) {
-                attempt.deadline(180_000, "等待机身热点和传图会话超时")
-            } else null
-            try {
-                val route = if (previous == null) attempt.directRoute(config, station, null) else {
-                    delay(1000)
-                    attempt.checkRecovery()
-                    if (previous.onOriginalRoute(host.network)) previous.route
-                    else attempt.directRoute(config, station, attempt.returningRoute(previous))
-                }
-                open(attempt, route)
-            } finally { deadline?.cancel() }
+            attempt.withDirectRoute(config, station, previous) { route -> open(attempt, route) }
         }
     }
 

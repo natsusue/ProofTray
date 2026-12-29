@@ -6,6 +6,7 @@ import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.prooftray.app.domain.AppSettings
@@ -68,6 +69,13 @@ internal fun CameraSession.returningRoute(previous: WifiLease<*>): WifiRouteId =
     previous.networkId ?: throw IOException("无法确认原 Wi-Fi，请在前台重新连接相机")
 }
 
+internal suspend fun CameraSession.awaitWifiRelease() {
+    val cleanup = host.network.pendingCleanup() ?: return
+    progress(ConnectionPhase.PHONE_WIFI, "正在等待上一次相机网络释放")
+    cleanup.join()
+    checkRecovery()
+}
+
 /** Android network acquisition only. The controller chooses discovery, deadlines and fallback. */
 internal suspend fun <T> CameraSession.acquireWifi(
     config: CameraConnection, preferred: WifiSelection?, returning: WifiRouteId?, timeoutMillis: Int?,
@@ -107,15 +115,31 @@ internal suspend fun <T> CameraSession.acquireWifi(
     }
 }
 
-internal suspend fun CameraSession.directRoute(config: CameraConnection, station: CameraEndpoint?, returning: WifiRouteId?): WifiRoute {
-    val preferred = if (returning == null) station?.network?.let { WifiSelection(it) } else null
-    return acquireWifi(config, preferred, returning, timeoutMillis = null) { binding, route ->
-        val address = config.host.trim().ifEmpty {
-            check(config.mode == CameraMode.AP) { "STA 模式请填相机 IP，或从发现列表选择相机" }
-            host.network.hotspotAddress(binding, preferDhcp = true)
-        }
-        WifiRoute(config, binding, route, address)
+/** A direct connection's deadline covers both the Android request and the caller's PTP handshake. */
+internal suspend fun CameraSession.withDirectRoute(
+    config: CameraConnection, station: CameraEndpoint?, previous: WifiLease<*>?, open: suspend (WifiRoute) -> Unit
+) {
+    if (previous != null) {
+        delay(1000)
+        checkRecovery()
+        if (previous.onOriginalRoute(host.network)) return open(previous.route)
     }
+    val returning = previous?.let { returningRoute(it) }
+    val preferred = if (returning == null) station?.network?.let { WifiSelection(it) } else null
+    awaitWifiRelease()
+    val timer = if (previous == null && config.mode == CameraMode.AP && config.ssid.isNotEmpty()) {
+        deadline(180_000, "等待机身热点和传图会话超时")
+    } else null
+    try {
+        val route = acquireWifi(config, preferred, returning, timeoutMillis = null) { binding, network ->
+            val address = config.host.trim().ifEmpty {
+                check(config.mode == CameraMode.AP) { "STA 模式请填相机 IP，或从发现列表选择相机" }
+                host.network.hotspotAddress(binding, preferDhcp = true)
+            }
+            WifiRoute(config, binding, network, address)
+        }
+        open(route)
+    } finally { timer?.cancel() }
 }
 
 internal fun CameraSession.verifyCamera(
