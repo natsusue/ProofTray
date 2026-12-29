@@ -6,7 +6,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import org.prooftray.app.camera.CameraBrowseSession
-import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.cameraPhoto
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.DownloadVariant
@@ -46,6 +45,7 @@ internal class SonySelectionReceiver(
         val link = session.link
         val stamp = signal.version.toLong()
         var complete = false
+        var deferred = 0
         try {
             val handles = link.sony.beginVirtualSelection(signal)
             val history = repository.importedKeys().toMutableSet()
@@ -57,13 +57,19 @@ internal class SonySelectionReceiver(
                 val photo = remote.copy(asset = remote.asset.copy(inImportList = false), selectionStamp = stamp)
                 val variant = if (reduced) DownloadVariant.CAMERA_JPEG else DownloadVariant.ORIGINAL
                 val key = if (reduced) jpegRepresentationKey(photo.asset) else photo.asset.cameraFileKey
-                if (key in history || photo.asset.sizeBytes == 0L) continue
+                if (key in history) continue
+                if (photo.asset.sizeBytes == 0L) { deferred++; continue }
                 report(true, "机身选片 · ${index + 1} / ${handles.size}")
                 val status = host.transfers(session).offer(photo, variant, selection, signal)
                 if (signal != selection.current || !link.connected) return
-                if (status == DownloadStatus.COMPLETED && key != null) history.add(key)
-                else if (status != DownloadStatus.CANCELLED && status != DownloadStatus.COMPLETED) error("机身选片导入中断")
+                when (status) {
+                    SonyOffer.SAVED -> if (key != null) history.add(key)
+                    SonyOffer.CANCELLED -> Unit
+                    SonyOffer.DEFERRED -> deferred++
+                    SonyOffer.INTERRUPTED -> error("机身选片导入中断")
+                }
             }
+            check(deferred == 0) { "本批有 $deferred 张尚未保存，请查看任务或重新发送" }
             complete = true
             report(true, "本批机身选片接收完成")
         } finally {
@@ -109,6 +115,7 @@ internal class SonySelectionReceiver(
         if (!selection.enable(signal)) return
         val history = repository.importedKeys().toMutableSet()
         val processed = hashSetOf<SonyFileRef>()
+        var deferred = 0
         do {
             val entries = selection.begin(signal)
             for ((index, entry) in entries.withIndex()) {
@@ -119,7 +126,8 @@ internal class SonySelectionReceiver(
                 val photo = cameraPhoto(file.info(), file.ref.id, session) { null }?.copy(selectionStamp = file.modifiedUtc)
                 val variant = if (entry.reduced) DownloadVariant.CAMERA_JPEG else DownloadVariant.ORIGINAL
                 val key = photo?.let { if (entry.reduced) jpegRepresentationKey(it.asset) else it.asset.cameraFileKey }
-                if (photo == null || file.size == 0L || key in history) {
+                if (file.size == 0L) { deferred++; continue }
+                if (photo == null || key in history) {
                     selection.skip(file)
                     continue
                 }
@@ -127,12 +135,15 @@ internal class SonySelectionReceiver(
                 val status = host.transfers(session).offer(photo, variant, selection, signal)
                 if (!session.link.connected || selection.current != signal) return
                 when (status) {
-                    DownloadStatus.COMPLETED -> if (key != null) history.add(key)
-                    DownloadStatus.CANCELLED -> selection.skip(file)
-                    else -> error("本批选片传输中断，请在机身重新发送")
+                    SonyOffer.SAVED -> if (key != null) history.add(key)
+                    SonyOffer.CANCELLED -> selection.skip(file)
+                    // A local failure does not grant permission to mark this entry as skipped on the camera.
+                    SonyOffer.DEFERRED -> deferred++
+                    SonyOffer.INTERRUPTED -> error("本批选片传输中断，请在机身重新发送")
                 }
             }
         } while (selection.takeAppend(signal))
+        check(deferred == 0) { "本批有 $deferred 张尚未保存，请查看任务或重新发送" }
         report(true, "本批机身选片接收完成，等待下一批")
     }
 }

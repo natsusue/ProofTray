@@ -192,7 +192,11 @@ private fun DownloadRow(task: TransferUiState, thumbnail: PhotoAsset, actions: T
     val status = when (task.status) {
         DownloadStatus.QUEUED -> "排队"
         DownloadStatus.RUNNING -> "导入中"
-        DownloadStatus.WAITING -> if (task.awaitingResume) "等待恢复" else "需重试"
+        DownloadStatus.WAITING -> when {
+            task.awaitingResume -> "等待恢复"
+            task.canRetry -> "需重试"
+            else -> "需重选"
+        }
         DownloadStatus.COMPLETED -> "成功"
         DownloadStatus.CANCELLED -> "已取消"
     }

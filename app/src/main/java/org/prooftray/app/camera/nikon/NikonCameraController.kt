@@ -424,6 +424,7 @@ internal class NikonCameraController(
         wmuJob = attempt.scope.launch {
             try {
                 val importer = NikonWifiAutomation(host, settings, PhotoRepository.get(context), attempt::report)
+                imports.awaitReady()
                 val count = importer.receiveMarked(session)
                 mutableState.update {
                     if (it.generation != generation) it else it.copy(stage = "已加入 $count 张机身待传照片")
@@ -440,8 +441,11 @@ internal class NikonCameraController(
         if (host.changingSelection) return
         val saved = settings.state.value
         val sourceAddress = expectedSource?.takeIf { it.startsWith("bluetooth:") }?.removePrefix("bluetooth:")
+        val sourceSerial = expectedSource?.takeIf { sourceAddress == null }?.substringAfterLast(':', "")?.let(::cameraSerial)
+        val selectedSerial = saved.selectedCamera?.serial?.let(::cameraSerial)
         val anotherSource = expectedSource != null && saved.cameras.any { it.id != saved.selectedCameraId && it.wifiSourceId == expectedSource }
-        if (saved.controlAddress.isBlank() || anotherSource || (retry?.owner?.cameraId != null && retry.owner.cameraId != saved.selectedCameraId) ||
+        if (saved.controlAddress.isBlank() || anotherSource || !cameraSerialMatches(sourceSerial, selectedSerial) ||
+            (retry?.owner?.cameraId != null && retry.owner.cameraId != saved.selectedCameraId) ||
             (sourceAddress != null && !sourceAddress.equals(saved.transferAddress, true))) {
             if (expectedSource != null) mutableState.update { it.copy(message = "请先选择此任务原来的尼康机身") }
             return

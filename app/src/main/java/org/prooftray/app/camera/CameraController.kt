@@ -449,7 +449,9 @@ class CameraController private constructor(private val context: Application) {
 
     suspend fun retry(id: String) {
         imports.awaitReady()
-        val task = imports.maintenance.retry(id) ?: return
+        val task = imports.maintenance.retry(id) { pending ->
+            host.active?.scheduler?.access?.let { it.live && it.owns(pending) } == true
+        } ?: return
         synchronized(host) {
             when (task.channel) {
                 DownloadChannel.WIFI -> host.active?.scheduler?.takeIf { it.access.owns(task) }?.wake()

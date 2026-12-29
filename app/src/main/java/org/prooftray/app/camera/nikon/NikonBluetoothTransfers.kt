@@ -7,6 +7,7 @@ import org.prooftray.app.camera.DownloadChannel
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
 import org.prooftray.app.camera.core.storage.outputAsset
+import org.prooftray.app.camera.core.transfer.localFileOperation
 import org.prooftray.app.camera.core.transfer.portableFormat
 import org.prooftray.app.camera.runtime.CameraImports
 import org.prooftray.app.camera.runtime.failed
@@ -41,7 +42,7 @@ internal class NikonBluetoothTransfers(
     fun blocked(photo: RemotePhoto, requested: DownloadVariant, size: DownloadVariant): Boolean {
         val keys = setOf(jpegRepresentationKey(photo.asset, requested), jpegRepresentationKey(photo.asset, size))
         return tasks.any {
-            (it.status == DownloadStatus.CANCELLED || it.cancelRequested || it.output.review || it.needsPublication) &&
+            (it.status == DownloadStatus.CANCELLED || (it.pending && !it.canTransfer)) &&
                 (jpegRepresentationKey(it.photo.asset, it.requested) in keys || jpegRepresentationKey(it.photo.asset, it.variant) in keys)
         }
     }
@@ -70,9 +71,10 @@ internal class NikonBluetoothTransfers(
         val claim = task.copy(owner = owner, photo = photo, message = "蓝牙正在接收便携副本")
         val result = imports.execution.run(task, claim, generation, allowed = { current() && !imports.paused.value },
             cancelInput = cancelInput, interrupted = { active, error ->
-                if (error is BluetoothLinkFailure || !current()) active.waitForSource() else active.failed(error)
+                if (error is BluetoothLinkFailure || (error is CancellationException && !current())) active.waitForSource()
+                else active.failed(error)
             }) { work ->
-            imports.catalog.queued(listOf(work.task))
+            localFileOperation("更新图库待传记录") { imports.catalog.queued(listOf(work.task)) }
             work.checkCancelled()
             val image = receive()
             work.checkCancelled()

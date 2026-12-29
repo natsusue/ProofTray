@@ -185,9 +185,9 @@ internal class CameraObjectReceiver(
             if (revision != link.catalogRevision || host.camera.value.paused) continue
             if (batch.isNotEmpty()) {
                 currentCoroutineContext().ensureActive()
-                host.enqueueWifi(session, batch, policy.variant)
+                val added = host.enqueueWifi(session, batch, policy.variant)
                 batch.forEach { tracker.acknowledge(it.handle) }
-                report(true, "新增 ${batch.size} 项已加入导入队列")
+                report(true, if (added > 0) "新增 $added 项已加入导入队列" else "照片已有对应任务，等待新拍摄")
             } else if (retryFile != null) report(true, "相机正在写入新照片，稍后重试")
         }
     }

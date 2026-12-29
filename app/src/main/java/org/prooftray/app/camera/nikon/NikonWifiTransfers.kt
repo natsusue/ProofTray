@@ -54,10 +54,9 @@ internal class NikonWifiTransfers(override val access: WifiTransfers) : WifiSche
                                 access.host.read(access.session) { it.protocol.photoHeader(photo) }?.sourceGeometry(photo.asset.format)
                             })
                     }
-                }
+                }?.task
                 if (result?.status != DownloadStatus.QUEUED) timers.finished(task.id)
                 if (result != null) notices.saved(result)
-                else if (task in access.tasks && access.available) timers.awaitChange()
             }
         } finally { notices.flush() }
     }

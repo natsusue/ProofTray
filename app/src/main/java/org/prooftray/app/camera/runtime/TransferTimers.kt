@@ -17,7 +17,10 @@ internal class TransferTimers {
 
     fun wake() { changes.trySend(Unit) }
 
-    fun ready(task: TransferTask): Boolean = (notBefore[task.id] ?: 0) <= SystemClock.elapsedRealtime()
+    fun ready(task: TransferTask): Boolean {
+        if (task.status == DownloadStatus.WAITING) finished(task.id)
+        return (notBefore[task.id] ?: 0) <= SystemClock.elapsedRealtime()
+    }
 
     suspend fun awaitChange() {
         val now = SystemClock.elapsedRealtime()

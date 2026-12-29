@@ -9,10 +9,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import org.prooftray.app.camera.CameraBrowseSession
+import org.prooftray.app.camera.CameraFileChanged
+import org.prooftray.app.camera.CameraOutputException
 import org.prooftray.app.camera.CameraSessionHost
 import org.prooftray.app.camera.DownloadChannel
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
+import org.prooftray.app.camera.UnsupportedCameraImage
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.camera.task.TaskEdit
 import org.prooftray.app.camera.task.TransferExecution
@@ -50,7 +53,9 @@ internal class WifiTransfers(
     suspend fun releaseQueued(batch: String? = null) {
         imports.catalog.admit { tasks ->
             val waiting = tasks.map {
-                if (it.status == DownloadStatus.QUEUED && owns(it) && (batch == null || it.batchId == batch)) it.waitForSource() else it
+                if ((it.status == DownloadStatus.QUEUED || it.sessionApproved) && owns(it) && (batch == null || it.batchId == batch)) {
+                    it.waitForSource()
+                } else it
             }
             TaskEdit(waiting, Unit)
         }
@@ -75,7 +80,7 @@ internal class WifiTransfers(
             val byKey = mutableMapOf<String, Int>()
             for ((index, task) in tasks.withIndex()) {
                 if (!task.pending && !(keepCancelled && task.status == DownloadStatus.CANCELLED)) continue
-                if (!owns(task)) continue
+                if (!owns(task) || (!automatic && task.onDisconnect == ResumeAction.RESELECT)) continue
                 val identity = key(task.photo, task.requested)
                 if (task.pending || identity !in byKey) byKey[identity] = index
             }
@@ -112,13 +117,17 @@ internal class WifiTransfers(
         task: TransferTask, allowed: () -> Boolean = { true },
         interrupted: (TransferTask, Exception) -> TransferTask,
         receive: suspend (TransferExecution, RemotePhoto) -> TransferTask
-    ): TransferTask? {
+    ): AttemptResult? {
         check(owns(task))
         val cached = if (task.photo.selectionStamp == null) host.browser.photos[task.photo.asset.id] else task.photo
         val recovering = task.status == DownloadStatus.WAITING || task.output.offset > 0 || cached == null
         val claim = task.copy(owner = owner, message = if (recovering) "正在复核相机、存储卡和断点" else "正在确认相机文件")
-        return imports.execution.run(task, claim, session.generation, allowed = { available && allowed() }, interrupted = { current, error ->
-            if (!live) current.waitForSource() else interrupted(current, error)
+        val result = imports.execution.run(task, claim, session.generation, allowed = { available && allowed() }, interrupted = { current, error ->
+            when {
+                error is CameraOutputException || error is CameraFileChanged || error is UnsupportedCameraImage -> interrupted(current, error)
+                !live -> current.waitForSource()
+                else -> interrupted(current, error)
+            }
         }) { work ->
             val current = cached ?: task.photo
             check(current.cameraIdentity == owner.sourceId) { "相机与任务不一致" }
@@ -130,7 +139,10 @@ internal class WifiTransfers(
             if (verified.selectionStamp == null) host.browser.photos[verified.asset.id] = verified
             work.checkpoint(work.task.copy(photo = verified))
             receive(work, verified)
-        }?.task
+        }
+        // When a user checks the same waiting file, release its inspection before re-evaluating the batch.
+        if (result == null) imports.store.awaitInspection(task.id)
+        return result
     }
 
     suspend fun awaitReady(work: TransferExecution, signal: StateFlow<*>? = null, valid: () -> Boolean = { true }) {

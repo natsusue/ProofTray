@@ -34,7 +34,7 @@ internal class ImportExecution(
                 AttemptResult(saved, error)
             }
         }
-        if (result != null && !result.task.pending) catalog.settled(result.task)
+        if (result != null && !result.task.pending) withContext(NonCancellable) { catalog.settled(result.task) }
         return result
     }
 

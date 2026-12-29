@@ -39,10 +39,9 @@ internal class StandardWifiTransfers(override val access: WifiTransfers) : WifiS
                 }) { work, photo ->
                     check(photo.asset.sizeBytes > 0 && photo.asset.sizeBytes != 0xffff_ffffL) { "机身未提供可验证的原片大小" }
                     access.original(work, photo, reserveBytes = 1)
-                }
+                }?.task
                 if (result?.status != DownloadStatus.QUEUED) timers.finished(task.id)
                 if (result != null) notices.saved(result)
-                else if (task in access.tasks && access.available) timers.awaitChange()
             }
         } finally { notices.flush() }
     }

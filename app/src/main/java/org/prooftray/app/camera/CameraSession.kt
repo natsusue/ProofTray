@@ -202,6 +202,8 @@ internal class CameraSession(
 
     fun watch(session: CameraBrowseSession, monitor: suspend (CameraBrowseSession) -> Unit) {
         scope.launch {
+            host.imports.awaitReady()
+            checkCurrent()
             if (!host.camera.value.matchesSelection(host.settings.state.value.selectedCamera)) {
                 report(false, "请先选择已连接的机身")
                 return@launch

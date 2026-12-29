@@ -1,14 +1,17 @@
 package org.prooftray.app.camera.sony
 
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.prooftray.app.camera.CameraOutputException
 import org.prooftray.app.camera.CatalogRetry
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
+import org.prooftray.app.camera.UnsupportedCameraImage
 import org.prooftray.app.camera.runtime.Admission
 import org.prooftray.app.camera.runtime.ImportNotices
 import org.prooftray.app.camera.runtime.TransferTimers
@@ -22,6 +25,15 @@ import org.prooftray.app.camera.task.TaskEdit
 import org.prooftray.app.camera.task.TransferExecution
 import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.domain.DownloadVariant
+
+internal enum class SonyOffer { SAVED, CANCELLED, DEFERRED, INTERRUPTED }
+
+internal fun sonyOfferResult(task: TransferTask, failure: Exception? = null) = when {
+    task.status == DownloadStatus.COMPLETED -> SonyOffer.SAVED
+    task.cancelRequested || task.status == DownloadStatus.CANCELLED -> SonyOffer.CANCELLED
+    task.output.review || task.needsPublication || failure is CameraOutputException || failure is UnsupportedCameraImage -> SonyOffer.DEFERRED
+    else -> SonyOffer.INTERRUPTED
+}
 
 internal fun sonyResumeAction(photo: RemotePhoto, automatic: Boolean) = when {
     photo.selectionStamp != null -> ResumeAction.NEW_OFFER
@@ -109,23 +121,22 @@ internal class SonyWifiTransfers(override val access: WifiTransfers) : WifiSched
             val result = access.receive(task, allowed = { gate.accepts(task) }, interrupted = { current, error ->
                 val retry = if (sonyCatalogBusy(error)) timers.busy(current) else null
                 retry ?: current.failed(error)
-            }) { work, photo -> receive(work, photo) { access.awaitReady(work) } }
+            }) { work, photo -> receive(work, photo) { access.awaitReady(work) } }?.task
             if (result?.status != DownloadStatus.QUEUED) timers.finished(task.id)
             if (result != null) notices.saved(result)
-            else if (task in access.tasks && access.available) timers.awaitChange()
         }
     }
 
     /** Runs inside the selection receiver's push lease. No other consumer may claim a camera-offered task. */
     suspend fun offer(
         photo: RemotePhoto, size: DownloadVariant, selection: SonySelectionSession, signal: SonySelectionSignal
-    ): DownloadStatus? = gate.offer(photo, size) receiving@{
+    ): SonyOffer = gate.offer(photo, size) receiving@{
         val batch = UUID.randomUUID().toString()
         try {
-            if (selection.current != signal || !access.live) return@receiving null
+            if (selection.current != signal || !access.live) return@receiving SonyOffer.INTERRUPTED
             val task = admit(listOf(photo), size, true, batch).accepted.single()
-            if (task.cancelRequested || task.status == DownloadStatus.CANCELLED) return@receiving DownloadStatus.CANCELLED
-            if (task.batchId != batch || !task.canTransfer || !gate.accepts(task)) return@receiving DownloadStatus.WAITING
+            if (task.cancelRequested || task.status == DownloadStatus.CANCELLED) return@receiving SonyOffer.CANCELLED
+            if (task.batchId != batch || !task.canTransfer || !gate.accepts(task)) return@receiving SonyOffer.DEFERRED
             receiveOffer(task, selection, signal)
         } finally {
             // The coroutine can be cancelled after the journal commit and before admission returns the ID.
@@ -135,7 +146,7 @@ internal class SonyWifiTransfers(override val access: WifiTransfers) : WifiSched
 
     private suspend fun receiveOffer(
         first: TransferTask, selection: SonySelectionSession, signal: SonySelectionSignal
-    ): DownloadStatus? {
+    ): SonyOffer {
         fun current() = access.live && selection.current == signal && gate.accepts(first)
         val retries = CatalogRetry()
         val changes = combine(access.imports.store.tasks, selection.events, access.imports.paused) { tasks, _, paused ->
@@ -144,31 +155,35 @@ internal class SonyWifiTransfers(override val access: WifiTransfers) : WifiSched
         }
         while (current()) {
             val (task, _) = changes.first { (task, paused) -> !paused || !current() || task?.status != DownloadStatus.QUEUED }
-            if (!current() || task == null) return null
-            if (task.status != DownloadStatus.QUEUED) return task.status
+            if (!current() || task == null) return SonyOffer.INTERRUPTED
+            if (task.status != DownloadStatus.QUEUED) return sonyOfferResult(task)
             var wait: Long? = null
             val result = access.receive(task, allowed = ::current, interrupted = { active, error ->
                 val timeout = if (current() && sonyCatalogBusy(error)) retries.next() else null
                 wait = timeout
                 if (timeout != null) active.copy(status = DownloadStatus.QUEUED, message = "机身忙，${timeout / 1000} 秒后重试")
-                else active.waitForSource()
+                else {
+                    val waiting = active.waitForSource()
+                    if (error is CancellationException || error.message.isNullOrBlank()) waiting
+                    else waiting.copy(message = "${error.message}。请在机身重新发送本批选片")
+                }
             }) { work, photo ->
                 receive(work, photo) { access.awaitReady(work, selection.events, ::current) }
             }
             if (result == null) {
                 if (access.imports.paused.value || task !in access.tasks) continue
-                return null
+                return SonyOffer.INTERRUPTED
             }
-            if (result.status != DownloadStatus.QUEUED) {
-                notices.saved(result)
-                return result.status
+            if (result.task.status != DownloadStatus.QUEUED) {
+                notices.saved(result.task)
+                return sonyOfferResult(result.task, result.failure)
             }
-            val timeout = wait ?: return DownloadStatus.WAITING
+            val timeout = wait ?: return SonyOffer.INTERRUPTED
             withTimeoutOrNull(timeout) {
                 changes.first { (next, _) -> !current() || next?.status != DownloadStatus.QUEUED }
             }
         }
-        return null
+        return SonyOffer.INTERRUPTED
     }
 
     private suspend fun receive(work: TransferExecution, photo: RemotePhoto, await: suspend () -> Unit): TransferTask {

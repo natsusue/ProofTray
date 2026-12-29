@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -52,7 +53,8 @@ internal class CameraSessionHost(val context: Application, val ready: () -> Unit
         state.update { if (it.connected || it.connecting) it else it.copy(message = message) }
     }
     val requests = Mutex()
-    private val changed = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    // The client reloads the latest catalog. Slow UI subscribers must not hold a completed import or a handover open.
+    private val changed = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val catalogChanged = changed.asSharedFlow()
     @Volatile var catalogSort = SortOrder.NEWEST
     @Volatile var changingSelection = false

@@ -16,8 +16,10 @@ import org.prooftray.app.camera.nikon.NikonImageProfile
 import org.prooftray.app.camera.nikon.nikonDeliveredSize
 import org.prooftray.app.camera.nikon.nikonWifiPolicy
 import org.prooftray.app.camera.nikon.supportsNikonWmu
+import org.prooftray.app.camera.sony.SonyOffer
 import org.prooftray.app.camera.sony.SonyTransferGate
 import org.prooftray.app.camera.sony.matchesOffer
+import org.prooftray.app.camera.sony.sonyOfferResult
 import org.prooftray.app.camera.sony.sonyOpeningTimeout
 import org.prooftray.app.camera.sony.sonyResumeAction
 import org.prooftray.app.camera.task.FileCheckpoint
@@ -199,6 +201,14 @@ class TransferParityTest {
         assertFalse(photo.matchesOffer(photo.copy(catalogVersion = 2)))
         assertTrue(photo.matchesOffer(photo.copy(handle = 91)))
         Unit
+    }
+
+    @Test fun onlyAnExplicitCancelCanSkipACameraOfferAfterALocalFailure() {
+        val waiting = task.waitForSource()
+        assertEquals(SonyOffer.DEFERRED, sonyOfferResult(waiting, CameraOutputException("disk full")))
+        assertEquals(SonyOffer.INTERRUPTED, sonyOfferResult(waiting, CameraNetworkLost()))
+        assertEquals(SonyOffer.CANCELLED, sonyOfferResult(waiting.copy(cancelRequested = true)))
+        assertEquals(SonyOffer.SAVED, sonyOfferResult(task.copy(status = DownloadStatus.COMPLETED)))
     }
 
     @Test fun pushCannotInterruptFilesInOnePhoneSelection() = runBlocking {

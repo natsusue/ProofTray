@@ -35,23 +35,22 @@ internal class TaskMaintenance(
     }
 
     /** Resolve published rows first. Return an original-source request only if bytes are still missing. */
-    suspend fun retry(id: String): TransferTask? {
+    suspend fun retry(id: String, connected: (TransferTask) -> Boolean): TransferTask? {
         val task = store.tasks.value.firstOrNull { it.id == id } ?: return null
-        if (task.status != DownloadStatus.WAITING && task.status != DownloadStatus.CANCELLED) return null
+        if (!task.canRetry) return null
         val checked = reconcile(task) ?: return null
         val missing = task.output.issue == FileIssue.MISSING && checked.output.issue == FileIssue.MISSING
         if (checked.status == DownloadStatus.COMPLETED || (!missing && (checked.output.review || checked.output.prepared > 0L)) ||
             (checked.status == DownloadStatus.CANCELLED && checked.output.uri != null)) return null
         return catalog.admit { records ->
             if (records.none { it == checked }) return@admit TaskEdit(records, null)
-            if (!checked.owner.stable) return@admit TaskEdit(records, null)
-            val offer = checked.onDisconnect == ResumeAction.NEW_OFFER
-            val ready = checked.copy(status = DownloadStatus.WAITING, cancelRequested = false,
+            if (!checked.owner.stable || checked.onDisconnect == ResumeAction.RESELECT) return@admit TaskEdit(records, null)
+            val pending = checked.copy(status = DownloadStatus.WAITING, cancelRequested = false,
                 output = if (missing) FileCheckpoint() else checked.output,
                 missingUri = if (missing) checked.output.uri else checked.missingUri,
-                variant = if (missing) checked.requested else checked.variant,
-                resume = if (offer) ResumeAction.NEW_OFFER else ResumeAction.RECONNECT,
-                message = if (offer) "请在机身重新发送本批选片" else "等待原机身重新确认相机文件")
+                variant = if (missing) checked.requested else checked.variant)
+            val ready = if (pending.onDisconnect == ResumeAction.NEW_OFFER || !connected(pending)) pending.waitForSource()
+            else pending.copy(resume = ResumeAction.RECONNECT, message = "等待原机身重新确认相机文件")
             TaskEdit(records.map { if (it.id == id) ready else it }, ready)
         }
     }
