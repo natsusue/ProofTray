@@ -3,6 +3,7 @@ package org.prooftray.app
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.MainThread
 import androidx.lifecycle.AndroidViewModel
@@ -39,6 +40,7 @@ import org.prooftray.app.ui.LibraryUiState
 import org.prooftray.app.ui.ExportDirectoryInfo
 import org.prooftray.app.ui.UiNotice
 import org.prooftray.app.ui.UiNoticeAction
+import org.prooftray.app.ui.withQueueConfirmation
 import org.prooftray.app.ui.PhotoEditorState
 import org.prooftray.app.camera.CameraClient
 import org.prooftray.app.camera.CameraMake
@@ -458,7 +460,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             queued == 0 -> "$failed 张未能加入导出"
             else -> "已加入导出 $queued 张，$failed 张未能加入导出"
         }
-        showNotice(message, "查看", UiNoticeAction.VIEW_EXPORTS)
+        if (failed == 0) showQueueConfirmation(message, UiNoticeAction.VIEW_EXPORTS)
+        else showNotice(message, "查看", UiNoticeAction.VIEW_EXPORTS)
         preferences.update { it.copy(exportPreferences = ExportPreferences.fromOptions(request.options, it.exportPreferences)) }
     }
 
@@ -710,7 +713,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             if (remote.isNotEmpty()) {
                 check(camera.state.value.connected) { "离线预览可以选片；导入原片需要重新连接相机" }
                 val queued = camera.enqueue(remote)
-                if (queued > 0) showNotice("已加入任务：导入 $queued 张", "查看", UiNoticeAction.VIEW_IMPORTS)
+                if (queued > 0) showQueueConfirmation("已加入任务：导入 $queued 张", UiNoticeAction.VIEW_IMPORTS)
             }
             repository.setLibraryVisibility(local, true)
             val submitted = local + remote
@@ -732,6 +735,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val previous = autoImportNoticeId
         autoImportNoticeId = notice.id
         mutableState.update { it.copy(notices = it.notices.filterNot { item -> item.id == previous } + notice) }
+    }
+
+    private fun showQueueConfirmation(message: String, action: UiNoticeAction) {
+        // The notice can move across windows or wait behind an undo action. Its lifetime starts at enqueue.
+        val notice = UiNotice(UUID.randomUUID().toString(), message, "查看", action, queueExpiresAt = SystemClock.elapsedRealtime() + 2500L)
+        mutableState.update { it.copy(notices = it.notices.withQueueConfirmation(notice)) }
     }
 
     fun showNotice(message: String, actionLabel: String? = null, action: UiNoticeAction? = null, photoId: String? = null) {

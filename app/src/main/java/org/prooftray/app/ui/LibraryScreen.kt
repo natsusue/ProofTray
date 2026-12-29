@@ -233,7 +233,7 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
         BackHandler(enabled = selecting, onBack = exitSelection)
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
-            snackbarHost = { NoticeHost(state, actions, true, ::followNotice) },
+            snackbarHost = { NoticeHost(state, actions, true, ::followNotice, onTasks = tab == MainTab.TASKS) },
             topBar = {
                 if (tab.collection != null) TopAppBar(
                     navigationIcon = { if (selecting) IconButton(onClick = exitSelection) { AppIcon(AppGlyph.CLOSE, "清除选择") } },

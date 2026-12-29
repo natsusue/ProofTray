@@ -12,6 +12,18 @@ class MainNavigationTest {
         assertEquals(null, UiNoticeAction.UNDO_EDIT.appTarget())
     }
 
+    @Test fun queueConfirmationExpiresAcrossScreensAndReplacesOnlyOlderConfirmations() {
+        val undo = UiNotice("undo", "照片已修改", "撤销", UiNoticeAction.UNDO_EDIT)
+        val failure = UiNotice("error", "导出失败", "查看", UiNoticeAction.VIEW_EXPORTS)
+        val queued = UiNotice("first", "已加入任务", "查看", UiNoticeAction.VIEW_IMPORTS, queueExpiresAt = 2500L)
+        val latest = queued.copy(id = "second", queueExpiresAt = 3000L)
+        assertEquals(listOf(undo, failure, latest), listOf(queued, undo, failure).withQueueConfirmation(latest))
+        assertEquals(500L, latest.queueTimeLeft(2500L, onTasks = false))
+        assertEquals(0L, latest.queueTimeLeft(3100L, onTasks = false))
+        assertEquals(0L, latest.queueTimeLeft(1100L, onTasks = true))
+        assertEquals(null, failure.queueTimeLeft(1100L, onTasks = true))
+    }
+
     @Test fun everyLegacyOrdinalFallsBackToLibrary() {
         for (ordinal in -1..5) assertEquals(MainTab.LIBRARY, restoredMainTab(ordinal))
     }

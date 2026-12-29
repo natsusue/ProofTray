@@ -33,8 +33,14 @@ import org.prooftray.app.domain.DownloadVariant
 
 enum class UiNoticeAction { VIEW_IMPORTS, VIEW_EXPORTS, VIEW_PHOTOS, UNDO_EDIT }
 data class UiNotice(
-    val id: String, val message: String, val actionLabel: String? = null, val action: UiNoticeAction? = null, val photoId: String? = null
-)
+    val id: String, val message: String, val actionLabel: String? = null, val action: UiNoticeAction? = null, val photoId: String? = null,
+    val queueExpiresAt: Long? = null
+) {
+    internal fun queueTimeLeft(now: Long, onTasks: Boolean): Long? =
+        queueExpiresAt?.let { if (onTasks) 0L else (it - now).coerceAtLeast(0L) }
+}
+
+internal fun List<UiNotice>.withQueueConfirmation(notice: UiNotice) = filterNot { it.queueExpiresAt != null } + notice
 
 data class ExportDirectoryInfo(val address: String, val displayName: String?)
 

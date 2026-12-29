@@ -1,5 +1,6 @@
 package org.prooftray.app.ui
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -20,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 internal fun NoticeSurface(
@@ -36,7 +38,7 @@ internal fun NoticeSurface(
 @Composable
 internal fun NoticeHost(
     state: LibraryUiState, actions: LibraryActions, showNotices: Boolean, onAction: (UiNotice) -> Unit,
-    modifier: Modifier = Modifier, snackbar: SnackbarHostState = remember { SnackbarHostState() }
+    modifier: Modifier = Modifier, snackbar: SnackbarHostState = remember { SnackbarHostState() }, onTasks: Boolean = false
 ) {
     val consume by rememberUpdatedState(actions.onConsumeNotice)
     val undo by rememberUpdatedState(actions.onUndoEdit)
@@ -45,9 +47,14 @@ internal fun NoticeHost(
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     // Nested sheets and system pickers have their own windows. Resume the queue once this host is visible again.
     if (showNotices && lifecycle == Lifecycle.State.RESUMED && LocalWindowInfo.current.isWindowFocused && notice != null) {
-        LaunchedEffect(notice.id, snackbar) {
-            val result = snackbar.showSnackbar(notice.message, notice.actionLabel,
-                duration = if (notice.action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+        LaunchedEffect(notice.id, snackbar, onTasks) {
+            val remaining = notice.queueTimeLeft(SystemClock.elapsedRealtime(), onTasks)
+            val result = if (remaining == null) {
+                snackbar.showSnackbar(notice.message, notice.actionLabel,
+                    duration = if (notice.action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+            } else withTimeoutOrNull(remaining) {
+                snackbar.showSnackbar(notice.message, notice.actionLabel, duration = SnackbarDuration.Short)
+            } ?: SnackbarResult.Dismissed
             if (result == SnackbarResult.ActionPerformed && notice.action == UiNoticeAction.UNDO_EDIT) {
                 undo(notice.id)
             } else {
