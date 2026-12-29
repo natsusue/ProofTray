@@ -8,6 +8,7 @@ import org.xml.sax.InputSource
 import org.xml.sax.SAXException
 import org.xml.sax.helpers.DefaultHandler
 
+internal enum class SonyEntry { PAIRED, ONE_TIME, MANUAL }
 internal enum class SonyDescriptionFile(val code: Long) { DEVICE(1), IMAGING(2) }
 internal enum class SonyFunction(val code: Long) {
     REMOTE(0), TRANSFER(1), COMBINED(2);
@@ -34,22 +35,43 @@ data class SonyDescription(
             hasDevice = hasDevice || info.hasDevice, hasImaging = hasImaging || info.hasImaging, imagingPath = info.imagingPath ?: imagingPath)
     }
 
-    internal fun complete(read: (SonyDescriptionFile) -> ByteArray): SonyDescription {
+    private val importSupport: String? get() = if (contentsMode) transfer else mediaServer
+
+    /** An incomplete control model can be retried at discovery. It must not claim the active route yet. */
+    internal val supportsControl: Boolean? get() = when {
+        server == null -> null
+        server < 3.0 -> false
+        !contentsMode && mediaServer.equals("Disable", true) -> false
+        ptpVersions.isNullOrBlank() -> null
+        contentsMode || mediaServer.equals("Enable", true) -> true
+        else -> null
+    }
+
+    internal fun needsImaging(entry: SonyEntry): Boolean = !hasImaging || server == null || importSupport.isNullOrBlank() ||
+        (entry != SonyEntry.MANUAL && ptpVersions.isNullOrBlank())
+
+    internal fun complete(entry: SonyEntry = SonyEntry.PAIRED, read: (SonyDescriptionFile) -> ByteArray): SonyDescription {
         var result = this
         if (!result.hasDevice) result = result.merge(sonyDescription(read(SonyDescriptionFile.DEVICE), SonyDescriptionFile.DEVICE))
-        if (!result.hasImaging) result = result.merge(sonyDescription(read(SonyDescriptionFile.IMAGING), SonyDescriptionFile.IMAGING))
+        if (result.needsImaging(entry)) result = result.merge(sonyDescription(read(SonyDescriptionFile.IMAGING), SonyDescriptionFile.IMAGING))
         return result
     }
 
-    fun checkImport(access: SonyAccess?, requireUxp: Boolean = false) {
+    /** Partial DD/DID can still be completed over the camera's HTTP service or PTP before OpenSession. */
+    internal fun checkImport(access: SonyAccess?, entry: SonyEntry = SonyEntry.MANUAL, finalCheck: Boolean = true) {
         check(!ssh.equals("Enable", true) || access != null) { "机身需要访问认证，请通过已配对的蓝牙连接或输入机身认证信息" }
-        val supported = if (contentsMode) transfer else mediaServer
-        if (requireUxp && hasImaging) {
-            check(server != null && server >= 3.01) { "机身不支持当前索尼连接方式（UXP 需要服务器版本 3.01 或以上）" }
-            check(!ptpVersions.isNullOrBlank()) { "机身没有报告可用的索尼 PTP 版本，请检查智能手机连接设置" }
-            check(supported.equals("Enable", true)) { "机身未开放照片传输，请检查智能手机连接设置" }
+        if (server != null || finalCheck) {
+            check(!importSupport.equals("Disable", true)) { "机身当前未开放照片传输，请检查智能手机连接设置" }
         }
-        check(!supported.equals("Disable", true)) { "机身当前未开放照片传输，请检查智能手机连接设置" }
+        if (entry == SonyEntry.MANUAL) return
+        check(supportsControl != false) { "机身不支持当前索尼连接方式，请尝试手动连接" }
+        if (entry == SonyEntry.PAIRED && server != null) {
+            check(server >= 3.01) { "机身不支持当前索尼连接方式（UXP 需要服务器版本 3.01 或以上）" }
+        }
+        if (!finalCheck) return
+        check(hasImaging && server != null) { "未能取得完整的索尼影像设备描述（DID），请重新连接" }
+        check(!ptpVersions.isNullOrBlank()) { "机身没有报告可用的索尼 PTP 版本，请检查智能手机连接设置" }
+        check(importSupport.equals("Enable", true)) { "机身未报告可用的照片传输功能，请检查智能手机连接设置" }
     }
 
     fun usesSdioOpen(operations: Set<Int>): Boolean = contentsMode || when {
@@ -65,7 +87,7 @@ internal fun sonyDescription(bytes: ByteArray, source: SonyDescriptionFile? = nu
     if (xml.isEmpty()) return SonyDescription()
     require(!xml.contains("<!DOCTYPE", true)) { "机身描述包含无效声明" }
     val fields = mutableMapOf<String, String>()
-    var device = source == SonyDescriptionFile.DEVICE
+    var device = false
     var imaging = false
     var target = ""
     val value = StringBuilder()
@@ -97,6 +119,7 @@ internal fun sonyDescription(bytes: ByteArray, source: SonyDescriptionFile? = nu
     }
     reader.parse(InputSource(StringReader(xml)))
     val id = fields["UDN"]?.takeIf { it.startsWith("uuid:", true) }?.let { UUID.fromString(it.substring(5)) }
+        ?.takeIf(UUID::isSonyDeviceId)
     val server = fields["X_ServerVersion"]?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
     val pairing = fields["X_PTP_PairingNecessity"]?.let {
         when {
@@ -105,7 +128,7 @@ internal fun sonyDescription(bytes: ByteArray, source: SonyDescriptionFile? = nu
             else -> null
         }
     }
-    if (source != SonyDescriptionFile.DEVICE && fields.keys.any { it.startsWith("X_") }) imaging = true
+    if (fields.keys.any { it.startsWith("X_PTP_") } || server != null) imaging = true
     return SonyDescription(server, fields["X_PTP_ContentsTransferSupport"], fields["X_PTP_MediaServerSupport"], fields["X_SSH_Support"],
         id, pairing, fields["X_PTP_RemoteControlSupport"], fields["X_PTP_Versions"], device, imaging)
 }

@@ -42,6 +42,23 @@ class PtpSessionTest {
         assertNull(schedule.deadline)
     }
 
+    @Test fun sonyInitializationClosesAnOldSessionEvenWhenDeviceInfoFails() {
+        val closed = CountDownLatch(1)
+        val operations = mutableListOf<Int>()
+        val session = SonyImportSession(Any(), closed, { op, _ ->
+            operations += op
+            throw PtpResponseException(op, 0xa101)
+        }, {
+            operations += 0x1001
+            throw PtpResponseException(0x1001, 0x201e)
+        }, {}, closed::countDown, { error("A failed CloseSession must stop the retry") })
+        session.use {
+            val failure = assertThrows(PtpResponseException::class.java) { it.open(null, null, null) }
+            assertEquals(0x1003, failure.operation)
+            assertEquals(listOf(0x1001, 0x1003), operations)
+        }
+    }
+
     @Test fun sonyContentsUsesDiscoveryAndInitializesPropertiesBeforeBrowsing() {
         val requests = mutableListOf<Pair<Int, List<Long>>>()
         val commands = Any()

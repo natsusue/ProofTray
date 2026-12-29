@@ -83,8 +83,8 @@ internal fun sonyLanCamera(xml: String, host: String, location: URI? = null): So
     fun field(tag: String) = device.children(tag).firstOrNull()?.textContent?.trim().orEmpty()
     val udn = field("UDN")
     if (!udn.startsWith("uuid:", true)) return null
-    val id = runCatching { UUID.fromString(udn.substring(5)) }.getOrNull() ?: return null
-    val inline = if (xml.contains("X_DigitalImagingDeviceInfo")) sonyDescription(xml.toByteArray(), SonyDescriptionFile.DEVICE) else null
+    val id = runCatching { UUID.fromString(udn.substring(5)) }.getOrNull()?.takeIf(UUID::isSonyDeviceId) ?: return null
+    val inline = if (xml.contains("X_")) sonyDescription(xml.toByteArray(), SonyDescriptionFile.DEVICE) else null
     return SonyLanCamera(id, field("friendlyName").ifBlank { field("modelName").ifBlank { "Sony α" } }, host, descriptor, inline)
 }
 
@@ -136,8 +136,9 @@ internal suspend fun SonyLanCamera.readCapabilities(network: Network): SonyDescr
     val path = service?.takeIf { it.port == SonyService.HTTP.port }?.let {
         it.rawPath.ifEmpty { "/" } + (it.rawQuery?.let { query -> "?$query" } ?: "")
     }
-    val known = SonyDescription(deviceId = id, hasDevice = true, imagingPath = path)
-    if (info != null) return known.merge(info)
+    val device = SonyDescription(deviceId = id, hasDevice = true, imagingPath = path)
+    val known = info?.let(device::merge) ?: device
+    if (!known.needsImaging(SonyEntry.PAIRED)) return known
     val uri = service ?: return known
     val address = InetAddress.getByName(host) as? Inet4Address ?: return known
     val xml = try { loadDescription(network, DescriptionLocation(address, uri)) } catch (_: IOException) { null } ?: return known
@@ -198,9 +199,11 @@ internal fun discoverSonyCameras(network: Network, expected: UUID?): Flow<SonyLa
                         recognized = true
                         continue
                     }
-                    val result = camera.copy(info = camera.readCapabilities(network))
-                    recognized = true
-                    send(result)
+                    val info = camera.readCapabilities(network)
+                    // An incomplete description can become usable on a later response within the same search.
+                    val supported = info.supportsControl
+                    recognized = supported != null
+                    if (supported == true) send(camera.copy(info = info))
                 } catch (_: IOException) {
                     currentCoroutineContext().ensureActive()
                 } catch (_: SAXException) {

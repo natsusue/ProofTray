@@ -19,9 +19,9 @@ import org.prooftray.app.data.PreviewImageInfo
 internal fun sonyPtpLink(
     network: Network?, host: String, port: Int, mode: CameraMode, access: SonyAccess? = null, info: SonyDescription? = null,
     ownsHotspot: Boolean = false, selection: Boolean = false, disconnected: (Throwable) -> Unit = {}, diagnostic: (String) -> Unit = {},
-    authorize: suspend (SonyDescription) -> Unit = { check(it.pairingRequired != true) { "索尼机身要求 Wi-Fi 配对" } }
+    entry: SonyEntry = SonyEntry.MANUAL, authorize: suspend (SonyDescription) -> Unit = { check(it.pairingRequired != true) { "索尼机身要求 Wi-Fi 配对" } }
 ): PtpLink = PtpLink(host, port, mode, SonyTransport(network, host, port, access), disconnected, diagnostic) {
-    SonyPtpSession(it, access, info, ownsHotspot, selection, authorize)
+    SonyPtpSession(it, access, info, ownsHotspot, selection, entry, authorize)
 }
 
 internal val PtpLink.sony: SonyPtpSession get() = checkNotNull(protocol as? SonyPtpSession) { "当前传图会话不支持索尼操作" }
@@ -30,7 +30,7 @@ internal val PtpLink.sony: SonyPtpSession get() = checkNotNull(protocol as? Sony
 internal class SonyPtpSession(
     link: PtpLink, private val sonyAccess: SonyAccess? = null, initialSonyInfo: SonyDescription? = null,
     private val ownsSonyHotspot: Boolean = false, private val initialSelection: Boolean = false,
-    private val authorize: suspend (SonyDescription) -> Unit
+    private val entry: SonyEntry = SonyEntry.MANUAL, private val authorize: suspend (SonyDescription) -> Unit
 ) : PtpSession(link, CameraMake.SONY) {
     override val clientName get() = Build.MODEL.orEmpty().take(39).ifBlank { "Android Device" }
     override val countFromZero = true
@@ -65,6 +65,7 @@ internal class SonyPtpSession(
         val transport = link.transport as? SonyTransport ?: return
         val known = sonyInfo ?: return
         val info = transport.imagingViaSsh(known)
+        info.checkImport(sonyAccess, entry, finalCheck = false)
         authorize(info)
         sonyInfo = info
     }
@@ -85,23 +86,18 @@ internal class SonyPtpSession(
     }
 
     override fun validateDevice(info: JSONObject) {
-        if (!connected || !link.switching) return
+        if (!link.identified || (connected && !link.switching)) return
         val previous = cameraSerial(device.optString("serial"))
         val serial = cameraSerial(info.optString("serial"))
         check(device.optString("model") == info.optString("model") &&
             (previous == null || (serial != null && cameraSerialMatches(previous, serial)))) {
-            "切换功能时索尼机身身份发生变化"
+            "初始化传图会话时索尼机身身份发生变化"
         }
     }
 
     override suspend fun open(identity: UUID) {
-        val prepared = synchronized(lock) { prepareSonyImport() }
-        link.awaitApproval { authorize(prepared.info) }
-        synchronized(lock) {
-            check(closed.count != 0L) { "传图会话已断开" }
-            sonyInitiator = identity
-            openSonyImport(prepared, SonyFunction.TRANSFER)
-        }
+        sonyInitiator = identity
+        openSonyImport(SonyFunction.TRANSFER) { info -> link.awaitApproval { authorize(info) } }
     }
 
     override fun commandDeadline(operation: Int, timeoutMillis: Long?): AsyncTimeout? {
@@ -160,30 +156,28 @@ internal class SonyPtpSession(
         return SonyReply(bytes.toByteArray(), parameters)
     }
 
-    private fun prepareSonyImport(): SonyImportSession.Preparation {
+    private fun hasVirtualSelection(): Boolean {
+        if (0x9805 !in operations) return false
+        val available = try { 0x1004 in operations && virtual.detect() }
+        catch (error: PtpResponseException) {
+            if (error.response !in setOf(0x2005, 0x2013, 0x2019)) throw error
+            false
+        }
+        return (!connected && initialSelection) || selection.current.state == SonySelectionState.START || available
+    }
+
+    private inline fun openSonyImport(requested: SonyFunction, approve: (SonyDescription) -> Unit) {
         val identified = if (!connected && link.identified) {
             link.startTransactions()
             operations
         } else null
         sonySession.updateSelection = selection::update
-        val prepared = sonySession.prepare(identified, sonyInfo, sonyAccess)
-        if (prepared.info.deviceId != null || prepared.info.pairingRequired != true || sonyResponder == null) return prepared
-        val info = prepared.info.copy(deviceId = sonyResponder)
-        return SonyImportSession.Preparation(info, prepared.operations, prepared.retries)
-    }
-
-    private fun openSonyImport(prepared: SonyImportSession.Preparation, requested: SonyFunction) {
-        sonyInfo = prepared.info
-        val modern = sonySession.open(prepared, requested) {
-            if (0x9805 !in operations) false
-            else {
-                val available = try { 0x1004 in operations && virtual.detect() }
-                catch (error: PtpResponseException) {
-                    if (error.response !in setOf(0x2005, 0x2013, 0x2019)) throw error
-                    false
-                }
-                (!connected && initialSelection) || selection.current.state == SonySelectionState.START || available
-            }
+        val modern = sonySession.open(identified, sonyInfo, sonyAccess, ::hasVirtualSelection, entry, requested) { description ->
+            val info = if (description.deviceId == null && description.pairingRequired == true) {
+                description.copy(deviceId = sonyResponder)
+            } else description
+            approve(info)
+            sonyInfo = info
         }
         if (modern) {
             sonyContents = SonyContentsCatalog({ op, params -> link.data(op, params) }, sonySession::slots)
@@ -215,11 +209,11 @@ internal class SonyPtpSession(
                 virtual = newVirtualMedia()
             }
             link.initializeChannels(identity)
-            val prepared = prepareSonyImport()
-            check(before?.deviceId == prepared.info.deviceId && before?.pairingRequired == prepared.info.pairingRequired) {
-                "切换功能时机身登记已变化，请重新连接"
+            openSonyImport(requested) { info ->
+                check(before?.deviceId == info.deviceId && before?.pairingRequired == info.pairingRequired) {
+                    "切换功能时机身登记已变化，请重新连接"
+                }
             }
-            openSonyImport(prepared, requested)
             link.storageChanged()
         } catch (failure: Exception) {
             link.closeWithCause(failure)

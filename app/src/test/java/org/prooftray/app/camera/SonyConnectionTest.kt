@@ -31,18 +31,40 @@ class SonyConnectionTest {
         }
         assertEquals(listOf(SonyDescriptionFile.IMAGING), reads)
         assertTrue(imaging.pairingRequired == true)
-        imaging.checkImport(null, requireUxp = true)
+        imaging.checkImport(null, SonyEntry.PAIRED)
         assertEquals(imaging, imaging.complete { error("The description is already complete") })
         assertTrue(imaging.function(SonyFunction.TRANSFER).supports(SonyFunction.REMOTE))
         assertFalse(SonyFunction.TRANSFER.supports(SonyFunction.REMOTE))
         val old = imaging.copy(server = 3.0, mediaServer = "Enable")
-        assertThrows(IllegalStateException::class.java) { old.checkImport(null, requireUxp = true) }
+        assertThrows(IllegalStateException::class.java) { old.checkImport(null, SonyEntry.PAIRED) }
         old.checkImport(null)
         val other = imaging.copy(hasDevice = false, deviceId = null).complete { file ->
             assertEquals(SonyDescriptionFile.DEVICE, file)
             "<root><device><UDN>uuid:$id</UDN></device></root>".toByteArray()
         }
         assertEquals(id, other.deviceId)
+    }
+
+    @Test fun importChecksWaitForMissingFieldsAndSeparatePairedOneTimeAndManualEntries() {
+        val absent = SonyDescription()
+        absent.checkImport(null, SonyEntry.PAIRED, finalCheck = false)
+        assertThrows(IllegalStateException::class.java) { absent.checkImport(null, SonyEntry.PAIRED) }
+        absent.checkImport(null, SonyEntry.MANUAL)
+        val partial = SonyDescription(server = 3.0, mediaServer = "Enable")
+        assertNull(partial.supportsControl)
+        assertEquals(false, partial.copy(server = 2.99).supportsControl)
+        partial.checkImport(null, SonyEntry.ONE_TIME, finalCheck = false)
+        assertThrows(IllegalStateException::class.java) { partial.checkImport(null, SonyEntry.ONE_TIME) }
+        val complete = partial.complete { file ->
+            assertEquals(SonyDescriptionFile.IMAGING, file)
+            "<root><X_PTP_Versions>1</X_PTP_Versions></root>".toByteArray()
+        }
+        assertEquals(true, complete.supportsControl)
+        complete.checkImport(null, SonyEntry.ONE_TIME)
+        assertThrows(IllegalStateException::class.java) { complete.checkImport(null, SonyEntry.PAIRED) }
+        complete.copy(server = 3.01).checkImport(null, SonyEntry.PAIRED)
+        assertThrows(IllegalStateException::class.java) { complete.copy(server = 4.0).checkImport(null, SonyEntry.PAIRED) }
+        complete.copy(server = 4.0, transfer = "Enable").checkImport(null, SonyEntry.PAIRED)
     }
 
     @Test fun wifiRegistrationOnlyCommitsAfterSuccessAndCannotPromptDuringRecovery() = runBlocking {

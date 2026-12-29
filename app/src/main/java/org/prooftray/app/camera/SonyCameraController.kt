@@ -119,7 +119,7 @@ internal class SonyCameraController(
     private data class SonyWifiPlan(
         val connection: CameraConnection, val cameraId: String? = null, val id: UUID? = null, val station: CameraEndpoint? = null,
         val preferred: WifiSelection? = null, val selection: Boolean = false, val once: Boolean = false, val ownsHotspot: Boolean = false,
-        val description: SonyDescription? = null
+        val description: SonyDescription? = null, val entry: SonyEntry = SonyEntry.PAIRED
     )
 
     override fun connect(config: CameraConnection, station: CameraEndpoint?) {
@@ -128,7 +128,12 @@ internal class SonyCameraController(
         val viaBluetooth = config.needsSonyControl(options.sonySelected, station)
         start(if (viaBluetooth) ConnectionPhase.BLUETOOTH else ConnectionPhase.PHONE_WIFI) {
             val target = if (viaBluetooth) control.transfer(options.sonyAddress).connection(config) else config
-            SonyWifiPlan(target, id = station?.sonyId, station = station, preferred = station?.network?.let { WifiSelection(it) })
+            val entry = when {
+                viaBluetooth -> SonyEntry.PAIRED
+                station?.sonyId != null -> SonyEntry.ONE_TIME
+                else -> SonyEntry.MANUAL
+            }
+            SonyWifiPlan(target, id = station?.sonyId, station = station, preferred = station?.network?.let { WifiSelection(it) }, entry = entry)
         }
     }
 
@@ -252,8 +257,8 @@ internal class SonyCameraController(
             } else plan.station?.let { endpoint ->
                 endpoint.sonyId?.let { SonyLanCamera(it, endpoint.name, endpoint.host, endpoint.description, endpoint.sonyInfo) }
             }
-            val info = found?.readCapabilities(route)
-            info?.checkImport(config.sonyAccess, requireUxp = plan.cameraId != null)
+            val info = found?.info ?: found?.readCapabilities(route)
+            info?.checkImport(config.sonyAccess, plan.entry, finalCheck = false)
             val address = found?.host ?: config.host.trim().ifEmpty {
                 check(config.mode == CameraMode.AP) { "STA 模式请填相机 IP，或从发现列表选择相机" }
                 network.hotspotAddress(binding, preferDhcp = false)
@@ -287,7 +292,8 @@ internal class SonyCameraController(
             val identity = attempt.verifyCamera(null, null, pairing.id?.let { "sony:$it" })
             pairing.accepted()
             attempt.adopt(CameraMake.SONY, { failed(attempt, it) }) { lease = null; resumeJob = null }
-            lease = WifiLease(route, SonyWifiPlan(route.connection, id = pairing.id), identity, routeId)
+            val plan = SonyWifiPlan(route.connection, id = pairing.id, entry = SonyEntry.MANUAL)
+            lease = WifiLease(route, plan, identity, routeId)
             connected(attempt, identity, route.connection.mode, selection = false, once = false)
         }
     }
@@ -299,8 +305,7 @@ internal class SonyCameraController(
         attempt.progress(ConnectionPhase.PTP, "Wi-Fi 已就绪，正在建立相机传图会话")
         val registration = registration(plan.id, attempt.recovery != null)
         val ptp = sonyPtpLink(route.network, route.host, config.port, config.mode, config.sonyAccess, plan.description,
-            plan.ownsHotspot, plan.selection, attempt::socketFailed, attempt::diagnostic) { info ->
-            info.checkImport(config.sonyAccess, requireUxp = plan.cameraId != null)
+            plan.ownsHotspot, plan.selection, attempt::socketFailed, attempt::diagnostic, plan.entry) { info ->
             val selected = settings.state.value.selectedCamera
             val label = selected?.takeIf { it.id == plan.cameraId }?.name ?: plan.station?.name ?: route.host
             authorize(attempt, registration, info, label)

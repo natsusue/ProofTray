@@ -78,7 +78,8 @@ internal class SonyTransport(
     /** Only retry the camera's own advertised HTTP service. Missing DID fields can still be fetched over PTP. */
     fun imagingViaSsh(known: SonyDescription): SonyDescription {
         val path = known.imagingPath ?: return known
-        if (access == null || known.hasImaging || !path.startsWith('/') || path.startsWith("//") || path.any(Char::isISOControl)) return known
+        if (access == null || !known.needsImaging(SonyEntry.PAIRED)) return known
+        if (!path.startsWith('/') || path.startsWith("//") || path.any(Char::isISOControl)) return known
         val sockets = sockets()
         val document = try {
             openService(sockets, SonyService.HTTP).use { pipe ->
