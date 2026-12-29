@@ -2,6 +2,7 @@ package org.prooftray.app.camera
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -67,6 +68,32 @@ class SonyContentsCatalogTest {
         val cursor = SonyContentsCatalog(card::read) { listOf(1) }.cursor()
         assertTrue(cursor.dates.isEmpty())
         assertFalse(cursor.hasMore)
+    }
+
+    @Test fun differenceStartsAfterLastCompletedCaptureOnTheSameMedia() = runBlocking {
+        var media = "first"
+        val stamp = first - 3_600_000L
+        val completed = mutableMapOf("first" to stamp - 1)
+        val starts = mutableListOf<Long>()
+        val changes = SonyCatalogChanges({ completed[it] ?: first }) { _, _ -> }
+        fun photo(id: Int) = SonyMediaFile(
+            SonyFileRef(1, 7, id), "A:/$id.JPG", 42, 0x3801, 1, stamp, first, stamp, media, 10, 10
+        )
+        suspend fun read() = changes.snapshot(listOf(1), 0) { _, from, count, local ->
+            assertFalse(local)
+            if (count == 1) assertEquals(0L, from) else starts += from
+            SonyContentPage(media, listOf(SonyContentEntry(first, stamp, listOf(photo(1), photo(2)))))
+        }
+        val original = read()
+        assertEquals(setOf(photo(1).ref.id, photo(2).ref.id), original.handles)
+        assertEquals(original.handles, read().handles)
+        completed[media] = stamp
+        assertTrue(read().handles.isEmpty())
+        media = "different"
+        val swapped = read()
+        assertNotEquals(original.revision, swapped.revision)
+        assertTrue(swapped.handles.isEmpty())
+        assertEquals(listOf(stamp, stamp, stamp + 1, first + 1), starts)
     }
 
     @Test fun jumpStartsAtTheExactDateAndSlotThenContinuesInTheChosenDirection() {

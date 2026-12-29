@@ -10,12 +10,12 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import java.io.Closeable
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -45,18 +45,18 @@ internal class SonyGattClient(
         val name = "连接索尼蓝牙并发现服务"
         try {
             val complete = withTimeoutOrNull(if (pairing) 30_000L else 60_000L) {
-                for (attempt in 0..1) {
+                while (true) {
+                    currentCoroutineContext().ensureActive()
                     val result = CompletableDeferred<Unit>()
                     synchronized(this@SonyGattClient) {
                         check(!closed && gatt == null) { "索尼蓝牙连接已结束" }
                         opening = result
-                        gatt = device.connectGatt(context, false, this@SonyGattClient, BluetoothDevice.TRANSPORT_LE)
+                        gatt = device.connectGatt(context, false, this@SonyGattClient)
                             ?: throw sonyGattFailure(name, FailCallback.REASON_REQUEST_FAILED, connecting = true)
                     }
                     try { result.await(); break }
                     catch (error: SonyBluetoothFailure) {
-                        if (attempt != 0 || error.gattStatus !in setOf(8, 62, 133, 147)) throw error
-                        delay(500)
+                        if (error.gattStatus != 62 && error.gattStatus != 133) throw error
                     }
                 }
                 true
@@ -72,6 +72,8 @@ internal class SonyGattClient(
             retire(reason)
         } else if (newState == BluetoothProfile.STATE_CONNECTED && phase == Phase.CONNECTING) {
             phase = Phase.MTU
+            // The registration and control profiles can expose different service tables on the same device.
+            runCatching { BluetoothGatt::class.java.getMethod("refresh").invoke(gatt) }
             try { if (!gatt.requestMtu(158)) discover(gatt) }
             catch (_: SecurityException) { retire(FailCallback.REASON_REQUEST_FAILED) }
         }
@@ -97,7 +99,7 @@ internal class SonyGattClient(
     }
 
     @Synchronized override fun onServiceChanged(gatt: BluetoothGatt) {
-        if (gatt === this.gatt && phase == Phase.READY) retire(FailCallback.REASON_DEVICE_DISCONNECTED)
+        if (gatt === this.gatt) Log.d("ProofTray.Bluetooth", "Sony GATT services changed in $phase")
     }
 
     suspend fun read(item: BluetoothGattCharacteristic, name: String, timeout: Long): ByteArray =
@@ -150,7 +152,7 @@ internal class SonyGattClient(
                 }
             } catch (cancelled: CancellationException) {
                 // Android cannot cancel an individual ATT request. Retire its client before admitting another request.
-                close()
+                synchronized(this) { if (pending?.result === result && !result.isCompleted) close() }
                 throw cancelled
             } finally { synchronized(this) { pending = null } }
         }
@@ -162,12 +164,14 @@ internal class SonyGattClient(
         else request.result.completeExceptionally(sonyGattFailure(request.name, status))
     }
 
+    @Deprecated("Android 12 and earlier supply the result on the characteristic")
     override fun onCharacteristicRead(gatt: BluetoothGatt, item: BluetoothGattCharacteristic, status: Int) =
         received(gatt, item, false, status, item.value ?: byteArrayOf())
     override fun onCharacteristicRead(gatt: BluetoothGatt, item: BluetoothGattCharacteristic, value: ByteArray, status: Int) =
         received(gatt, item, false, status, value)
     override fun onCharacteristicWrite(gatt: BluetoothGatt, item: BluetoothGattCharacteristic, status: Int) = received(gatt, item, true, status)
     override fun onDescriptorWrite(gatt: BluetoothGatt, item: BluetoothGattDescriptor, status: Int) = received(gatt, item, true, status)
+    @Deprecated("Android 12 and earlier supply the notification on the characteristic")
     override fun onCharacteristicChanged(gatt: BluetoothGatt, item: BluetoothGattCharacteristic) {
         item.value?.let { changed(gatt, item, it) }
     }
@@ -175,7 +179,7 @@ internal class SonyGattClient(
     @Synchronized private fun changed(gatt: BluetoothGatt, item: BluetoothGattCharacteristic, value: ByteArray) {
         if (gatt !== this.gatt || !ready) return
         if (Build.VERSION.SDK_INT <= 30 && item.uuid == SERVICE_CHANGED && item.service?.uuid == GATT_SERVICE) {
-            retire(FailCallback.REASON_DEVICE_DISCONNECTED)
+            Log.d("ProofTray.Bluetooth", "Sony GATT services changed in $phase")
         } else listeners[item]?.invoke(value)
     }
 
@@ -198,8 +202,6 @@ internal class SonyGattClient(
         request?.result?.completeExceptionally(failure)
         if (link != null) {
             runCatching { link.disconnect() }
-            // Android may cache only the registration profile during the first bond. Preserve the previous client's best-effort refresh.
-            if (pairing) runCatching { BluetoothGatt::class.java.getMethod("refresh").invoke(link) }
             runCatching { link.close() }
         }
         invalidated(failure)

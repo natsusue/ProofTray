@@ -27,10 +27,40 @@ class SonyAccess internal constructor(internal val user: String, internal val pa
 
 internal object SonyControlData {
     const val COMPANY_ID = 0x012d
+    const val MEDIA_INFO = 0
+    const val BATTERY_INFO = 1
+    const val LENS_INFO = 15
     const val SSH_INFO = 8
     const val ACCESS_POINT = 10
+    const val SMARTPHONE_CONTROL = 11
+    const val WIFI_BAND = 16
     val controlService: UUID = UUID.fromString("8000cc00-cc00-ffff-ffff-ffffffffffff")
     val pairingService: UUID = UUID.fromString("8000ee00-ee00-ffff-ffff-ffffffffffff")
+
+    fun pushReady(data: ByteArray): Boolean? {
+        if (data.size != 4 || data[1] != 0.toByte() || data[2] != 0.toByte()) return null
+        return when (data[3].toInt()) {
+            1 -> false
+            2 -> true
+            else -> null
+        }
+    }
+
+    data class Advertisement(val powered: Boolean?, val backgroundTransfer: Boolean?)
+
+    fun advertisement(data: ByteArray?): Advertisement? {
+        if (data == null || data.size < 9 || data[0] != 3.toByte() || data[1] != 0.toByte()) return null
+        var powered: Boolean? = null
+        var backgroundTransfer: Boolean? = null
+        for (offset in 6..data.size - 3 step 3) {
+            when (data[offset].toInt() and 255) {
+                0 -> break
+                0x21 -> powered = data[offset + 1].toInt() and 0x40 != 0
+                0x23 -> backgroundTransfer = data[offset + 2].toInt() and 0x80 != 0
+            }
+        }
+        return Advertisement(powered, backgroundTransfer)
+    }
 
     /** Android strips the company ID. The six-byte camera header is followed by three-byte function records. */
     fun advertisesPairing(data: ByteArray?, pairingServicePresent: Boolean): Boolean {
@@ -59,6 +89,26 @@ internal object SonyControlData {
         return value.copyOfRange(3, value.size).toString(Charsets.UTF_8).trimEnd('\u0000')
     }
 
+    /** CCA1 describes the infrastructure network, separate from the camera's own CC06 hotspot. */
+    fun networkSsid(value: ByteArray): String? {
+        if (value.size < 6 || value[1] != 0.toByte() || value[2] != 0.toByte() || value[4] != 2.toByte()) return null
+        val end = (value[0].toInt() and 255) + 1
+        val length = value[5].toInt() and 255
+        if (length !in 1..32 || end !in (6 + length)..value.size) return null
+        val bytes = value.copyOfRange(6, 6 + length)
+        val ssid = bytes.toString(Charsets.UTF_8)
+        return ssid.takeIf { it.isNotBlank() && '\u0000' !in it && it.toByteArray().contentEquals(bytes) }
+    }
+
+    /** CC0E is shared by several camera settings. Only type 11 confirms the CCA3 request. */
+    fun smartphoneControlResult(value: ByteArray): Boolean? {
+        if (value.size < 8 || value[0] != 7.toByte() || value[1] != 0.toByte() || value[2] != 11.toByte()) return null
+        return value[3] == 1.toByte()
+    }
+
+    fun requires5GHz(value: ByteArray): Boolean = value.size >= 5 && value[0] == 4.toByte() && value[1] == 0.toByte() &&
+        value[2] == 0.toByte() && value[3] == 2.toByte() && (value[4].toInt() and 3) != 1
+
     fun bssid(value: ByteArray): String? {
         val text = value.toString(Charsets.US_ASCII).trimEnd('\u0000')
         if (!text.matches(Regex("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) || text == "00:00:00:00:00:00" || text == "02:00:00:00:00:00") return null
@@ -72,18 +122,35 @@ internal object SonyControlData {
         val terminated get() = state == 0
     }
 
-    fun wifiStatus(data: ByteArray): WifiStatus? {
+    data class CameraStatus(val wifi: WifiStatus? = null, val imageTransfer: Boolean? = null, val backgroundTransfer: Boolean? = null) {
+        fun merge(newer: CameraStatus) = CameraStatus(newer.wifi ?: wifi, newer.imageTransfer ?: imageTransfer,
+            newer.backgroundTransfer ?: backgroundTransfer)
+
+        fun permitsImport(backgroundSupported: Boolean): Boolean =
+            (if (backgroundSupported) backgroundTransfer else imageTransfer) != false
+    }
+
+    /** CC09 notifications may update only a subset of the fields in the initial read. */
+    fun cameraStatus(data: ByteArray): CameraStatus {
+        var status = CameraStatus()
         var offset = 0
         while (offset + 3 <= data.size) {
             val size = data[offset].toInt() and 255
-            if (size < 2 || size >= data.size - offset) return null
-            if (size >= 4 && data[offset + 1] == 0.toByte() && data[offset + 2] == 1.toByte()) {
-                return WifiStatus(data[offset + 3].toInt() and 255, data[offset + 4].toInt() and 255)
+            if (size < 2 || size >= data.size - offset) break
+            if (size >= 3 && data[offset + 1] == 0.toByte()) {
+                val value = data[offset + 3].toInt() and 255
+                when (data[offset + 2].toInt()) {
+                    1 -> if (size >= 4) status = status.copy(wifi = WifiStatus(value, data[offset + 4].toInt() and 255))
+                    2 -> status = status.copy(imageTransfer = value == 1)
+                    10 -> status = status.copy(backgroundTransfer = value == 1)
+                }
             }
             offset += size + 1
         }
-        return null
+        return status
     }
+
+    fun wifiStatus(data: ByteArray): WifiStatus? = cameraStatus(data).wifi
 
     /** The two-byte type is followed by access state, then three length-prefixed ASCII fields. */
     fun access(value: ByteArray): SonyAccess? {

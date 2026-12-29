@@ -3,6 +3,7 @@ package org.prooftray.app.camera
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -19,6 +21,39 @@ import no.nordicsemi.android.ble.callback.FailCallback
 
 internal fun usesSonySystemPairing(sdk: Int, manufacturer: String): Boolean =
     sdk >= 37 || listOf("OPPO", "OnePlus", "realme").any { manufacturer.contains(it, ignoreCase = true) }
+
+/** Install the listener before EE01 or createBond. A fast confirmation can precede the write callback. */
+@SuppressLint("MissingPermission")
+@Suppress("DEPRECATION")
+internal suspend fun awaitSonyBond(context: Context, device: BluetoothDevice, requestBond: Boolean, start: suspend () -> Unit = {}) {
+    val result = CompletableDeferred<Boolean>()
+    val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE) != device) return
+            when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)) {
+                BluetoothDevice.BOND_BONDED -> result.complete(true)
+                BluetoothDevice.BOND_NONE -> if (intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, 0) == BluetoothDevice.BOND_BONDING) {
+                    result.complete(false)
+                }
+            }
+        }
+    }
+    val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+    if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+    else context.registerReceiver(receiver, filter)
+    try {
+        val accepted = withTimeoutOrNull(30_000) {
+            currentCoroutineContext().ensureActive()
+            start()
+            if (requestBond && device.bondState == BluetoothDevice.BOND_NONE) {
+                check(device.createBond() || device.bondState != BluetoothDevice.BOND_NONE) { "手机未能启动系统配对，请在机身重新打开「智能手机连接」" }
+            }
+            device.bondState == BluetoothDevice.BOND_BONDED || result.await()
+        }
+        check(accepted != null) { "等待系统配对确认超时，请查看手机和机身上的配对请求" }
+        check(accepted && device.bondState == BluetoothDevice.BOND_BONDED) { "系统配对已取消或未获确认，请在两端重新核对配对请求" }
+    } finally { context.unregisterReceiver(receiver) }
+}
 
 /** On the command-based path, let classic discovery start and finish before opening the pairing GATT link. */
 @SuppressLint("MissingPermission")

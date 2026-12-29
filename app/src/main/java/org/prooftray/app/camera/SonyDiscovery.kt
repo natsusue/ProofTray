@@ -26,9 +26,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.Buffer
 import okio.BufferedSource
 import okio.buffer
@@ -42,7 +44,7 @@ private const val SONY_IMAGING_SERVICE = "urn:schemas-sony-com:service:DigitalIm
 private const val DESCRIPTION_LIMIT = 256L * 1024
 private const val SEARCH_INTERVAL_MS = 3000L
 
-internal data class SonyLanCamera(val id: UUID, val name: String, val host: String)
+internal data class SonyLanCamera(val id: UUID, val name: String, val host: String, val service: URI? = null)
 private data class DescriptionLocation(val address: Inet4Address, val uri: URI)
 
 internal fun sonyDescriptionLocation(response: String, sender: String): URI? {
@@ -56,7 +58,7 @@ internal fun sonyDescriptionLocation(response: String, sender: String): URI? {
     return uri.takeIf { it.scheme.equals("http", true) && it.rawUserInfo == null && it.rawFragment == null && (it.port == -1 || it.port in 1..65535) }
 }
 
-internal fun sonyLanCamera(xml: String, host: String): SonyLanCamera? {
+internal fun sonyLanCamera(xml: String, host: String, location: URI? = null): SonyLanCamera? {
     if (xml.contains("<!DOCTYPE", ignoreCase = true)) return null
     val parser = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }.newDocumentBuilder()
     parser.setEntityResolver { _, _ -> throw SAXException("Unexpected external entity in camera description") }
@@ -65,13 +67,18 @@ internal fun sonyLanCamera(xml: String, host: String): SonyLanCamera? {
     fun Element.children(tag: String) = (0 until childNodes.length).asSequence().mapNotNull { childNodes.item(it) as? Element }
         .filter { it.localName == tag }
     val device = root.children("device").firstOrNull() ?: return null
-    val services = device.children("serviceList").flatMap { it.children("service") }.flatMap { it.children("serviceType") }
-    if (services.none { it.textContent.trim().equals(SONY_IMAGING_SERVICE, true) }) return null
+    val service = device.children("serviceList").flatMap { it.children("service") }.firstOrNull { entry ->
+        entry.children("serviceType").any { it.textContent.trim().equals(SONY_IMAGING_SERVICE, true) }
+    } ?: return null
+    val path = service.children("SCPDURL").firstOrNull()?.textContent?.trim().orEmpty()
+    val descriptor = if (location == null || path.isEmpty()) null else runCatching { location.resolve(path) }.getOrNull()?.takeIf {
+        it.scheme.equals("http", true) && it.rawAuthority.equals(location.rawAuthority, true) && it.rawFragment == null && it.rawUserInfo == null
+    }
     fun field(tag: String) = device.children(tag).firstOrNull()?.textContent?.trim().orEmpty()
     val udn = field("UDN")
     if (!udn.startsWith("uuid:", true)) return null
     val id = runCatching { UUID.fromString(udn.substring(5)) }.getOrNull() ?: return null
-    return SonyLanCamera(id, field("friendlyName").ifBlank { field("modelName").ifBlank { "Sony α" } }, host)
+    return SonyLanCamera(id, field("friendlyName").ifBlank { field("modelName").ifBlank { "Sony α" } }, host, descriptor)
 }
 
 private suspend fun Network.resolvesToResponder(host: String, sender: Inet4Address): Boolean {
@@ -88,7 +95,7 @@ private suspend fun Network.resolvesToResponder(host: String, sender: Inet4Addre
 }
 
 /** Read the camera's local HTTP description on its Wi-Fi socket, with no proxy or redirects. */
-private suspend fun loadDescription(network: Network, location: DescriptionLocation): SonyLanCamera? = coroutineScope {
+private suspend fun loadDescription(network: Network, location: DescriptionLocation): String? = coroutineScope {
     val uri = location.uri
     if (!network.resolvesToResponder(uri.host, location.address)) return@coroutineScope null
     network.socketFactory.createSocket().use { socket ->
@@ -100,10 +107,30 @@ private suspend fun loadDescription(network: Network, location: DescriptionLocat
             socket.getOutputStream().write(request.toByteArray(Charsets.US_ASCII))
             val source = socket.source().buffer()
             source.timeout().deadline(3, TimeUnit.SECONDS)
-            val xml = readSonyDescriptionBody(source) ?: return@use null
-            sonyLanCamera(xml, requireNotNull(location.address.hostAddress))
+            readSonyDescriptionBody(source)
         } finally { closer.cancel() }
     }
+}
+
+/** The last six bytes identify the same interface across the BLE network UUID and UPnP UDN namespaces. */
+internal fun sonyNetworkMatches(expected: UUID, advertised: UUID): Boolean {
+    val mask = 0x0000_ffff_ffff_ffffL
+    val address = expected.leastSignificantBits and mask
+    return expected == advertised || (address != 0L && address == (advertised.leastSignificantBits and mask))
+}
+
+/** Match the camera on shared Wi-Fi. Direct connections already select the camera's SSID and BSSID. */
+internal suspend fun findSonyCamera(network: Network, id: UUID?): SonyLanCamera =
+    withTimeoutOrNull(30_000) { discoverSonyCameras(network).first { id == null || sonyNetworkMatches(id, it.id) } }
+        ?: throw IOException("未收到所选索尼机身的设备描述，请检查相机 Wi-Fi 和网络隔离设置")
+
+internal suspend fun SonyLanCamera.readCapabilities(network: Network): SonyDescription? {
+    val uri = service ?: return null
+    val address = InetAddress.getByName(host) as? Inet4Address ?: return null
+    val xml = try { loadDescription(network, DescriptionLocation(address, uri)) } catch (_: IOException) { null } ?: return null
+    return try { sonyDescription(xml.toByteArray()) }
+    catch (_: SAXException) { null }
+    catch (_: IllegalArgumentException) { null }
 }
 
 internal fun readSonyDescriptionBody(source: BufferedSource): String? {
@@ -144,14 +171,15 @@ internal fun discoverSonyCameras(network: Network): Flow<SonyLanCamera> = channe
     repeat(4) {
         launch {
             for (location in locations) {
-                val camera = try { loadDescription(network, location) } catch (_: IOException) { null }
-                if (camera != null) send(camera)
+                val xml = try { loadDescription(network, location) } catch (_: IOException) { null } ?: continue
+                val host = location.address.hostAddress ?: continue
+                sonyLanCamera(xml, host, location.uri)?.let { send(it) }
             }
         }
     }
     try {
         val group = InetAddress.getByName("239.255.255.250")
-        val query = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n"
+        val query = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n"
             .toByteArray(Charsets.US_ASCII)
         DatagramSocket(null).use { socket ->
             network.bindSocket(socket)

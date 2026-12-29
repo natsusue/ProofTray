@@ -17,13 +17,16 @@ class SonyMediaProtocolTest {
         assertTrue(sonyDescription(xml.replace("Disable", "Enable").toByteArray()).usesSdioOpen(emptySet()))
         assertTrue(sonyDescription(xml.replace("3.0", "4.0").toByteArray()).usesSdioOpen(emptySet()))
         assertTrue(sonyDescription(byteArrayOf()).usesSdioOpen(setOf(0x9210)))
+        val secured = sonyDescription("<root><X_SSH_Support>Enable</X_SSH_Support></root>".toByteArray())
+        assertThrows(IllegalStateException::class.java) { secured.checkImport(null) }
+        assertThrows(IllegalStateException::class.java) { SonyDescription(4.0, "Disable", "Enable").checkImport(null) }
     }
 
     private fun scalar(type: Int, enabled: Int, current: ByteArray): SonyScalar {
-        val bytes = ByteBuffer.allocate(6 + current.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+        val bytes = ByteBuffer.allocate(15 + current.size * 2).order(ByteOrder.LITTLE_ENDIAN).putLong(1)
             .putShort(0xd1d4.toShort()).putShort(type.toShort()).put(0).put(enabled.toByte())
-            .put(ByteArray(current.size)).put(current).array()
-        return requireNotNull(sonyScalar(bytes, 0xd1d4))
+            .put(ByteArray(current.size)).put(current).put(0).array()
+        return sonyTransferProperties(bytes, emptySet()).getValue(SONY_SLOT_ONE)
     }
 
     @Test fun readableSlotsUseTheLowWireByteAndAcceptDisplayOnlyProperties() {
@@ -62,9 +65,10 @@ class SonyMediaProtocolTest {
             .put(2).putShort(1).putShort(1).putShort(2).putShort(0).putShort(1)
         val missing = properties.array().copyOf(properties.position())
         ByteBuffer.wrap(missing).order(ByteOrder.LITTLE_ENDIAN).putLong(3)
-        assertNull(sonyTransferModeStatus(missing, setOf(0xd2c1)))
+        assertNull(sonyTransferProperties(missing, setOf(0xd2c1))[SONY_TRANSFER_ENABLED])
         properties.putShort(0xd295.toShort()).putShort(2).put(0).put(1).put(0).put(1).put(0)
-        assertEquals(1L, sonyTransferModeStatus(properties.array().copyOf(properties.position()), setOf(0xd2c1)))
+        val parsed = sonyTransferProperties(properties.array().copyOf(properties.position()), setOf(0xd2c1))
+        assertEquals(1L, parsed[SONY_TRANSFER_ENABLED]?.value)
     }
 
     @Test fun fileSizeReportsRequireAnEnabledSupportedCommandVersion() {
