@@ -13,21 +13,33 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True).strip()
 
 
-def prepare(branch):
-    fields = dict(line.split("=", 1) for line in VERSION_FILE.read_text(encoding="utf-8").splitlines() if line)
+def read_version(contents):
+    fields = dict(line.split("=", 1) for line in contents.splitlines() if line)
     version = fields["versionName"]
     code = int(fields["versionCode"])
-    if not re.fullmatch(r"0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version) or not 0 < code <= 2_100_000_000:
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version) or not 0 < code <= 2_100_000_000:
         raise SystemExit("Invalid Android release version in version.properties")
+    return version, code
 
+
+def prepare(branch):
+    version, code = read_version(VERSION_FILE.read_text(encoding="utf-8"))
     source = git("rev-parse", "HEAD")
     tag = f"v{version}"
     if git("tag", "--points-at", source, "--list", tag) == tag:
         return version, code, False
 
-    series, patch = version.rsplit(".", 1)
-    version = f"{series}.{int(patch) + 1}"
-    code += 1
+    # A version-only release commit already selected the version to sign on this push.
+    explicit = (git("log", "-1", "--format=%s", source) == f"chore(release): {tag}"
+                and git("diff-tree", "--no-commit-id", "--name-only", "-r", source) == VERSION_FILE.name)
+    if explicit:
+        old_version, old_code = read_version(git("show", f"{source}^:{VERSION_FILE.name}"))
+        if code != old_code + 1 or tuple(map(int, version.split("."))) <= tuple(map(int, old_version.split("."))):
+            raise SystemExit("An explicit release must advance versionName and increment versionCode by one")
+    else:
+        series, patch = version.rsplit(".", 1)
+        version = f"{series}.{int(patch) + 1}"
+        code += 1
     if code > 2_100_000_000:
         raise SystemExit("Android versionCode limit reached")
     tag = f"v{version}"
@@ -51,9 +63,10 @@ def prepare(branch):
         return None
     if branch_advanced:
         raise SystemExit("The default branch advanced. Start Release from its latest commit.")
-    VERSION_FILE.write_text(contents, encoding="utf-8")
-    git("-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-        "commit", "--only", "-m", f"chore(release): {tag}", "--", VERSION_FILE.name)
+    if not explicit:
+        VERSION_FILE.write_text(contents, encoding="utf-8")
+        git("-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+            "commit", "--only", "-m", f"chore(release): {tag}", "--", VERSION_FILE.name)
     git("tag", tag)
     return version, code, True
 

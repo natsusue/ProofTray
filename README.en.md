@@ -157,7 +157,12 @@ Configure signing secrets under **Settings → Secrets and variables → Actions
 - `ANDROID_KEYSTORE_BASE64`: Base64-encoded release keystore (key alias `prooftray`).
 - `ANDROID_KEYSTORE_PASSWORD`: Password for both the keystore and key.
 
-Pushing to `master` or manually running the [Release workflow](.github/workflows/release.yml) increments the patch version and `versionCode`, builds a 16 KB page-aligned signed APK plus a complete source archive (including submodules), and publishes it under tag `v<version>`. Rerunning on the same commit reuses its version; pull the version commit before pushing again.
+Pushing to `master` or running the [Release workflow](.github/workflows/release.yml) increments the patch version and `versionCode` by default.
+To select a version, change only `version.properties` in the final commit. Increase `versionName` and increment `versionCode` by one.
+Use the commit title `chore(release): v<version>` so the workflow uses that version directly.
+
+The workflow publishes a 16 KB page-aligned signed APK and a complete source archive (including submodules) under tag `v<version>`.
+Rerunning on the same commit reuses its version. Pull the version commit before pushing again.
 
 </details>
 

@@ -157,7 +157,10 @@ Ubuntu 一键构建与 Log TIFF 测试说明见 [C++ 核心与 Ubuntu 构建说�
 - `ANDROID_KEYSTORE_BASE64`：Base64 编码的发布密钥库（密钥别名 `prooftray`）。
 - `ANDROID_KEYSTORE_PASSWORD`：密钥库与密钥密码。
 
-推送到 `master` 或手动运行 [Release 工作流](.github/workflows/release.yml) 会自动递增补丁版本号与 `versionCode`，生成 16 KB 页对齐的签名 APK 与含子模块的完整源码包，并打上 `v<版本>` 标签。同一提交重跑沿用同一版本，下次推送前请先同步远端版本提交。
+推送到 `master` 或手动运行 [Release 工作流](.github/workflows/release.yml) 时，默认自动递增补丁版本号与 `versionCode`。
+要指定版本，请在最后一次提交中只修改 `version.properties`，提高 `versionName` 并将 `versionCode` 加 1，提交标题使用 `chore(release): v<版本>`。工作流会直接使用该版本。
+
+工作流生成 16 KB 页对齐的签名 APK 与含子模块的完整源码包，并打上 `v<版本>` 标签。同一提交重跑沿用同一版本，下次推送前请先同步远端版本提交。
 
 </details>
 
