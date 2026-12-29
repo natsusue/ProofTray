@@ -83,8 +83,11 @@ internal object RawPreviewExtractor {
             if (bytes.size !in 1..(8 * 1024 * 1024)) return null
             val info = if (exif.isThumbnailCompressed) PreviewImageInfo.read(bytes) ?: return null
                 else PreviewImageInfo(dimensions, "image/rgb")
-            PreviewCandidate(PreviewInput.Thumbnail(bytes, exif.isThumbnailCompressed,
-                exif.orientationTag(ExifInterface.TAG_THUMBNAIL_ORIENTATION)), info, PreviewOrigin.RAW_EMBEDDED)
+            // The thumbnail IFD has its own orientation. Use the public attribute reader and the embedded JPEG as a fallback.
+            val orientation = exif.orientationTag("ThumbnailOrientation") ?: if (exif.isThumbnailCompressed) {
+                runCatching { ExifInterface(bytes.inputStream()).orientationTag() }.getOrNull()
+            } else null
+            PreviewCandidate(PreviewInput.Thumbnail(bytes, exif.isThumbnailCompressed, orientation), info, PreviewOrigin.RAW_EMBEDDED)
         } } catch (_: Exception) { null }
     }
 

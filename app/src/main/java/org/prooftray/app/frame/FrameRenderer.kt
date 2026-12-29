@@ -11,6 +11,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.text.LineBreaker
 import android.text.Layout
 import android.text.Spannable
 import android.text.SpannableStringBuilder
@@ -125,7 +126,7 @@ internal class FrameRenderSession(private val source: Bitmap, private val reposi
         }
         return StaticLayout.Builder.obtain(text, 0, text.length, paint, width).setAlignment(alignment).setIncludePad(false)
             .setLineSpacing(0f, 1.2f).setMaxLines(spec.maxLines).setEllipsize(TextUtils.TruncateAt.END)
-            .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE).build()
+            .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE).setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE).build()
     }
 
     private fun draw(canvas: Canvas, width: Int, height: Int, plan: FrameRenderPlan, logo: String?, opaque: Boolean, cancelled: () -> Unit) {
