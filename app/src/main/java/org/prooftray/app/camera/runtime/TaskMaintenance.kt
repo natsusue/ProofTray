@@ -3,6 +3,8 @@ package org.prooftray.app.camera.runtime
 import kotlinx.coroutines.flow.StateFlow
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.core.storage.PhotoPublication
+import org.prooftray.app.camera.task.FileCheckpoint
+import org.prooftray.app.camera.task.FileIssue
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.camera.task.TaskEdit
 import org.prooftray.app.camera.task.TransferStore
@@ -37,12 +39,17 @@ internal class TaskMaintenance(
         val task = store.tasks.value.firstOrNull { it.id == id } ?: return null
         if (task.status != DownloadStatus.WAITING && task.status != DownloadStatus.CANCELLED) return null
         val checked = reconcile(task) ?: return null
-        if (checked.status == DownloadStatus.COMPLETED || checked.output.review || checked.output.prepared > 0L ||
+        val missing = task.output.issue == FileIssue.MISSING && checked.output.issue == FileIssue.MISSING
+        if (checked.status == DownloadStatus.COMPLETED || (!missing && (checked.output.review || checked.output.prepared > 0L)) ||
             (checked.status == DownloadStatus.CANCELLED && checked.output.uri != null)) return null
         return catalog.admit { records ->
             if (records.none { it == checked }) return@admit TaskEdit(records, null)
+            if (!checked.owner.stable) return@admit TaskEdit(records, null)
             val offer = checked.onDisconnect == ResumeAction.NEW_OFFER
             val ready = checked.copy(status = DownloadStatus.WAITING, cancelRequested = false,
+                output = if (missing) FileCheckpoint() else checked.output,
+                missingUri = if (missing) checked.output.uri else checked.missingUri,
+                variant = if (missing) checked.requested else checked.variant,
                 resume = if (offer) ResumeAction.NEW_OFFER else ResumeAction.RECONNECT,
                 message = if (offer) "请在机身重新发送本批选片" else "等待原机身重新确认相机文件")
             TaskEdit(records.map { if (it.id == id) ready else it }, ready)
@@ -51,7 +58,7 @@ internal class TaskMaintenance(
 
     private suspend fun reconcile(expected: TransferTask, cleanup: Boolean = false): TransferTask? {
         val result = store.execute(expected, 0, local = true) { work ->
-            val task = work.task
+            val task = work.task.recoverCompletedWrite()
             val checked = when {
                 cleanup -> publication.cleanupConfirmed(task)
                 task.needsPublication && !paused.value -> {

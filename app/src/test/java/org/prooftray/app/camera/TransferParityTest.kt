@@ -10,6 +10,12 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.sony.sonyResumeAction
+import org.prooftray.app.camera.task.FileCheckpoint
+import org.prooftray.app.camera.task.ResumeAction
+import org.prooftray.app.camera.task.TransferOwner
+import org.prooftray.app.camera.task.TransferRecordCodec
+import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.data.decodeSettings
 import org.prooftray.app.data.encodeCameras
 import org.prooftray.app.data.encodeSettings
@@ -27,7 +33,8 @@ class TransferParityTest {
     private val asset = PhotoAsset("p", "prooftray-remote://p", "A.ARW", MediaFormat.RAW, 500, sourceId = "camera",
         downloadState = DownloadState.REMOTE, cameraFileKey = "file", cameraContentKey = "item", rating = 3)
     private val photo = RemotePhoto(asset, 245, 1, "camera", "20261201T120000", catalogVersion = 1)
-    private val task = CameraDownload("a", photo, DownloadStatus.RUNNING, received = 200, syncedBytes = 128, batchId = "batch")
+    private val task = TransferTask("a", photo, TransferOwner(CameraMake.SONY, body.id, photo.cameraIdentity), batchId = "batch",
+        status = DownloadStatus.RUNNING, output = FileCheckpoint(synced = 128), onDisconnect = sonyResumeAction(photo, false))
     private val large = DownloadVariant.CAMERA_JPEG_8MP
     private val small = DownloadVariant.CAMERA_JPEG
 
@@ -49,9 +56,9 @@ class TransferParityTest {
     @Test fun recoveryRechecksUserIntentWhileWaitingForTheOriginalNetwork() {
         val owner = WifiRecoveryOwner("camera", body.id, 1000, false, false)
         val options = AppSettings().withCamera(body).copy(keepSonyWifi = true)
-        val waiting = CameraState(connecting = true, recovering = true, connectionMake = CameraMake.SONY, tasks = listOf(task))
-        assertTrue(owner.canContinue(waiting, options, false))
-        assertFalse(owner.canContinue(waiting.copy(tasks = emptyList()), options, false))
+        val waiting = CameraState(connecting = true, recovering = true, connectionMake = CameraMake.SONY)
+        assertTrue(owner.canContinue(waiting, options, false, pending = task.canTransfer))
+        assertFalse(owner.canContinue(waiting, options, false, pending = false))
         assertFalse(owner.canContinue(waiting.copy(paused = true), options, true))
         assertFalse(owner.canContinue(waiting.copy(manuallyDisconnected = true), options, true))
         assertFalse(owner.canContinue(waiting, options.copy(selectedCameraId = "second"), true))
@@ -76,28 +83,28 @@ class TransferParityTest {
     }
 
     @Test fun foregroundAndBackgroundRecoveryRespectExplicitSettingsAndTheSecondFailureLimit() {
-        val active = CameraState(connected = true, make = CameraMake.SONY, sourceId = "camera", activeCameraId = body.id, tasks = listOf(task))
+        val active = CameraState(connected = true, make = CameraMake.SONY, sourceId = "camera", activeCameraId = body.id)
         val owner = WifiRecoveryOwner("camera", body.id, 1000, true, false)
         val settings = AppSettings().withCamera(body)
         val lost = java.net.SocketTimeoutException()
         assertFalse(owner.allows(active, settings, true, 60_999, lost))
         assertTrue(owner.allows(active, settings, true, 61_000, lost))
         assertFalse(owner.allows(active, settings, false, 61_000, lost))
-        assertTrue(owner.allows(active, settings.copy(keepSonyWifi = true), false, 61_000, lost))
-        assertFalse(owner.allows(active.copy(tasks = listOf(task.copy(cancelRequested = true))), settings.copy(keepSonyWifi = true),
-            false, 61_000, lost))
+        assertTrue(owner.allows(active, settings.copy(keepSonyWifi = true), false, 61_000, lost, pending = task.canTransfer))
+        assertFalse(owner.allows(active, settings.copy(keepSonyWifi = true), false, 61_000, lost,
+            pending = task.copy(cancelRequested = true).canTransfer))
         assertFalse(settings.keepWifiInBackground(CameraMake.NIKON, CameraMode.AP))
         assertTrue(settings.keepWifiInBackground(CameraMake.NIKON, CameraMode.STA))
     }
 
     @Test fun onlyInterruptedManualContentsTransfersWaitForBatchConfirmation() {
-        val paused = task.awaitSource()
-        assertTrue(paused.confirmResume)
-        assertFalse(paused.resumeOnConnect)
+        val paused = task.waitForSource()
+        assertTrue(paused.snapshot().confirmResume)
+        assertEquals(ResumeAction.CONFIRM_BATCH, paused.resume)
         assertFalse(paused.canClearHistory)
-        assertTrue(decodeCameraDownload(encodeCameraDownload(paused)).confirmResume)
-        assertTrue(task.copy(automatic = true).awaitSource().resumeOnConnect)
-        assertFalse(task.copy(photo = photo.copy(selectionStamp = 4L)).awaitSource().confirmResume)
+        assertTrue(TransferRecordCodec.decode(TransferRecordCodec.encode(paused)).snapshot().confirmResume)
+        assertEquals(ResumeAction.RECONNECT, sonyResumeAction(photo, true))
+        assertEquals(ResumeAction.NEW_OFFER, sonyResumeAction(photo.copy(selectionStamp = 4L), true))
     }
 
     @Test fun sonySettingsArePerBodyAndIndependentFromNikon() {
@@ -158,7 +165,7 @@ class TransferParityTest {
         val writer = CameraStatusWriter()
         val reader = CameraStatusReader()
         val original = CameraState(connected = true, catalogBatchSize = null, sourceId = "camera", generation = 18,
-            tasks = List(136) { task.copy(id = "job-$it") }, catalogIds = (0..4800).map { "item-$it" }.toSet(),
+            tasks = List(136) { task.copy(id = "job-$it").snapshot(200) }, catalogIds = (0..4800).map { "item-$it" }.toSet(),
             catalogDates = listOf(SonyCaptureDay(1, 1000)), sonyBatch = 4, wifiMode = CameraMode.STA, sonyTransferReady = true)
         suspend fun roundTrip(input: CameraState): Int {
             val received = mutableListOf<CameraState>()
@@ -175,8 +182,8 @@ class TransferParityTest {
         val progressed = original.copy(tasks = original.tasks.toMutableList().apply { this[3] = this[3].copy(received = 247) })
         assertEquals(1, roundTrip(progressed))
         assertEquals(0, roundTrip(CameraState()))
-        val restored = decodeCameraDownload(encodeCameraDownload(task))
-        assertEquals(128L, restored.received)
+        val restored = TransferRecordCodec.decode(TransferRecordCodec.encode(task))
+        assertEquals(128L, restored.output.synced)
         assertEquals(1, restored.photo.catalogVersion)
         assertEquals("batch", restored.batchId)
         assertThrows(CameraFileChanged::class.java) { validateCameraFile(photo, photo.copy(catalogVersion = 2), true) }

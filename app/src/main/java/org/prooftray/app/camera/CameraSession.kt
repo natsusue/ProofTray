@@ -12,9 +12,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import org.prooftray.app.camera.runtime.WifiScheduler
+import org.prooftray.app.camera.runtime.WifiTransfers
 
 /** A generation owns all of its jobs, dialog replies and sockets, including during a blocking handshake. */
 internal class CameraSession(
@@ -24,6 +27,8 @@ internal class CameraSession(
         private set
     val scope = CoroutineScope(host.scope.coroutineContext + SupervisorJob(host.scope.coroutineContext[Job]))
     @Volatile var link: PtpLink? = null
+        private set
+    @Volatile var scheduler: WifiScheduler? = null
         private set
     var onRetire: () -> Unit = {}
     var beforeDisconnect: () -> Unit = {}
@@ -157,17 +162,34 @@ internal class CameraSession(
         checkCurrent()
     }
 
-    fun publish(identity: CameraIdentity, mode: CameraMode, decorate: (CameraState) -> CameraState = { it }): CameraBrowseSession = locked {
+    fun publish(
+        identity: CameraIdentity, mode: CameraMode, create: (WifiTransfers) -> WifiScheduler, decorate: (CameraState) -> CameraState = { it }
+    ): CameraBrowseSession = locked {
         val session = checkNotNull(link?.takeIf { it.connected }) { "连接已取消或会话已结束" }
         val device = session.device
+        check(scheduler == null)
+        val browse = CameraBrowseSession(session, identity.source, device.optString("model"), generation)
+        val owner = create(WifiTransfers(host, host.imports, browse, identity.id))
+        scheduler = owner
         host.state.update { decorate(it.copy(connected = true, connecting = false, busy = false, connectionPhase = ConnectionPhase.READY,
             cameraName = device.optString("model"), connectionMake = session.make, make = session.make, stage = "已连接，可导入原片",
             recovering = false, wifiMode = mode, sourceId = identity.source, activeCameraId = identity.id, generation = generation,
             indexed = 0, total = 0, hasMore = false, catalogIds = emptySet(), protocolDiagnostic = null, message = null)) }
-        host.downloads.wake()
+        scope.launch {
+            while (owner.access.live) {
+                try {
+                    owner.run()
+                    break
+                } catch (stop: CancellationException) { throw stop }
+                catch (error: Exception) {
+                    host.imports.storageFailure(error)
+                    host.imports.paused.first { !it }
+                }
+            }
+        }
         host.ready()
         Log.i("ProofTray.Camera", "connect stage=ready; model=${device.optString("model")}; firmware=${device.optString("version")}")
-        CameraBrowseSession(session, identity.source, device.optString("model"), generation)
+        browse
     }
 
     fun report(watching: Boolean, message: String) {
@@ -195,7 +217,7 @@ internal class CameraSession(
         }
         val previous = host.state.value
         val lost = error is CameraNetworkLost
-        val details = previous.connectionDetails(link?.trace, error.javaClass.simpleName)
+        val details = previous.connectionDetails(link?.trace, error.javaClass.simpleName, host.transfers.value)
         Log.w("ProofTray.Camera", details)
         val message = if (previous.connected && !lost && error !is PtpResponseException && error !is PtpInitFailure) {
             "相机传图会话已中断，请重新连接后重试"

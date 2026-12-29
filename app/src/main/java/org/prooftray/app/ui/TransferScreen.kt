@@ -2,7 +2,6 @@ package org.prooftray.app.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,11 +14,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -40,16 +40,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import org.prooftray.app.camera.CameraDownload
+import java.util.Locale
 import org.prooftray.app.camera.DownloadChannel
 import org.prooftray.app.camera.DownloadStatus
+import org.prooftray.app.camera.task.TransferUiState
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.ExportDestination
 import org.prooftray.app.domain.ExportStatus
 import org.prooftray.app.domain.ExportTask
-import org.prooftray.app.domain.ExportDestination
 import org.prooftray.app.domain.PhotoAsset
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,10 +107,11 @@ internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenA
             }) { Text((if (paused) "继续" else "暂停") + if (downloads) "导入" else "导出") }
             if (clearable > 0) TextButton(onClick = { clearing = true }) { Text("清理记录") }
         }
-        if (view == TaskView.FAILED && visibleCount > 0) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        if (view == TaskView.FAILED && visibleCount > 0 && (!downloads || downloadRows.any { it.canRetry })) Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.End) {
             TextButton(onClick = {
-                val ids = if (downloads) downloadRows.map { it.id } else exportRows.map { it.id }
+                val ids = if (downloads) downloadRows.filter { it.canRetry }.map { it.id } else exportRows.map { it.id }
                 ids.forEach(controls.onRetry)
             }) { Text("全部重试") }
         }
@@ -125,7 +126,7 @@ internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenA
             }
         } else LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
             if (downloads) items(downloadRows, key = { it.id }) { task ->
-                val sourceAsset = assetsById[task.photo.asset.id] ?: task.photo.asset
+                val sourceAsset = assetsById[task.asset.id] ?: task.asset
                 val thumbnail = if (task.status == DownloadStatus.COMPLETED && task.outputUri != null) {
                     assetsByUri[task.outputUri] ?: sourceAsset.copy(uri = task.outputUri, downloadState = DownloadState.DOWNLOADED,
                         format = if (task.variant != DownloadVariant.ORIGINAL) task.portableFormat else sourceAsset.format)
@@ -177,7 +178,7 @@ private fun TaskRow(
 }
 
 @Composable
-private fun DownloadRow(task: CameraDownload, thumbnail: PhotoAsset, actions: TaskQueueActions, onOpenOutput: (String) -> Unit) {
+private fun DownloadRow(task: TransferUiState, thumbnail: PhotoAsset, actions: TaskQueueActions, onOpenOutput: (String) -> Unit) {
     var confirming by remember(task.id) { mutableStateOf(false) }
     if (confirming && task.status != DownloadStatus.COMPLETED) {
         AlertDialog(onDismissRequest = { confirming = false }, title = { Text("取消导入并清理未完成的副本？") },
@@ -196,7 +197,7 @@ private fun DownloadRow(task: CameraDownload, thumbnail: PhotoAsset, actions: Ta
         DownloadStatus.CANCELLED -> "已取消"
     }
     val channel = if (task.channel == DownloadChannel.BLUETOOTH) "蓝牙" else "Wi-Fi"
-    val showReason = waiting || (task.status == DownloadStatus.CANCELLED && task.outputUri != null) ||
+    val showReason = waiting || task.cleanupAvailable ||
         (task.status == DownloadStatus.COMPLETED && task.variant != task.requestedVariant)
     val detail = if (showReason) task.message else {
         val size = if (task.expectedBytes > 0) " · ${bytes(task.received)} / ${bytes(task.expectedBytes)}" else ""
@@ -204,18 +205,18 @@ private fun DownloadRow(task: CameraDownload, thumbnail: PhotoAsset, actions: Ta
     }
     val progress = if (running && task.expectedBytes > 0) (task.received.toDouble() / task.expectedBytes).toFloat().coerceAtMost(0.99f) else null
     val open = task.outputUri?.takeIf { task.status == DownloadStatus.COMPLETED }?.let { uri -> { onOpenOutput(uri) } }
-    TaskRow(thumbnail, task.photo.asset.name, status, detail.replace("下载", "导入").replace("原图", "原片"), failed, progress, open) {
+    TaskRow(thumbnail, task.asset.name, status, detail.replace("下载", "导入").replace("原图", "原片"), failed, progress, open) {
         when (task.status) {
             DownloadStatus.WAITING -> Row(verticalAlignment = Alignment.CenterVertically) {
-                if (task.photo.selectionStamp == null || task.protectedOutput) {
-                    TextButton(onClick = { actions.onRetry(task.id) }) { Text("重试") }
+                if (task.canRetry) {
+                    TextButton(onClick = { actions.onRetry(task.id) }) { Text(if (task.confirmResume) "继续" else "重试") }
                 }
                 IconButton(onClick = { confirming = true }) { AppIcon(AppGlyph.CLOSE, "取消任务并清理未完成副本") }
             }
             DownloadStatus.QUEUED, DownloadStatus.RUNNING -> TextButton(onClick = { confirming = true }) { Text("取消") }
-            DownloadStatus.CANCELLED -> if (task.outputUri != null) {
+            DownloadStatus.CANCELLED -> if (task.cleanupAvailable) {
                 TextButton(onClick = { confirming = true }) { Text("清理副本") }
-            } else TextButton(onClick = { actions.onRetry(task.id) }) { Text("重试") }
+            } else if (task.canRetry) TextButton(onClick = { actions.onRetry(task.id) }) { Text("重试") }
             DownloadStatus.COMPLETED -> Unit
         }
     }

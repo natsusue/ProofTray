@@ -79,24 +79,23 @@ internal fun recoverableWifiFailure(error: Throwable): Boolean {
 internal data class WifiRecoveryOwner(
     val sourceId: String, val selectedId: String?, val connectedAt: Long, val recovered: Boolean, val registration: Boolean
 ) {
-    fun allows(camera: CameraState, options: AppSettings, foreground: Boolean, now: Long, error: Throwable): Boolean {
+    fun allows(camera: CameraState, options: AppSettings, foreground: Boolean, now: Long, error: Throwable,
+        pending: Boolean = false): Boolean {
         if (!camera.connected || camera.sourceId != sourceId || !camera.matchesSelection(options.selectedCamera)) return false
-        if (!recoverableWifiFailure(error) || !eligible(camera, options, foreground, camera.make)) return false
+        if (!recoverableWifiFailure(error) || !eligible(camera, options, foreground, camera.make, pending)) return false
         if (recovered && now - connectedAt < 60_000L) return false
         return true
     }
 
-    fun canContinue(camera: CameraState, options: AppSettings, foreground: Boolean): Boolean =
-        camera.recovering && eligible(camera, options, foreground, camera.connectionMake)
+    fun canContinue(camera: CameraState, options: AppSettings, foreground: Boolean, pending: Boolean = false): Boolean =
+        camera.recovering && eligible(camera, options, foreground, camera.connectionMake, pending)
 
-    private fun eligible(camera: CameraState, options: AppSettings, foreground: Boolean, make: CameraMake): Boolean {
+    private fun eligible(camera: CameraState, options: AppSettings, foreground: Boolean, make: CameraMake, pending: Boolean): Boolean {
         if (registration || camera.paused || camera.manuallyDisconnected || selectedId != options.selectedCameraId) return false
         if (sourceId.isBlank() || sourceId.startsWith("session:")) return false
         if (foreground) return true
         if (!options.keepWifiInBackground(make, camera.wifiMode)) return false
-        return options.automaticEnabled || camera.tasks.any {
-            it.pending && !it.cancelRequested && !it.protectedOutput && it.channel == DownloadChannel.WIFI && it.photo.cameraIdentity == sourceId
-        }
+        return options.automaticEnabled || pending
     }
 }
 

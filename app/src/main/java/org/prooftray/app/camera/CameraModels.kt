@@ -1,8 +1,7 @@
 package org.prooftray.app.camera
 
 import java.util.UUID
-import org.prooftray.app.domain.DownloadVariant
-import org.prooftray.app.domain.MediaFormat
+import org.prooftray.app.camera.task.TransferUiState
 import org.prooftray.app.domain.PhotoAsset
 
 enum class CameraMode { AP, STA }
@@ -40,7 +39,7 @@ data class CameraConnection(
 data class CameraState(
     val connected: Boolean = false, val busy: Boolean = false, val cameraName: String = "",
     val stage: String = "相机未连接", val indexed: Int = 0, val total: Int = 0,
-    val message: String? = null, val tasks: List<CameraDownload> = emptyList(), val paused: Boolean = false,
+    val message: String? = null, val tasks: List<TransferUiState> = emptyList(), val paused: Boolean = false,
     val sourceId: String = "", val generation: Int = 0,
     val catalogBatchSize: Int? = CatalogBatchSize.DEFAULT, val hasMore: Boolean = false, val catalogIds: Set<String> = emptySet(),
     val catalogStopped: Boolean = false, val catalogError: String? = null, val catalogReadId: Long = 0,
@@ -64,23 +63,6 @@ data class RemotePhoto(val asset: PhotoAsset, val handle: Long, val storage: Lon
                        val selectionStamp: Long? = null, val volume: String? = null, val catalogVersion: Int? = null)
 enum class DownloadStatus { QUEUED, RUNNING, WAITING, COMPLETED, CANCELLED }
 enum class DownloadChannel { WIFI, BLUETOOTH }
-data class CameraDownload(
-    val id: String, val photo: RemotePhoto, val status: DownloadStatus = DownloadStatus.QUEUED,
-    val received: Long = 0, val outputUri: String? = null, val message: String = "等待导入",
-    val variant: DownloadVariant = DownloadVariant.ORIGINAL, val automatic: Boolean = false, val payloadBytes: Long = 0,
-    val channel: DownloadChannel = DownloadChannel.WIFI, val outputStamp: String? = null, val preparedBytes: Long = 0,
-    val resumeOnConnect: Boolean = false, val cancelRequested: Boolean = false, val protectedOutput: Boolean = false,
-    val portableFormat: MediaFormat = MediaFormat.JPEG, val syncedBytes: Long = received, val requestedVariant: DownloadVariant = variant,
-    val batchId: String = id, val confirmResume: Boolean = false
-) {
-    val expectedBytes: Long get() = if (variant == DownloadVariant.ORIGINAL) photo.asset.sizeBytes else payloadBytes
-    val pending: Boolean get() = status == DownloadStatus.QUEUED || status == DownloadStatus.RUNNING || status == DownloadStatus.WAITING
-    val awaitingResume: Boolean get() = status == DownloadStatus.WAITING && !protectedOutput &&
-        (confirmResume || resumeOnConnect || preparedBytes > 0L || (photo.selectionStamp != null && !photo.cameraIdentity.startsWith("session:")))
-    val canClearHistory: Boolean get() = status == DownloadStatus.COMPLETED ||
-        (status in setOf(DownloadStatus.WAITING, DownloadStatus.CANCELLED) && outputUri == null && !awaitingResume && !protectedOutput)
-}
-
 data class AutoDownloadState(
     val watching: Boolean = false, val message: String = "自动导入未开启", val lastCheckMillis: Long = 0,
     val checking: Boolean = false, val lastCheckResult: String = "", val transferring: Boolean = false

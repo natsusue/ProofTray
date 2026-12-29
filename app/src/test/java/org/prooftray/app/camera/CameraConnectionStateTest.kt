@@ -5,6 +5,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.task.FileCheckpoint
+import org.prooftray.app.camera.task.TransferOwner
+import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.SavedCamera
@@ -73,7 +76,9 @@ class CameraConnectionStateTest {
     @Test fun lostConnectionPreservesTransferCheckpointAndPauseChoice() {
         val asset = PhotoAsset("photo", "content://media/external/file/7", "test.nef", MediaFormat.RAW)
         val photo = RemotePhoto(asset, 42, 1, "test-camera", "")
-        val task = CameraDownload("task", photo, received = 262144, outputUri = "content://media/external/file/8")
+        val task = TransferTask("task", photo, TransferOwner(CameraMake.NIKON, null, "test-camera"),
+            output = FileCheckpoint(uri = "content://media/external/file/8", synced = 262144)).snapshot()
+        assertEquals(null, task.outputUri)
         val state = CameraState(connected = true, busy = true, tasks = listOf(task), paused = true, generation = 2)
         val disconnected = state.disconnected(3, "网络中断")
         assertEquals(state.tasks, disconnected.tasks)

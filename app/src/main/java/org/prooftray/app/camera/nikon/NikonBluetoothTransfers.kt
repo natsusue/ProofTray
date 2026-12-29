@@ -3,6 +3,7 @@ package org.prooftray.app.camera.nikon
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import org.prooftray.app.camera.BluetoothLinkFailure
+import org.prooftray.app.camera.CameraOutputException
 import org.prooftray.app.camera.DownloadChannel
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.NikonReceivedImage
@@ -87,7 +88,7 @@ internal class NikonBluetoothTransfers(
         return when (result.task.status) {
             DownloadStatus.COMPLETED -> result.task.outputAsset().id
             DownloadStatus.CANCELLED -> throw CancellationException("蓝牙导入已取消")
-            else -> throw result.failure ?: IllegalStateException(result.task.message)
+            else -> throw result.failure ?: CameraOutputException(result.task.message)
         }
     }
 }

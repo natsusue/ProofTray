@@ -12,10 +12,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.prooftray.app.camera.nikon.NikonWifiTransfers
+import org.prooftray.app.camera.runtime.CameraImports
+import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.AppSettings
 import org.prooftray.app.domain.AutoDownloadKind
-import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SavedCamera
 
 internal class NikonReports {
@@ -30,8 +32,7 @@ internal interface NikonTransferHost {
     fun wifiSession(): CameraBrowseSession?
     fun clientIdentity(): ByteArray
     suspend fun reconnectBluetooth(camera: BleCamera, cameraId: String)
-    suspend fun receiveBluetooth(photo: RemotePhoto, variant: DownloadVariant, receive: () -> NikonReceivedImage): String
-    fun announceImports(count: Int, photoId: String, automatic: Boolean)
+    val imports: CameraImports
 }
 
 /** Owns Nikon control, classic transfer, radio handoff, PTP registration and recovery. */
@@ -64,9 +65,7 @@ internal class NikonCameraController(
 
     override fun wifiSession() = host.wifiSession()
     override fun clientIdentity() = identities.bleIdentity() ?: error("请先完成本应用的 BLE 配对")
-    override suspend fun receiveBluetooth(photo: RemotePhoto, variant: DownloadVariant, receive: () -> NikonReceivedImage) =
-        host.downloads.receiveBluetooth(photo, variant, receive)
-    override fun announceImports(count: Int, photoId: String, automatic: Boolean) = host.downloads.announceImports(count, photoId, automatic)
+    override val imports get() = host.imports
 
     override suspend fun reconnectBluetooth(camera: BleCamera, cameraId: String) {
         currentCoroutineContext().ensureActive()
@@ -268,7 +267,7 @@ internal class NikonCameraController(
     }
 
     private fun connected(attempt: CameraSession, identity: CameraIdentity, mode: CameraMode) {
-        val session = attempt.publish(identity, mode) { it.copy(nikonWmu = attempt.link?.nikon?.wmu == true) }
+        val session = attempt.publish(identity, mode, ::NikonWifiTransfers) { it.copy(nikonWmu = attempt.link?.nikon?.wmu == true) }
         val automation = NikonWifiAutomation(host, settings, PhotoRepository.get(context), attempt::report)
         attempt.watch(session, automation::run)
         host.refreshBrowser()
@@ -348,7 +347,9 @@ internal class NikonCameraController(
     fun assignBluetoothDevice(cameraId: String?, address: String, name: String, control: Boolean) {
         val camera = state.value
         check(!host.changingSelection && !camera.connected && !camera.connecting && !ble.state.value.pairingInProgress &&
-            !automatic.value.transferring && camera.tasks.none { it.status == DownloadStatus.RUNNING }) { "请先结束相机连接和传输" }
+            !automatic.value.transferring && host.transfers.value.none { it.status == DownloadStatus.RUNNING }) {
+            "请先结束相机连接和传输"
+        }
         check(settings.state.value.selectedCameraId == cameraId) { "所选机身已变化" }
         if (control) { host.retry = null; host.retire() }
         disconnectControl()
@@ -404,12 +405,13 @@ internal class NikonCameraController(
         }
     }
 
-    fun checkBluetoothTransfers(expectedSource: String? = null) {
+    fun checkBluetoothTransfers(retry: TransferTask? = null) {
+        val expectedSource = retry?.owner?.sourceId
         if (host.changingSelection) return
         val saved = settings.state.value
         val sourceAddress = expectedSource?.takeIf { it.startsWith("bluetooth:") }?.removePrefix("bluetooth:")
         val anotherSource = expectedSource != null && saved.cameras.any { it.id != saved.selectedCameraId && it.wifiSourceId == expectedSource }
-        if (saved.controlAddress.isBlank() || anotherSource ||
+        if (saved.controlAddress.isBlank() || anotherSource || (retry?.owner?.cameraId != null && retry.owner.cameraId != saved.selectedCameraId) ||
             (sourceAddress != null && !sourceAddress.equals(saved.transferAddress, true))) {
             if (expectedSource != null) mutableState.update { it.copy(message = "请先选择此任务原来的尼康机身") }
             return
@@ -429,7 +431,7 @@ internal class NikonCameraController(
                 nikonImports.manualProgress("正在检查已关联相机的控制连接")
                 awaitSavedControl("请先在设备设置中选择相机的 BLE 控制设备") { nikonImports.manualProgress("正在重新发现并连接已关联相机") }
                 nikonImports.manualProgress("正在等待蓝牙通道并检查待传照片")
-                result = nikonImports.checkBluetoothOnce(expectedSource)
+                result = nikonImports.checkBluetoothOnce(retry)
             } catch (stop: CancellationException) { throw stop }
             catch (error: Exception) {
                 Log.w("ProofTray.Bluetooth", "manual transfer check failed", error)

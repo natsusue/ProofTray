@@ -208,7 +208,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val ids = assets.mapTo(hashSetOf()) { it.id }
         val uris = assets.mapTo(hashSetOf()) { it.uri }
         val exporting = current.tasks.any { it.asset.uri in uris && it.status in setOf(ExportStatus.QUEUED, ExportStatus.RUNNING) }
-        val downloading = current.camera.tasks.any { it.pending && it.photo.asset.id in ids }
+        val downloading = current.camera.tasks.any { it.pending && it.asset.id in ids }
         if (exporting || downloading) { showError("所选照片还有传输或导出任务，请先完成或取消任务"); return false }
         if (assets.isEmpty() || assets.any { it.downloadState != DownloadState.DOWNLOADED }) {
             showError("只能删除已经保存在手机上的文件"); return false

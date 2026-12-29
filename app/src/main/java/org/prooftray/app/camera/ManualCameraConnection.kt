@@ -5,6 +5,7 @@ import java.util.UUID
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import org.prooftray.app.camera.runtime.StandardWifiTransfers
 import org.prooftray.app.data.PhotoRepository
 
 /** A bare IP has no vendor until GetDeviceInfo. Keep its direct socket and route the identified session once. */
@@ -61,7 +62,7 @@ internal class ManualCameraConnection(
             val routeId = host.network.routeId(route.binding)
             val identity = attempt.verifyCamera(null, null)
             lease = WifiLease(route, null, identity, routeId)
-            val session = attempt.publish(identity, config.mode)
+            val session = attempt.publish(identity, config.mode, ::StandardWifiTransfers)
             val receiver = CameraObjectReceiver(host, host.settings, PhotoRepository.get(host.context), attempt::report)
             attempt.watch(session) {
                 host.settings.state.map { it.originalWifiPolicy() }.distinctUntilChanged().collectLatest { policy ->

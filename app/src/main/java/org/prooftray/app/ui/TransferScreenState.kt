@@ -1,13 +1,13 @@
 package org.prooftray.app.ui
 
-import org.prooftray.app.camera.CameraDownload
 import org.prooftray.app.camera.DownloadStatus
+import org.prooftray.app.camera.task.TransferUiState
 import org.prooftray.app.domain.ExportStatus
 import org.prooftray.app.domain.ExportTask
 import org.prooftray.app.domain.PhotoAsset
 
 internal data class TransferScreenState(
-    val downloads: List<CameraDownload>, val exports: List<ExportTask>, val assets: List<PhotoAsset>,
+    val downloads: List<TransferUiState>, val exports: List<ExportTask>, val assets: List<PhotoAsset>,
     val downloadsPaused: Boolean, val exportsPaused: Boolean
 )
 
@@ -24,7 +24,7 @@ internal enum class TaskView(val label: String) {
     ALL("全部"), ACTIVE("进行中"), AWAITING("等待恢复"), FAILED("需重试"), COMPLETED("已完成"), CANCELLED("已取消")
 }
 
-internal fun CameraDownload.taskView(): TaskView = if (awaitingResume) TaskView.AWAITING else status.taskView()
+internal fun TransferUiState.taskView(): TaskView = if (awaitingResume) TaskView.AWAITING else status.taskView()
 
 internal fun DownloadStatus.taskView(): TaskView = when (this) {
     DownloadStatus.QUEUED, DownloadStatus.RUNNING -> TaskView.ACTIVE

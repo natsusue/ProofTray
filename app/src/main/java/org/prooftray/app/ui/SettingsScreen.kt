@@ -201,7 +201,8 @@ private fun SonyTransferOptions(state: LibraryUiState, actions: LibraryActions) 
 @Composable
 private fun ImportHistoryControl(state: LibraryUiState, onClear: () -> Unit) {
     var confirming by rememberSaveable { mutableStateOf(false) }
-    val reason = if (state.clearingImportHistory) "正在清除导入历史" else importHistoryBlockReason(state.camera.tasks, state.automatic)
+    val reason = if (state.clearingImportHistory) "正在清除导入历史"
+        else importHistoryBlockReason(state.camera.tasks.asSequence().map { it.status }, state.automatic)
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         TextButton(onClick = { confirming = true }, enabled = reason == null,
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text("清除导入历史") }

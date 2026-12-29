@@ -120,16 +120,8 @@ internal class SonyAutomation(
             }.distinctBy { policy.key(it.asset) ?: it.asset.id }
             if (pending.isNotEmpty()) {
                 differenceStatus(true, "正在接收索尼差量照片")
-                // One snapshot, one batch. The queue releases the mode only after this whole set finishes.
-                host.enqueueWifi(session, pending, policy.variant)
-                val ids = pending.mapTo(hashSetOf()) { it.asset.id }
-                val result = host.camera.first { camera ->
-                    camera.generation != session.generation || !camera.connected || camera.tasks.none {
-                        it.photo.asset.id in ids && it.variant == policy.variant &&
-                            (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
-                    }
-                }
-                if (result.generation != session.generation || !result.connected) return
+                host.transfers(session).difference(pending, policy.variant)
+                if (host.wifiSession()?.link !== link) return
             }
             if (!link.connected || revision != link.catalogRevision) continue
             val saved = repository.importedKeys()

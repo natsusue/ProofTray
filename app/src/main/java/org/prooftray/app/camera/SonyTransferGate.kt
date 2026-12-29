@@ -35,7 +35,6 @@ internal class SonyTransferGate {
         if (queuedPull.getAndSet(false)) wakeDownloads()
     }
 
-    fun accepts(task: CameraDownload) = accepts(task.photo, task.variant, task.batchId)
     fun accepts(task: TransferTask) = accepts(task.photo, task.requested, task.batchId)
 
     private fun accepts(photo: RemotePhoto, size: DownloadVariant, batch: String): Boolean {

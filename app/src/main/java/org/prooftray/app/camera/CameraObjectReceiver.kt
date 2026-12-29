@@ -3,8 +3,11 @@ package org.prooftray.app.camera
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.AppSettings
@@ -82,13 +85,17 @@ internal class CameraObjectReceiver(
                 }
                 if (timeout == null && link.protocol.catalogDegraded) {
                     val caller = currentCoroutineContext()
-                    fun idle(camera: CameraState) = !camera.busy && !camera.paused && camera.tasks.none {
+                    fun idle(camera: CameraState, tasks: List<TransferTask>) = !camera.busy && !camera.paused && tasks.none {
                         it.channel == DownloadChannel.WIFI && it.status == DownloadStatus.RUNNING
                     }
-                    host.camera.first { it.generation != session.generation || !it.connected || it.connecting || idle(it) }
+                    combine(host.camera, host.transfers) { camera, tasks ->
+                        camera.generation != session.generation || !camera.connected || camera.connecting || idle(camera, tasks)
+                    }.first { it }
                     if (host.wifiSession()?.link !== link) return
                     report(true, "正在恢复机身事件通道")
-                    if (link.protocol.restoreEvents { caller.isActive && idle(host.camera.value) && host.wifiSession()?.link === link }) {
+                    if (link.protocol.restoreEvents {
+                        caller.isActive && idle(host.camera.value, host.transfers.value) && host.wifiSession()?.link === link
+                    }) {
                         degraded.reset()
                         reconnect.reset()
                         continue
@@ -186,15 +193,17 @@ internal class CameraObjectReceiver(
     }
 
     private suspend fun awaitWifiCapacity(session: CameraBrowseSession): Int {
-        fun remaining(camera: CameraState) = 100 - camera.tasks.count {
-            it.photo.cameraIdentity == session.sourceId && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
+        fun remaining(tasks: List<TransferTask>) = 100 - tasks.count {
+            it.owner.sourceId == session.sourceId && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
         }
-        val current = host.camera.value
-        if (current.paused) report(true, "自动导入已暂停")
-        else if (remaining(current) <= 0) report(true, "已有 100 项待处理，等待队列腾出空间")
-        val ready = host.camera.first {
-            it.generation != session.generation || !it.connected || it.connecting || (!it.paused && remaining(it) > 0)
-        }
-        return if (ready.generation == session.generation && session.link.connected && ready.connected && !ready.connecting) remaining(ready) else 0
+        if (host.camera.value.paused) report(true, "自动导入已暂停")
+        else if (remaining(host.transfers.value) <= 0) report(true, "已有 100 项待处理，等待队列腾出空间")
+        return combine(host.camera, host.transfers) { camera, tasks ->
+            when {
+                camera.generation != session.generation || !camera.connected || camera.connecting || !session.link.connected -> 0
+                camera.paused -> null
+                else -> remaining(tasks).takeIf { it > 0 }
+            }
+        }.filterNotNull().first()
     }
 }

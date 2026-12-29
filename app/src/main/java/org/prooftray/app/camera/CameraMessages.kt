@@ -4,6 +4,10 @@ import java.net.URI
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
+import org.prooftray.app.camera.task.TransferUiState
+import org.prooftray.app.data.RecordCodec
+import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.MediaFormat
 
 /** Explicit value-only messages. The UI never owns a GATT client, socket, file descriptor for a photo, or queue writer. */
 internal enum class CameraCommand {
@@ -136,6 +140,26 @@ internal fun decodeStatus(data: JSONObject) = with(data) {
         sonyBatch = if (has("batch")) getInt("batch") else null, lastDisconnect = optional("last"), sessionDetails = optional("details"))
 }
 
+/** Service to UI only. No pending output path, object handle, durable offset or internal recovery command crosses the pipe. */
+internal fun encodeTransfer(row: TransferUiState) = JSONObject().apply {
+    put("id", row.id); put("asset", RecordCodec.encodeAsset(row.asset)); put("source", row.sourceId)
+    put("status", row.status.name); put("message", row.message); put("channel", row.channel.name)
+    put("requested", row.requestedVariant.name); put("variant", row.variant.name); put("format", row.portableFormat.name)
+    put("received", row.received); put("expected", row.expectedBytes); put("batch", row.batchId)
+    if (row.status == DownloadStatus.COMPLETED) row.outputUri?.let { put("output", it) }
+    put("waiting", row.awaitingResume); put("clear", row.canClearHistory); put("retry", row.canRetry)
+    put("confirm", row.confirmResume); put("cleanup", row.cleanupAvailable)
+}
+
+internal fun decodeTransfer(value: JSONObject) = with(value) {
+    val status = DownloadStatus.valueOf(getString("status"))
+    TransferUiState(getString("id"), RecordCodec.decodeAsset(getJSONObject("asset")), getString("source"), status, getString("message"),
+        DownloadChannel.valueOf(getString("channel")), DownloadVariant.valueOf(getString("requested")), DownloadVariant.valueOf(getString("variant")),
+        MediaFormat.valueOf(getString("format")), getLong("received"), getLong("expected"),
+        optString("output").takeIf { status == DownloadStatus.COMPLETED && it.isNotBlank() }, getString("batch"),
+        getBoolean("waiting"), getBoolean("clear"), getBoolean("retry"), getBoolean("confirm"), getBoolean("cleanup"))
+}
+
 /** Large lists are paged outside Binder. Commit the new view only when every page has arrived on this connection. */
 internal class CameraStatusWriter {
     private var last: CameraState? = null
@@ -145,7 +169,7 @@ internal class CameraStatusWriter {
         if (value.tasks !== previous?.tasks) {
             val updates = value.tasks.withIndex().asSequence().filter { (index, task) -> previous?.tasks?.getOrNull(index) != task }
             for (page in updates.chunked(64)) {
-                send(JSONObject().put("tasks", page.pack { (index, task) -> encodeCameraDownload(task, live = true).put("index", index) }))
+                send(JSONObject().put("tasks", page.pack { (index, task) -> encodeTransfer(task).put("index", index) }))
             }
         }
         if (value.catalogIds !== previous?.catalogIds) {
@@ -163,7 +187,7 @@ internal class CameraStatusWriter {
 
 internal class CameraStatusReader {
     private var current = CameraState()
-    private var tasks: MutableList<CameraDownload>? = null
+    private var tasks: MutableList<TransferUiState>? = null
     private var ids: MutableSet<String>? = null
     private var dates: MutableList<SonyCaptureDay>? = null
 
@@ -173,7 +197,7 @@ internal class CameraStatusReader {
             repeat(entries.length()) {
                 val entry = entries.getJSONObject(it)
                 val index = entry.getInt("index")
-                val task = decodeCameraDownload(entry)
+                val task = decodeTransfer(entry)
                 if (index == list.size) list.add(task) else list[index] = task
             }
         }

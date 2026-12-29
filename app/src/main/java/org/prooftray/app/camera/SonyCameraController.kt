@@ -15,9 +15,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import org.prooftray.app.camera.sony.SonyWifiTransfers
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.domain.AppSettings
-import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SavedCamera
 
 internal class SonyReports {
@@ -26,11 +26,10 @@ internal class SonyReports {
 }
 
 internal interface SonyTransferHost : AutomaticTransferHost {
+    fun transfers(session: CameraBrowseSession): SonyWifiTransfers
     fun finishSelection(generation: Int, message: String?)
     fun selectionBatch(generation: Int, version: Int?)
     suspend fun handles(session: CameraBrowseSession, changes: SonyCatalogChanges): CameraObjectSnapshot
-    suspend fun receiveSelection(session: CameraBrowseSession, photo: RemotePhoto, variant: DownloadVariant,
-        selection: SonySelectionSession, signal: SonySelectionSignal): DownloadStatus?
 }
 
 /** Owns Sony control, LAN permission, hotspot ownership, Wi-Fi registration and selection sessions. */
@@ -82,9 +81,12 @@ internal class SonyCameraController(
         }
     }
 
-    override suspend fun receiveSelection(session: CameraBrowseSession, photo: RemotePhoto, variant: DownloadVariant,
-        selection: SonySelectionSession, signal: SonySelectionSignal) =
-        host.downloads.receiveSelection(session, photo, variant, selection, signal)
+    override fun transfers(session: CameraBrowseSession) = host.scheduler(session) as SonyWifiTransfers
+
+    suspend fun resumeBatch(generation: Int, batch: String) {
+        val session = wifiSession()?.takeIf { it.generation == generation && it.link.make == CameraMake.SONY } ?: return
+        transfers(session).resumeBatch(generation, batch)
+    }
 
     override fun manualVariant(options: AppSettings) = options.sonyOptions.phoneSize
 
@@ -362,8 +364,7 @@ internal class SonyCameraController(
     }
 
     private fun connected(attempt: CameraSession, identity: CameraIdentity, mode: CameraMode, selection: Boolean, once: Boolean) {
-        checkNotNull(attempt.link).sony.transferGate.wakeDownloads = host.downloads::wake
-        val session = attempt.publish(identity, mode) { it.copy(sonySelectionOnce = once) }
+        val session = attempt.publish(identity, mode, ::SonyWifiTransfers) { it.copy(sonySelectionOnce = once) }
         val ptp = session.link
         attempt.scope.launch {
             ptp.sony.signals.collect { signal ->
@@ -371,7 +372,7 @@ internal class SonyCameraController(
                     if (!it.connected || it.generation != attempt.generation) it
                     else it.copy(sonyPtpReady = signal.state == SonySelectionState.START)
                 }
-                if (signal.state != SonySelectionState.START) host.downloads.wake()
+                if (signal.state != SonySelectionState.START) attempt.scheduler?.wake()
             }
         }
         val automation = SonyAutomation(this, settings, PhotoRepository.get(context), attempt::report)

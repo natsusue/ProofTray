@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
@@ -12,7 +11,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SortOrder
 
@@ -28,7 +26,7 @@ class CameraController private constructor(private val context: Application) {
     private val nikon by nikonDriver
     private val sony by sonyDriver
     private val manual = ManualCameraConnection(host, ::driver)
-    private val downloads = host.downloads
+    private val imports = host.imports
     private val browser = host.browser
     private var backgroundRelease: Job? = null
     val state = host.camera
@@ -71,7 +69,7 @@ class CameraController private constructor(private val context: Application) {
         backgroundRelease?.cancel()
         if (visible) {
             host.wifiSession()?.link?.refreshCatalog(user = true)
-            downloads.wake()
+            host.wakeTransfers()
         } else scheduleBackgroundRelease()
     }
 
@@ -200,7 +198,7 @@ class CameraController private constructor(private val context: Application) {
 
     private fun canChangeCamera(): Boolean {
         if (host.changingSelection || state.value.connectionPhase == ConnectionPhase.DISCONNECTING) return false
-        if (autoState.value.transferring || state.value.tasks.any { it.status == DownloadStatus.RUNNING }) {
+        if (autoState.value.transferring || host.transfers.value.any { it.status == DownloadStatus.RUNNING }) {
             host.state.update { it.copy(message = "请先完成或停止当前传图") }
             return false
         }
@@ -301,9 +299,8 @@ class CameraController private constructor(private val context: Application) {
     fun pairedDevices(): List<BleCamera> = host.scanner.pairedDevices()
     fun discoverClassic() = synchronized(host) { if (selectedMake == CameraMake.NIKON) nikon.discoverClassic() }
     fun connectSavedControl() = synchronized(host) { if (selectedMake == CameraMake.NIKON) nikon.connectSavedControl() }
-    fun checkBluetoothTransfers(expectedSource: String? = null): Unit = synchronized(host) {
-        if (selectedMake == CameraMake.NIKON) nikon.checkBluetoothTransfers(expectedSource)
-        else if (expectedSource != null) host.state.update { it.copy(message = "请先选择此任务原来的尼康机身") }
+    fun checkBluetoothTransfers(): Unit = synchronized(host) {
+        if (selectedMake == CameraMake.NIKON) nikon.checkBluetoothTransfers()
     }
     fun checkWmuTransfers(generation: Int) = synchronized(host) { if (activeMake == CameraMake.NIKON) nikon.checkWmuTransfers(generation) }
     fun beginRegistration() = synchronized(host) { if (activeMake == CameraMake.NIKON) nikon.beginRegistration() }
@@ -322,7 +319,9 @@ class CameraController private constructor(private val context: Application) {
     fun cancelSonyBatch(generation: Int, version: Int) = synchronized(host) {
         if (activeMake == CameraMake.SONY) sony.cancelBatch(generation, version)
     }
-    suspend fun resumeSonyBatch(generation: Int, batch: String) = downloads.resumeSonyBatch(generation, batch)
+    suspend fun resumeSonyBatch(generation: Int, batch: String) {
+        if (activeMake == CameraMake.SONY) sony.resumeBatch(generation, batch)
+    }
     internal fun setSonyStandbyRunning(running: Boolean) {
         if (running || sonyDriver.isInitialized()) sony.setStandbyRunning(running)
     }
@@ -364,7 +363,7 @@ class CameraController private constructor(private val context: Application) {
     }
 
     fun refreshDiagnostics(): Unit = synchronized(host) {
-        val details = state.value.connectionDetails(host.active?.link?.trace, if (host.foreground) "前台" else "后台")
+        val details = state.value.connectionDetails(host.active?.link?.trace, if (host.foreground) "前台" else "后台", host.transfers.value)
         host.state.update { it.copy(sessionDetails = details) }
     }
 
@@ -393,44 +392,75 @@ class CameraController private constructor(private val context: Application) {
         host.state.update { it.copy(catalogBatchSize = size) }
     }
 
-    suspend fun clearImportList(selectedIds: Set<String>? = null): Unit = withContext(Dispatchers.IO) {
-        val camera = state.value
-        val source = camera.sourceId.takeIf { camera.connected }
-        downloads.clearImportListWhenIdle(source, selectedIds) { browser.clearImportList(source, selectedIds) }
+    suspend fun clearImportList(generation: Int, source: String) {
+        imports.awaitReady()
+        val identity = source.takeIf { it.isNotBlank() }
+        imports.catalog.whenIdle(identity, null) {
+            val camera = state.value
+            check(camera.generation == generation && camera.sourceId == source) { "机身已变化，未清理列表" }
+            browser.clearImportList(identity)
+        }
     }
 
-    internal suspend fun hideImportSelection(sourceId: String?, ids: Set<String>) = downloads.hideImportSelection(sourceId, ids)
+    internal suspend fun hideImportSelection(generation: Int, source: String?, ids: Set<String>): Set<String> {
+        imports.awaitReady()
+        return imports.catalog.hide(source, ids) { state.value.generation == generation }
+    }
 
-    suspend fun enqueue(ids: Set<String>): Int = withContext(Dispatchers.IO) {
-        check(state.value.connected) { "请先连接相机" }
+    suspend fun enqueue(generation: Int, ids: Set<String>): Int {
+        val session = checkNotNull(host.wifiSession()) { "请先连接相机" }
+        check(session.generation == generation) { "相机已重连，请重新选择" }
         val photos = ids.mapNotNull { browser.photos[it] }
         check(photos.size == ids.size) { "请连接原相机并刷新目录后再添加导入" }
         val options = settings.state.value
-        val variant = driver(host.liveLink().make)?.manualVariant(options) ?: DownloadVariant.ORIGINAL
-        downloads.enqueue(photos, variant)
+        val variant = driver(session.link.make)?.manualVariant(options) ?: DownloadVariant.ORIGINAL
+        return host.scheduler(session).enqueue(photos, variant, automatic = false)
     }
 
     fun pause(paused: Boolean): Unit = synchronized(host) {
         host.preferences.edit().putBoolean("downloadPaused", paused).apply()
-        downloads.pause(paused)
+        imports.setPaused(paused)
+        host.wakeTransfers()
         if (paused) host.stopRecovery("已暂停自动恢复")
     }
 
-    fun cancel(id: String): Unit = synchronized(host) {
-        val camera = state.value
-        if (camera.recovering) {
-            val source = host.active?.recovery?.sourceId
-            val remaining = camera.tasks.filter {
-                it.pending && !it.cancelRequested && it.channel == DownloadChannel.WIFI && it.photo.cameraIdentity == source
+    suspend fun cancel(id: String) {
+        imports.awaitReady()
+        synchronized(host) {
+            if (state.value.recovering) {
+                val source = host.active?.recovery?.sourceId
+                val last = host.transfers.value.singleOrNull {
+                    it.canTransfer && it.channel == DownloadChannel.WIFI && it.owner.sourceId == source
+                }
+                if (last?.id == id) host.stopRecovery("已取消本次传输和自动恢复")
             }
-            if (remaining.singleOrNull()?.id == id) host.stopRecovery("已取消本次传输和自动恢复")
         }
-        downloads.cancel(id) { if (nikonDriver.isInitialized()) nikon.cancelBluetooth() }
+        try { imports.maintenance.cancel(id) } finally { host.wakeTransfers() }
     }
 
-    fun retry(id: String) = downloads.retry(id, ::checkBluetoothTransfers)
-    suspend fun clearDownloadHistory() = downloads.clearHistory()
-    suspend fun clearImportHistory() = downloads.clearImportHistory { autoState.value }
+    suspend fun retry(id: String) {
+        imports.awaitReady()
+        val task = imports.maintenance.retry(id) ?: return
+        synchronized(host) {
+            when (task.channel) {
+                DownloadChannel.WIFI -> host.active?.scheduler?.takeIf { it.access.owns(task) }?.wake()
+                DownloadChannel.BLUETOOTH -> {
+                    if (task.owner.make == CameraMake.NIKON && selectedMake == task.owner.make) nikon.checkBluetoothTransfers(task)
+                    else host.state.update { it.copy(message = "请先选择此任务原来的机身") }
+                }
+            }
+        }
+    }
+
+    suspend fun clearDownloadHistory() {
+        imports.awaitReady()
+        imports.catalog.clearFinished()
+    }
+
+    suspend fun clearImportHistory() {
+        imports.awaitReady()
+        imports.catalog.clearHistory { autoState.value }
+    }
 
     companion object {
         @Volatile private var instance: CameraController? = null

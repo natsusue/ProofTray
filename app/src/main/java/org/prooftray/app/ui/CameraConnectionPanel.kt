@@ -124,7 +124,7 @@ internal fun CameraRegistrationDialogs(state: LibraryUiState, actions: LibraryAc
     }
     if (camera.connected && !camera.connecting && !camera.paused && !camera.selectionOffered && camera.sonyBatch == null &&
         camera.make == CameraMake.SONY && !registering) {
-        val waiting = camera.tasks.filter { it.confirmResume && it.pending && !it.protectedOutput && it.photo.cameraIdentity == camera.sourceId }
+        val waiting = camera.tasks.filter { it.confirmResume && it.sourceId == camera.sourceId }
         waiting.firstOrNull()?.batchId?.let { batch ->
             val later = rememberSaveable(camera.generation, batch) { mutableStateOf(false) }
             if (!later.value) {

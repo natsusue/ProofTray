@@ -47,9 +47,10 @@ internal class WifiLease<P>(val route: WifiRoute, val plan: P, val identity: Cam
         if (host.changingSelection || error is CancellationException) return false
         val camera = host.camera.value
         val options = host.settings.state.value
-        if (!camera.recovering) return owner.allows(camera, options, host.foreground, SystemClock.elapsedRealtime(), error)
+        val pending = host.pendingWifi(owner.sourceId)
+        if (!camera.recovering) return owner.allows(camera, options, host.foreground, SystemClock.elapsedRealtime(), error, pending)
         // An EOF followed by onLost for the retained route is still the original outage.
-        if (!host.network.owns(route.binding) || !owner.canContinue(camera, options, host.foreground)) return false
+        if (!host.network.owns(route.binding) || !owner.canContinue(camera, options, host.foreground, pending)) return false
         return error is CameraNetworkLost || (route.binding.networkLost && recoverableWifiFailure(error))
     }
 
@@ -58,7 +59,9 @@ internal class WifiLease<P>(val route: WifiRoute, val plan: P, val identity: Cam
 
 internal fun CameraSession.checkRecovery() {
     checkCurrent()
-    if (recovery != null && (host.changingSelection || !recovery.canContinue(host.camera.value, host.settings.state.value, host.foreground))) {
+    val previous = recovery ?: return
+    if (host.changingSelection || !previous.canContinue(host.camera.value, host.settings.state.value, host.foreground,
+            host.pendingWifi(previous.sourceId))) {
         throw CancellationException("已停止自动重连")
     }
 }

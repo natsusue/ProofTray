@@ -190,23 +190,14 @@ private class CameraPeer(
                 if (state.value.generation == generation()) previews[data.getLong("token")] = requestPreview(id(), flag())
             }
             CameraCommand.END_PREVIEW -> previews.remove(data.getLong("token"))?.invoke()
-            CameraCommand.ENQUEUE -> {
-                check(generation() == state.value.generation) { "相机已重连，请重新选择" }
-                result.put("count", enqueue(ids()))
-            }
+            CameraCommand.ENQUEUE -> result.put("count", enqueue(generation(), ids()))
             CameraCommand.PAUSE -> pause(flag())
             CameraCommand.RETRY -> retry(id())
             CameraCommand.CANCEL -> cancel(id())
             CameraCommand.CLEAR_TASKS -> clearDownloadHistory()
             CameraCommand.CLEAR_HISTORY -> clearImportHistory()
-            CameraCommand.CLEAR_LIST -> {
-                check(state.value.generation == generation() && state.value.sourceId == data.getString("source")) { "机身已变化，未清理列表" }
-                clearImportList()
-            }
-            CameraCommand.HIDE -> {
-                check(state.value.generation == generation()) { "机身已变化，未修改选片" }
-                result.put("ids", JSONArray(hideImportSelection(data.optional("source"), ids()).keys))
-            }
+            CameraCommand.CLEAR_LIST -> clearImportList(generation(), data.getString("source"))
+            CameraCommand.HIDE -> result.put("ids", JSONArray(hideImportSelection(generation(), data.optional("source"), ids())))
         }
         Unit
     }

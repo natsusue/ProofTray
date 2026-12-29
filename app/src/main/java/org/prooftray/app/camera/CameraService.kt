@@ -77,7 +77,7 @@ class CameraService : Service() {
                         val percent = if (it.expectedBytes > 0) {
                             "${(it.received.toDouble() / it.expectedBytes * 100).toInt().coerceIn(0, 99)}%"
                         } else "接收中"
-                        "${it.photo.asset.name} · $percent · ${it.message}"
+                        "${it.asset.name} · $percent · ${it.message}"
                     } ?: when {
                         state.recovering -> state.stage
                         auto.watching || auto.checking -> auto.message

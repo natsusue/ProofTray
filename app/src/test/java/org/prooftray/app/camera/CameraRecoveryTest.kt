@@ -14,6 +14,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.prooftray.app.camera.core.storage.NewPhoto
+import org.prooftray.app.camera.core.storage.OutputAction
+import org.prooftray.app.camera.core.storage.OutputRow
+import org.prooftray.app.camera.core.storage.cameraOutputId
+import org.prooftray.app.camera.core.storage.checkSpace
+import org.prooftray.app.camera.core.storage.matchesCameraOutputName
+import org.prooftray.app.camera.core.storage.outputAction
+import org.prooftray.app.camera.nikon.NIKON_RESERVE_BYTES
+import org.prooftray.app.camera.task.FileCheckpoint
+import org.prooftray.app.camera.task.ResumeAction
+import org.prooftray.app.camera.task.TransferOwner
+import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.NewObjectTracker
@@ -23,22 +35,25 @@ class CameraRecoveryTest {
     private val asset = PhotoAsset("p", "prooftray-remote://p", "one.NEF", MediaFormat.RAW, 100, cameraFileKey = "file")
     private val photo = RemotePhoto(asset, 51, 1, "camera", "20260314T090000", volume = "first")
 
-    @Test fun freshRowsOpenForWritingAndOnlyPendingCheckpointsCanResume() {
-        assertEquals("w", CameraOutputAccess.CREATE.mode(pending = true))
-        assertEquals("rw", CameraOutputAccess.RESUME.mode(pending = true))
-        for (pending in listOf(true, false)) assertEquals("r", CameraOutputAccess.INSPECT.mode(pending))
-        for (access in listOf(CameraOutputAccess.CREATE, CameraOutputAccess.RESUME)) {
-            assertThrows(CameraOutputException::class.java) { access.mode(pending = false) }
-        }
+    private val owner = TransferOwner(CameraMake.SONY, null, photo.cameraIdentity)
+
+    @Test fun onlyAnEmptyPendingInsertCanBeConsumedOnce() {
+        val row = OutputRow("content://media/1", "123/6", true, 0)
+        val ticket = NewPhoto(row)
+        assertEquals(row, ticket.take())
+        assertThrows(IllegalStateException::class.java) { ticket.take() }
+        assertThrows(IllegalStateException::class.java) { NewPhoto(row.copy(pending = false)).take() }
+        assertThrows(IllegalStateException::class.java) { NewPhoto(row.copy(bytes = 8)).take() }
     }
 
     @Test fun freeSpaceIsCheckedAgainstRemainingBytesOnTheDestinationVolume() {
         val margin = 100L * 1024 * 1024
-        checkCameraOutputSpace(CameraMake.NIKON, margin + 8, 16, 8)
-        assertThrows(CameraOutputException::class.java) { checkCameraOutputSpace(CameraMake.NIKON, margin + 7, 16, 8) }
-        checkCameraOutputSpace(CameraMake.SONY, 9, 16, 8)
-        assertThrows(CameraOutputException::class.java) { checkCameraOutputSpace(CameraMake.SONY, 8, 16, 8) }
-        checkCameraOutputSpace(CameraMake.NIKON, 0, 16, 16)
+        assertEquals(margin, NIKON_RESERVE_BYTES)
+        checkSpace(margin + 8, 16, 8, margin)
+        assertThrows(CameraOutputException::class.java) { checkSpace(margin + 7, 16, 8, margin) }
+        checkSpace(9, 16, 8, 1)
+        assertThrows(CameraOutputException::class.java) { checkSpace(8, 16, 8, 1) }
+        checkSpace(0, 16, 16, margin)
     }
 
     @Test fun aLocalWriteFailureOrCancellationLeavesTheNextPtpReplyReadable() {
@@ -64,36 +79,41 @@ class CameraRecoveryTest {
     }
 
     @Test fun aCrashAfterPublicationOnlyRepairsTheLedger() {
-        val task = CameraDownload("job", photo, DownloadStatus.WAITING, received = 100, preparedBytes = 100)
-        assertEquals(CameraOutputAction.REPAIR_IMPORT, cameraOutputAction(task.copy(cancelRequested = true), false, 100))
-        assertEquals(CameraOutputAction.PROTECT, cameraOutputAction(task, false, 99))
-        val jpeg = task.copy(variant = DownloadVariant.CAMERA_JPEG, payloadBytes = 14, preparedBytes = 14, syncedBytes = 14)
-        assertEquals(CameraOutputAction.REPAIR_IMPORT, cameraOutputAction(jpeg, false, 14))
-        assertEquals(CameraOutputAction.PROTECT, cameraOutputAction(jpeg, false, 100))
-        assertEquals(CameraOutputAction.KEEP_PENDING, cameraOutputAction(task, true, 100))
-        assertEquals(CameraOutputAction.PROTECT, cameraOutputAction(task, true, 50))
+        val task = TransferTask("job", photo, owner, status = DownloadStatus.WAITING, output = FileCheckpoint(synced = 100, prepared = 100))
+        val row = OutputRow("content://media/1", "123/6", false, 100)
+        assertEquals(OutputAction.REPAIR_IMPORT, outputAction(task.copy(cancelRequested = true), row))
+        assertEquals(OutputAction.PROTECT, outputAction(task, row.copy(bytes = 99)))
+        val jpeg = task.copy(variant = DownloadVariant.CAMERA_JPEG, output = FileCheckpoint(payload = 14, prepared = 14, synced = 14))
+        assertEquals(OutputAction.REPAIR_IMPORT, outputAction(jpeg, row.copy(bytes = 14)))
+        assertEquals(OutputAction.PROTECT, outputAction(jpeg, row))
+        assertEquals(OutputAction.KEEP_PENDING, outputAction(task, row.copy(pending = true)))
+        assertEquals(OutputAction.PROTECT, outputAction(task, row.copy(pending = true, bytes = 50)))
         assertFalse(matchesCameraOutputName("one.NEF", "two.NEF"))
         assertEquals(cameraOutputId("content://media/external/images/media/47"),
             cameraOutputId("content://media/external_primary/images/media/47"))
     }
 
     @Test fun aFailedJournalCannotLeaveAnOwnerlessWriterOrAuthorizeARewrite() {
-        val running = CameraDownload("job", photo, DownloadStatus.RUNNING, received = 80, outputUri = "content://media/1", syncedBytes = 32)
-        val waiting = running.afterJournalFailure(cancelled = false)
+        val running = TransferTask("job", photo, owner, status = DownloadStatus.RUNNING,
+            output = FileCheckpoint(uri = "content://media/1", synced = 32))
+        val waiting = running.stoppedAfterJournalFailure(cancelled = false)
         assertEquals(DownloadStatus.WAITING, waiting.status)
-        assertEquals(32L, waiting.received)
-        assertFalse(waiting.resumeOnConnect)
-        assertTrue(waiting.protectedOutput)
-        assertEquals(DownloadStatus.CANCELLED, running.afterJournalFailure(cancelled = true).status)
+        assertEquals(32L, waiting.snapshot().received)
+        assertEquals(ResumeAction.RETRY, waiting.resume)
+        assertTrue(waiting.output.review)
+        assertEquals(DownloadStatus.CANCELLED, running.stoppedAfterJournalFailure(cancelled = true).status)
     }
 
     @Test fun aReusedHandleCannotAuthorizeAnOldCheckpoint() {
-        val stopped = CameraDownload("job", photo, DownloadStatus.RUNNING, received = 60, syncedBytes = 32).awaitSource()
-        assertEquals(32L, stopped.received)
-        assertTrue(stopped.resumeOnConnect)
+        val stopped = TransferTask("job", photo, owner, status = DownloadStatus.RUNNING, output = FileCheckpoint(synced = 32)).waitForSource()
+        assertEquals(32L, stopped.snapshot().received)
+        assertEquals(ResumeAction.RECONNECT, stopped.resume)
         assertFalse(stopped.canClearHistory)
-        assertFalse(stopped.copy(photo = photo.copy(selectionStamp = 3L)).awaitSource().resumeOnConnect)
-        assertFalse(stopped.copy(photo = photo.copy(cameraIdentity = "session:temporary")).awaitSource().resumeOnConnect)
+        val selected = stopped.copy(photo = photo.copy(selectionStamp = 3L), onDisconnect = ResumeAction.NEW_OFFER)
+        assertEquals(ResumeAction.NEW_OFFER, selected.waitForSource().resume)
+        val anonymous = owner.copy(sourceId = "session:temporary")
+        val changed = stopped.copy(photo = photo.copy(cameraIdentity = anonymous.sourceId), owner = anonymous)
+        assertEquals(ResumeAction.RESELECT, changed.waitForSource().resume)
         validateCameraFile(photo, photo.copy(handle = 8), true)
         assertThrows(CameraFileChanged::class.java) { validateCameraFile(photo, photo.copy(volume = "other"), true) }
         assertThrows(CameraFileChanged::class.java) { validateCameraFile(photo, photo.copy(cameraIdentity = "other"), true) }
@@ -156,10 +176,10 @@ class CameraRecoveryTest {
     @Test fun pullFinishesBeforePushAndAResourceMissOnlyChecksOnce() = runBlocking {
         val gate = SonyTransferGate()
         assertTrue(gate.tryPull("one"))
-        assertTrue(gate.accepts(CameraDownload("second", photo, batchId = "one")))
-        assertFalse(gate.accepts(CameraDownload("third", photo, batchId = "two")))
+        assertTrue(gate.accepts(TransferTask("second", photo, owner, batchId = "one")))
+        assertFalse(gate.accepts(TransferTask("third", photo, owner, batchId = "two")))
         val selected = photo.copy(selectionStamp = 3L)
-        val task = CameraDownload("selected", selected)
+        val task = TransferTask("selected", selected, owner)
         val push = async(start = CoroutineStart.UNDISPATCHED) {
             gate.push {
                 assertFalse(gate.accepts(task))
@@ -167,7 +187,7 @@ class CameraRecoveryTest {
                     assertTrue(gate.accepts(task))
                     assertFalse(gate.accepts(task.copy(photo = selected.copy(selectionStamp = 4L))))
                     assertFalse(gate.accepts(task.copy(photo = selected.copy(handle = 52))))
-                    assertFalse(gate.accepts(task.copy(variant = DownloadVariant.CAMERA_JPEG)))
+                    assertFalse(gate.accepts(task.copy(requested = DownloadVariant.CAMERA_JPEG)))
                 }
                 assertFalse(gate.accepts(task))
             }

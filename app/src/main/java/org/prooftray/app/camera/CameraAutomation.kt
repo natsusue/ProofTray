@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.domain.DownloadVariant
 
@@ -15,6 +16,7 @@ internal data class CameraObjectSnapshot(val handles: Set<Long>, val revision: S
 /** Shared catalog and queue operations. Brand-specific control channels stay with their owners. */
 internal interface AutomaticTransferHost {
     val camera: StateFlow<CameraState>
+    val transfers: StateFlow<List<TransferTask>>
     val visible: StateFlow<Boolean>
     fun wifiSession(): CameraBrowseSession?
     suspend fun handles(session: CameraBrowseSession): CameraObjectSnapshot

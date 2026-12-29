@@ -5,6 +5,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.core.storage.PhotoPublication
+import org.prooftray.app.camera.task.JournalFailure
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.camera.task.TransferExecution
 import org.prooftray.app.camera.task.TransferStore
@@ -25,7 +26,8 @@ internal class ImportExecution(
             try {
                 work.checkCancelled()
                 AttemptResult(receive(work))
-            } catch (error: Exception) {
+            } catch (failure: JournalFailure) { throw failure }
+            catch (error: Exception) {
                 val saved = withContext(NonCancellable) {
                     if (work.finished) work.task else settle(work, error, interrupted)
                 }

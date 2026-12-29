@@ -5,16 +5,16 @@ import org.prooftray.app.camera.RemotePhoto
 import org.prooftray.app.camera.task.ResumeAction
 import org.prooftray.app.domain.DownloadVariant
 
-/** An unidentified standard PTP endpoint can only serve phone-selected originals. */
+/** An unidentified standard PTP endpoint can only serve originals. */
 internal class StandardWifiTransfers(override val access: WifiTransfers) : WifiScheduler {
     private val timers = TransferTimers()
 
     override fun wake() = timers.wake()
 
     override suspend fun enqueue(photos: List<RemotePhoto>, variant: DownloadVariant, automatic: Boolean): Int {
-        require(!automatic && variant == DownloadVariant.ORIGINAL && photos.none { it.selectionStamp != null })
+        require(variant == DownloadVariant.ORIGINAL && photos.none { it.selectionStamp != null })
         return try {
-            access.admit(photos, variant, false, onDisconnect = { ResumeAction.RECONNECT }).added.size
+            access.admit(photos, variant, automatic, onDisconnect = { ResumeAction.RECONNECT }).added.size
         } finally { wake() }
     }
 
@@ -24,7 +24,7 @@ internal class StandardWifiTransfers(override val access: WifiTransfers) : WifiS
         try {
             while (access.live) {
                 val task = if (!access.available) null else access.tasks.firstOrNull {
-                    !it.automatic && it.requested == DownloadVariant.ORIGINAL && it.photo.selectionStamp == null &&
+                    it.requested == DownloadVariant.ORIGINAL && it.photo.selectionStamp == null &&
                         access.eligible(it) && timers.ready(it)
                 }
                 if (task == null) {

@@ -56,7 +56,7 @@ internal class SonySelectionReceiver(
                 val key = if (reduced) jpegRepresentationKey(photo.asset) else photo.asset.cameraFileKey
                 if (key in history || photo.asset.sizeBytes == 0L) continue
                 report(true, "机身选片 · ${index + 1} / ${handles.size}")
-                val status = host.receiveSelection(session, photo, variant, selection, signal)
+                val status = host.transfers(session).offer(photo, variant, selection, signal)
                 if (signal != selection.current || !link.connected) return
                 if (status == DownloadStatus.COMPLETED && key != null) history.add(key)
                 else if (status != DownloadStatus.CANCELLED && status != DownloadStatus.COMPLETED) error("机身选片导入中断")
@@ -121,7 +121,7 @@ internal class SonySelectionReceiver(
                     continue
                 }
                 report(true, "机身选片发送 · ${index + 1} / ${entries.size}")
-                val status = host.receiveSelection(session, photo, variant, selection, signal)
+                val status = host.transfers(session).offer(photo, variant, selection, signal)
                 if (!session.link.connected || selection.current != signal) return
                 when (status) {
                     DownloadStatus.COMPLETED -> if (key != null) history.add(key)

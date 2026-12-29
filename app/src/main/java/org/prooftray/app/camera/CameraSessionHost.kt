@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.prooftray.app.camera.runtime.CameraImports
+import org.prooftray.app.camera.runtime.WifiScheduler
 import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.SortOrder
@@ -60,16 +62,26 @@ internal class CameraSessionHost(val context: Application, val ready: () -> Unit
     var retry: (() -> Unit)? = null
     private var handover: Job? = null
     val browser = CameraCatalogBrowser(context, scope, requests, ::wifiSession, ::catalogProgress) { changed.emit(Unit) }
-    val downloads = CameraDownloadQueue(context, scope, state, requests, object : DownloadSource {
-        override val identity: String get() = camera.value.sourceId
-        override fun photo(id: String) = browser.photos[id]
-        override fun remember(photo: RemotePhoto) { browser.photos[photo.asset.id] = photo }
-        override fun session() = wifiSession()
-        override fun active() = liveLink()
-        override fun isLive(link: PtpLink) = this@CameraSessionHost.active?.link === link && link.connected
-    }) { changed.emit(Unit) }
+    val imports = CameraImports(context, scope, state.value.paused, settings.state.value.cameras,
+        display = { tasks -> state.update { it.copy(tasks = tasks) } },
+        problem = { message -> state.update { it.copy(message = message) } },
+        showPaused = { paused -> state.update { it.copy(paused = paused) } },
+        changed = { changed.emit(Unit) })
+    override val transfers get() = imports.store.tasks
 
-    fun liveLink(): PtpLink = active?.link?.takeIf { it.connected } ?: error("相机未连接")
+    init { imports.start() }
+
+    fun scheduler(session: CameraBrowseSession): WifiScheduler {
+        val owner = active?.scheduler
+        if (owner == null || owner.access.session != session || !owner.access.live) throw CancellationException("传输所属的机身已变化")
+        return owner
+    }
+
+    fun wakeTransfers() { active?.scheduler?.wake() }
+
+    fun pendingWifi(source: String): Boolean = transfers.value.any {
+        it.channel == DownloadChannel.WIFI && it.owner.sourceId == source && it.canTransfer
+    }
 
     override fun wifiSession(): CameraBrowseSession? {
         val snapshot = state.value
@@ -95,11 +107,11 @@ internal class CameraSessionHost(val context: Application, val ready: () -> Unit
         read(session) { cameraPhoto(it.objectInfo(handle), handle, session) { null } }
 
     override suspend fun enqueueWifi(session: CameraBrowseSession, photos: List<RemotePhoto>, variant: DownloadVariant) =
-        downloads.enqueue(photos, variant, automaticSession = session)
+        scheduler(session).enqueue(photos, variant, automatic = true)
 
     private fun catalogProgress(progress: BrowseProgress) {
         state.update { it.withCatalogProgress(progress) }
-        if (!progress.busy && state.value.connected && progress.generation == state.value.generation) downloads.wake()
+        if (!progress.busy && state.value.connected && progress.generation == state.value.generation) wakeTransfers()
     }
 
     fun refresh() {
@@ -154,7 +166,6 @@ internal class CameraSessionHost(val context: Application, val ready: () -> Unit
     }
 
     @Synchronized fun retire(reason: String? = null, keepNetwork: Boolean = false) {
-        val previous = state.value
         val session = active
         active = null
         generation++
@@ -164,7 +175,18 @@ internal class CameraSessionHost(val context: Application, val ready: () -> Unit
         discovery.stopDiscovery()
         wifiStatus.value = AutoDownloadState()
         state.update { it.disconnected(generation, reason) }
-        if (previous.connected) downloads.sessionEnded(previous.sourceId, previous.generation)
+        val transfers = session?.scheduler?.access ?: return
+        // A new session must not claim an old queued row while the prior owner is closing its stream or publishing.
+        val earlier = handover
+        handover = scope.launch {
+            earlier?.join()
+            session.scope.coroutineContext[Job]?.join()
+            try {
+                imports.awaitReady()
+                transfers.releaseQueued()
+            } catch (stop: CancellationException) { throw stop }
+            catch (failure: Exception) { imports.storageFailure(failure) }
+        }
     }
 
     @Synchronized fun stopRecovery(message: String) {

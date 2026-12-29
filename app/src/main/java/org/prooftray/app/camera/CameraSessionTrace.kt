@@ -1,6 +1,7 @@
 package org.prooftray.app.camera
 
 import android.os.SystemClock
+import org.prooftray.app.camera.task.TransferTask
 
 /** These values are captured at existing protocol boundaries. Reading diagnostics never issues a camera command. */
 internal class CameraSessionTrace {
@@ -32,17 +33,17 @@ internal class CameraSessionTrace {
     }
 }
 
-internal fun CameraState.connectionDetails(trace: CameraSessionTrace?, reason: String): String = buildString {
+internal fun CameraState.connectionDetails(trace: CameraSessionTrace?, reason: String, records: List<TransferTask>): String = buildString {
     append("会话 $generation · $connectionMake · ${wifiMode ?: "网络准备"} · $connectionPhase · $reason")
     trace?.let { append("\n"); append(it.describe()) }
-    val task = tasks.firstOrNull { it.status == DownloadStatus.RUNNING && it.photo.cameraIdentity == sourceId }
+    val task = records.firstOrNull { it.status == DownloadStatus.RUNNING && it.owner.sourceId == sourceId }
     if (task != null) {
         val phase = when {
-            task.protectedOutput -> "待核对"
-            task.preparedBytes > 0 -> "发布与记账"
-            task.outputUri != null -> "写入中"
+            task.output.review -> "待核对"
+            task.output.prepared > 0 -> "发布与记账"
+            task.output.uri != null -> "写入中"
             else -> "接收中"
         }
-        append("\n$phase · 已同步 ${task.syncedBytes} / ${task.expectedBytes} 字节")
+        append("\n$phase · 已同步 ${task.output.synced} / ${task.expectedBytes} 字节")
     }
 }
