@@ -12,7 +12,8 @@ internal data class TransferScreenState(
 )
 
 data class TaskQueueActions(
-    val onPause: (Boolean) -> Unit, val onRetry: (String) -> Unit, val onCancel: (String) -> Unit, val onClearHistory: () -> Unit
+    val onPause: (Boolean) -> Unit, val onRetry: (String) -> Unit, val onCancel: (String) -> Unit, val onClearHistory: () -> Unit,
+    val onRetryAll: (List<String>) -> Unit = { it.forEach(onRetry) }
 )
 
 data class TransferScreenActions(val downloads: TaskQueueActions, val exports: TaskQueueActions, val onOpenOutput: (String) -> Unit)

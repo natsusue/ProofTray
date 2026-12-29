@@ -23,6 +23,7 @@ import org.prooftray.app.camera.core.storage.matchesCameraOutputName
 import org.prooftray.app.camera.core.storage.outputAction
 import org.prooftray.app.camera.nikon.NIKON_RESERVE_BYTES
 import org.prooftray.app.camera.nikon.NikonImageBudget
+import org.prooftray.app.camera.nikon.nikonBatchEntries
 import org.prooftray.app.camera.nikon.nikonImageFallback
 import org.prooftray.app.camera.nikon.nikonImageWhenReady
 import org.prooftray.app.camera.sony.SONY_SELECT_EVENT
@@ -180,6 +181,17 @@ class CameraRecoveryTest {
         assertEquals(100L, budget.remainingMillis())
         nanos = 180_000_000_000
         assertThrows(PtpTimeout::class.java) { budget.remainingMillis() }
+    }
+
+    @Test fun bluetoothRetryCannotConsumeAnUnrelatedMarkedPhoto() {
+        val camera = TransferOwner(CameraMake.NIKON, "body", photo.cameraIdentity)
+        val failed = TransferTask("requested", photo, camera, DownloadChannel.BLUETOOTH, status = DownloadStatus.WAITING)
+        val other = failed.copy(id = "other", photo = photo.copy(handle = 71))
+        val marked = setOf(71L, 72L)
+        val waiting = listOf(failed, other)
+        assertEquals(listOf(51L), nikonBatchEntries(marked, waiting, setOf("requested")).map { it.handle })
+        assertEquals(listOf(51L, 71L), nikonBatchEntries(marked, waiting, setOf("requested", "other")).map { it.handle })
+        assertEquals(listOf(71L, 72L, 51L), nikonBatchEntries(marked, waiting, null).map { it.handle })
     }
 
     @Test fun pullFinishesBeforePushAndAResourceMissOnlyChecksOnce() = runBlocking {

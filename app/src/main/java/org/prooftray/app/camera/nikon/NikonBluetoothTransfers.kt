@@ -34,9 +34,20 @@ internal class NikonBluetoothTransfers(
         }
     }
 
-    fun waiting(marked: Set<Long>, retryId: String?) = tasks.filter {
+    fun waiting(marked: Set<Long>, retryIds: Set<String>?) = tasks.filter {
         it.status == DownloadStatus.WAITING && it.canTransfer &&
-            (it.id == retryId || it.resume == ResumeAction.RECONNECT || it.photo.handle in marked)
+            (it.id in retryIds.orEmpty() || it.resume == ResumeAction.RECONNECT || it.photo.handle in marked)
+    }
+
+    /** A rejected handle or a busy metadata lookup can fail before a file is claimed. Only change that exact waiting record. */
+    suspend fun unavailable(task: TransferTask?, message: String) {
+        if (task == null || !owns(task) || task.status != DownloadStatus.WAITING || !current()) return
+        imports.catalog.admit { records ->
+            val updated = records.map {
+                if (it == task) task.copy(resume = ResumeAction.RETRY, message = message) else it
+            }
+            TaskEdit(updated, Unit)
+        }
     }
 
     fun blocked(photo: RemotePhoto, requested: DownloadVariant, size: DownloadVariant): Boolean {

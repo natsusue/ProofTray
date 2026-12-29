@@ -3,6 +3,7 @@ package org.prooftray.app.camera.nikon
 import android.util.Log
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -10,8 +11,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.yield
 import org.prooftray.app.camera.AutoDownloadState
 import org.prooftray.app.camera.BleCamera
 import org.prooftray.app.camera.BleState
@@ -89,6 +92,7 @@ internal class NikonCameraController(
     private val standbyAllowed get() = nikonImports.standbyEnabled
     private var suspendedByService = false
     private var manualBluetoothJob: Job? = null
+    private val pendingRetries = linkedSetOf<String>()
     private var manualRegistration: Job? = null
     private var wmuJob: Job? = null
     private var lease: WifiLease<NikonWifiPlan>? = null
@@ -436,25 +440,25 @@ internal class NikonCameraController(
         }
     }
 
-    fun checkBluetoothTransfers(retry: TransferTask? = null) {
-        val expectedSource = retry?.owner?.sourceId
+    /** A task retry may share a connection with other requested IDs. It never implies importing the whole marked list. */
+    fun checkBluetoothTransfers(retries: List<TransferTask> = emptyList()) {
         if (host.changingSelection) return
         val saved = settings.state.value
-        val sourceAddress = expectedSource?.takeIf { it.startsWith("bluetooth:") }?.removePrefix("bluetooth:")
-        val sourceSerial = expectedSource?.takeIf { sourceAddress == null }?.substringAfterLast(':', "")?.let(::cameraSerial)
-        val selectedSerial = saved.selectedCamera?.serial?.let(::cameraSerial)
-        val anotherSource = expectedSource != null && saved.cameras.any { it.id != saved.selectedCameraId && it.wifiSourceId == expectedSource }
-        if (saved.controlAddress.isBlank() || anotherSource || !cameraSerialMatches(sourceSerial, selectedSerial) ||
-            (retry?.owner?.cameraId != null && retry.owner.cameraId != saved.selectedCameraId) ||
-            (sourceAddress != null && !sourceAddress.equals(saved.transferAddress, true))) {
-            if (expectedSource != null) mutableState.update { it.copy(message = "请先选择此任务原来的尼康机身") }
+        val ids = retries.filter { it.belongsTo(saved) }.mapTo(linkedSetOf()) { it.id }
+        if (ids.size != retries.size || saved.controlAddress.isBlank()) {
+            if (retries.isNotEmpty()) mutableState.update { it.copy(message = "请先选择此任务原来的尼康机身") }
+            if (ids.isEmpty() || saved.controlAddress.isBlank()) return
+        }
+        if (!nikonImports.beginManualCheck()) {
+            pendingRetries += ids
             return
         }
-        if (!nikonImports.beginManualCheck()) return
         host.userConnected()
-        manualBluetoothJob = scope.launch {
+        manualBluetoothJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var result = "蓝牙检查已取消"
             try {
+                // Install cleanup even if a disconnect cancels this request before the IO dispatcher first runs it.
+                yield()
                 CameraService.start(context)
                 synchronized(host) {
                     check(!state.value.connected && !state.value.connecting) { "Wi-Fi 正在连接或传输，请先断开 Wi-Fi 会话" }
@@ -465,13 +469,39 @@ internal class NikonCameraController(
                 nikonImports.manualProgress("正在检查已关联相机的控制连接")
                 awaitSavedControl("请先在设备设置中选择相机的 BLE 控制设备") { nikonImports.manualProgress("正在重新发现并连接已关联相机") }
                 nikonImports.manualProgress("正在等待蓝牙通道并检查待传照片")
-                result = nikonImports.checkBluetoothOnce(retry)
+                val requested = synchronized(host) {
+                    check(settings.state.value.selectedCameraId == saved.selectedCameraId) { "所选相机已变化" }
+                    if (retries.isEmpty()) null else {
+                        ids.addAll(pendingRetries)
+                        pendingRetries.clear()
+                        ids
+                    }
+                }
+                result = nikonImports.checkBluetoothOnce(requested)
             } catch (stop: CancellationException) { throw stop }
             catch (error: Exception) {
                 Log.w("ProofTray.Bluetooth", "manual transfer check failed", error)
                 result = "检查未完成：${error.message ?: "请重试"}"
-            } finally { nikonImports.finishManualCheck(result) }
+            } finally {
+                val caller = currentCoroutineContext()
+                synchronized(host) {
+                    nikonImports.finishManualCheck(result)
+                    val later = host.transfers.value.filter { it.id in pendingRetries && it.canTransfer }
+                    pendingRetries.clear()
+                    if (caller.isActive && later.isNotEmpty() && settings.state.value.selectedCameraId == saved.selectedCameraId) {
+                        checkBluetoothTransfers(later)
+                    }
+                }
+            }
         }
+    }
+
+    private fun TransferTask.belongsTo(saved: AppSettings): Boolean {
+        if (owner.make != CameraMake.NIKON || (owner.cameraId != null && owner.cameraId != saved.selectedCameraId)) return false
+        if (saved.cameras.any { it.id != saved.selectedCameraId && it.wifiSourceId == owner.sourceId }) return false
+        if (owner.sourceId.startsWith("bluetooth:", true)) return owner.sourceId.substringAfter(':').equals(saved.transferAddress, true)
+        val serial = cameraSerial(owner.sourceId.substringAfterLast(':', ""))
+        return cameraSerialMatches(serial, saved.selectedCamera?.serial?.let(::cameraSerial))
     }
 
     fun switchToNikonBluetooth() {

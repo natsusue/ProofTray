@@ -44,7 +44,6 @@ import org.prooftray.app.camera.cameraSerial
 import org.prooftray.app.camera.cameraSerialMatches
 import org.prooftray.app.camera.dataReady
 import org.prooftray.app.camera.task.TransferOwner
-import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.camera.wifiHasPriority
 import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.data.PhotoRepository
@@ -200,13 +199,13 @@ internal class NikonBluetoothAutomation(
     @Synchronized
     fun finishManualCheck(result: String) {
         mutableState.value = backgroundState.copy(lastCheckMillis = System.currentTimeMillis(), lastCheckResult = result)
-        if (transferRetry.state().failures > 0) manualRetryFinished.trySend(Unit)
+        if (transferRetry.state().failures > 0 || host.ble.state.value.imageTransferRequested) manualRetryFinished.trySend(Unit)
     }
 
-    suspend fun checkBluetoothOnce(retry: TransferTask?): String {
+    suspend fun checkBluetoothOnce(retryIds: Set<String>?): String {
         val saved = settings.state.value
         val policy = Policy(true, AutoDownloadKind.CAMERA_JPEG, saved.controlAddress, saved.transferAddress, saved.bluetoothRole)
-        return checkNotNull(transferBluetoothBatch(policy, manual = true, retry = retry, progress = ::manualProgress))
+        return checkNotNull(transferBluetoothBatch(policy, manual = true, retryIds = retryIds, progress = ::manualProgress))
     }
 
     /** The import coroutine offers its RFCOMM socket only between completed batches. */
@@ -341,7 +340,7 @@ internal class NikonBluetoothAutomation(
     }
 
     private suspend fun transferBluetoothBatch(
-        policy: Policy, manual: Boolean, retry: TransferTask? = null, notifications: ReceiveChannel<Unit>? = null, progress: (String) -> Unit
+        policy: Policy, manual: Boolean, retryIds: Set<String>? = null, notifications: ReceiveChannel<Unit>? = null, progress: (String) -> Unit
     ): String? = bluetoothTransfers.withLock {
         currentCoroutineContext().ensureActive()
         if (!manual && state.value.checking) return@withLock null
@@ -398,11 +397,13 @@ internal class NikonBluetoothAutomation(
             val model = connection.device.optString("model")
             val source = dataSerial?.let { "$model:$it" } ?: "bluetooth:${policy.transfer}"
             val owner = TransferOwner(CameraMake.NIKON, cameraId, source)
-            check(retry == null || retry.owner.accepts(owner)) { "此任务属于另一台机身，请先切换到原相机再重试" }
+            if (retryIds != null && host.imports.store.tasks.value.none { it.id in retryIds && it.owner.accepts(owner) && it.canTransfer }) {
+                return@withLock "所选任务已结束或不属于当前机身，未接收其他照片"
+            }
             val transfers = NikonBluetoothTransfers(host.imports, owner, generation,
                 current = { connection.live && current() }, cancelInput = connection::close)
             val receiver = NikonBluetoothReceiver(host, radio, connection, policy.transfer, source, model,
-                repository.importedKeys().toMutableSet(), transfers, retry?.id)
+                repository.importedKeys().toMutableSet(), transfers, retryIds)
             var result: String
             while (true) {
                 currentCoroutineContext().ensureActive()

@@ -299,7 +299,8 @@ class CameraClient private constructor(private val app: Application) {
         put("ids", JSONArray(ids)); put("generation", camera.value.generation)
     }.getInt("count")
     fun pause(paused: Boolean) = post(CameraCommand.PAUSE) { put("flag", paused) }
-    fun retry(id: String) = post(CameraCommand.RETRY) { put("id", id) }
+    fun retry(id: String) = retryAll(listOf(id))
+    fun retryAll(ids: List<String>) = post(CameraCommand.RETRY) { put("ids", JSONArray(ids)) }
     fun cancel(id: String) = post(CameraCommand.CANCEL) { put("id", id) }
     suspend fun clearDownloadHistory() { request(CameraCommand.CLEAR_TASKS) }
     suspend fun clearImportHistory() { request(CameraCommand.CLEAR_HISTORY) }

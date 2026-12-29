@@ -192,7 +192,7 @@ private class CameraPeer(
             CameraCommand.END_PREVIEW -> previews.remove(data.getLong("token"))?.invoke()
             CameraCommand.ENQUEUE -> result.put("count", enqueue(generation(), ids()))
             CameraCommand.PAUSE -> pause(flag())
-            CameraCommand.RETRY -> retry(id())
+            CameraCommand.RETRY -> retry(ids())
             CameraCommand.CANCEL -> cancel(id())
             CameraCommand.CLEAR_TASKS -> clearDownloadHistory()
             CameraCommand.CLEAR_HISTORY -> clearImportHistory()

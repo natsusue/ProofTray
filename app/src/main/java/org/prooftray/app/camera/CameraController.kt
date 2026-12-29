@@ -447,19 +447,18 @@ class CameraController private constructor(private val context: Application) {
         try { imports.maintenance.cancel(id) } finally { host.wakeTransfers() }
     }
 
-    suspend fun retry(id: String) {
+    suspend fun retry(ids: Set<String>) {
         imports.awaitReady()
-        val task = imports.maintenance.retry(id) { pending ->
-            host.active?.scheduler?.access?.let { it.live && it.owns(pending) } == true
-        } ?: return
-        synchronized(host) {
-            when (task.channel) {
-                DownloadChannel.WIFI -> host.active?.scheduler?.takeIf { it.access.owns(task) }?.wake()
-                DownloadChannel.BLUETOOTH -> {
-                    if (task.owner.make == CameraMake.NIKON && selectedMake == task.owner.make) nikon.checkBluetoothTransfers(task)
-                    else host.state.update { it.copy(message = "请先选择此任务原来的机身") }
-                }
+        val admitted = try {
+            imports.maintenance.retry(ids) { pending ->
+                host.active?.scheduler?.access?.let { it.live && it.owns(pending) } == true
             }
+        } finally { host.wakeTransfers() }
+        val bluetooth = admitted.filter { it.channel == DownloadChannel.BLUETOOTH }
+        if (bluetooth.isEmpty()) return
+        synchronized(host) {
+            if (selectedMake == CameraMake.NIKON) nikon.checkBluetoothTransfers(bluetooth)
+            else host.state.update { it.copy(message = "请先选择此任务原来的机身") }
         }
     }
 

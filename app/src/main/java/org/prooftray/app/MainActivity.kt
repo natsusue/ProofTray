@@ -151,7 +151,8 @@ class MainActivity : ComponentActivity() {
                     onCancelShare = model::cancelShare,
                     onExportPhotos = { ids, options, directory -> if (model.prepareExport(options, ids)) startExport(options, directory) },
                     transfers = TransferScreenActions(
-                        downloads = TaskQueueActions(model.camera::pause, model.camera::retry, model.camera::cancel, model::clearDownloadHistory),
+                        downloads = TaskQueueActions(model.camera::pause, model.camera::retry, model.camera::cancel,
+                            model::clearDownloadHistory, model.camera::retryAll),
                         exports = TaskQueueActions(model::pauseExports, model::retryTask, model::cancelTask, model::clearExportHistory),
                         onOpenOutput = { openOutput(Uri.parse(it), model) }),
                     onShowNotice = { model.showNotice(it) }, onConsumeNotice = model::consumeNotice, onUndoEdit = model::undoPhotoEdit,

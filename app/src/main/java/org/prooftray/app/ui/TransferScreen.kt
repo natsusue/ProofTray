@@ -112,7 +112,7 @@ internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenA
             horizontalArrangement = Arrangement.End) {
             TextButton(onClick = {
                 val ids = if (downloads) downloadRows.filter { it.canRetry }.map { it.id } else exportRows.map { it.id }
-                ids.forEach(controls.onRetry)
+                controls.onRetryAll(ids)
             }) { Text("全部重试") }
         }
         if (visibleCount == 0) Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
