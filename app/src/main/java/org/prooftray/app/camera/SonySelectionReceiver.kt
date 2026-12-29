@@ -69,55 +69,67 @@ internal class SonySelectionReceiver(
     }
 
     private suspend fun receive(session: CameraBrowseSession, selection: SonySelectionSession, signal: SonySelectionSignal) {
-        report(true, "等待手机选片收尾，再接收机身选片")
-        combine(host.visible, selection.events) { visible, event -> visible || event != signal }.first { it }
-        if (selection.current != signal) return
-        session.link.sony.transferGate.push {
-            currentCoroutineContext().ensureActive()
-            if (selection.current != signal || host.wifiSession()?.link !== session.link) return@push
-            host.selectionBatch(session.generation, signal.version)
-            try {
-                combine(host.camera, selection.events, host.visible) { camera, event, visible ->
-                    (visible && !camera.paused) || !camera.connected || camera.generation != session.generation || event != signal
-                }.first { it }
-                if (selection.current != signal || host.wifiSession()?.link !== session.link) return@push
-                if (session.link.sony.virtualSelection) {
-                    receiveVirtual(session, selection, signal)
-                    return@push
+        val link = session.link
+        while (selection.current == signal && host.wifiSession()?.link === link) {
+            report(true, when {
+                !host.visible.value -> "机身已有选片，回到前台后接收"
+                host.camera.value.paused -> "机身已有选片，恢复队列后接收"
+                else -> "等待手机选片收尾，再接收机身选片"
+            })
+            combine(host.camera, selection.events, host.visible) { camera, event, visible ->
+                (visible && !camera.paused) || !camera.connected || camera.generation != session.generation || event != signal
+            }.first { it }
+            if (selection.current != signal || host.wifiSession()?.link !== link) return
+            // The app can leave the foreground while a phone-initiated transfer still owns the mode.
+            val started = link.sony.transferGate.push {
+                currentCoroutineContext().ensureActive()
+                if (selection.current != signal || host.wifiSession()?.link !== link) return@push false
+                if (!host.visible.value || host.camera.value.paused) return@push false
+                host.selectionBatch(session.generation, signal.version)
+                try { receiveBatch(session, selection, signal) }
+                finally {
+                    try { if (link.connected) selection.disable() }
+                    finally { host.selectionBatch(session.generation, null) }
                 }
-                report(true, "等待机身准备选片列表")
-                if (!selection.enable(signal)) return@push
-                val history = repository.importedKeys().toMutableSet()
-                val processed = hashSetOf<SonyFileRef>()
-                do {
-                    val entries = selection.begin(signal)
-                    for ((index, entry) in entries.withIndex()) {
-                        currentCoroutineContext().ensureActive()
-                        if (!session.link.connected || selection.current != signal) return@push
-                        val file = entry.file
-                        if (!processed.add(file.ref)) continue
-                        val photo = cameraPhoto(file.info(), file.ref.id, session) { null }?.copy(sonySelection = file.modifiedUtc)
-                        val variant = if (entry.reduced) DownloadVariant.CAMERA_JPEG else DownloadVariant.ORIGINAL
-                        val key = photo?.let { if (entry.reduced) jpegRepresentationKey(it.asset) else it.asset.cameraFileKey }
-                        if (photo == null || file.size == 0L || key in history) {
-                            selection.skip(file)
-                            continue
-                        }
-                        report(true, "机身选片发送 · ${index + 1} / ${entries.size}")
-                        val status = host.receiveSelection(session, photo, variant, selection, signal)
-                        if (!session.link.connected || selection.current != signal) return@push
-                        when (status) {
-                            DownloadStatus.COMPLETED -> if (key != null) history.add(key)
-                            DownloadStatus.CANCELLED -> selection.skip(file)
-                            else -> error("本批选片传输中断，请在机身重新发送")
-                        }
-                    }
-                } while (selection.takeAppend(signal))
-                report(true, "本批机身选片接收完成，等待下一批")
-            } finally {
-                try { if (session.link.connected) selection.disable() }
-                finally { host.selectionBatch(session.generation, null) }
+                true
             }
+            if (started) return
         }
+    }
+
+    private suspend fun receiveBatch(session: CameraBrowseSession, selection: SonySelectionSession, signal: SonySelectionSignal) {
+        if (session.link.sony.virtualSelection) {
+            receiveVirtual(session, selection, signal)
+            return
+        }
+        report(true, "等待机身准备选片列表")
+        if (!selection.enable(signal)) return
+        val history = repository.importedKeys().toMutableSet()
+        val processed = hashSetOf<SonyFileRef>()
+        do {
+            val entries = selection.begin(signal)
+            for ((index, entry) in entries.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                if (!session.link.connected || selection.current != signal) return
+                val file = entry.file
+                if (!processed.add(file.ref)) continue
+                val photo = cameraPhoto(file.info(), file.ref.id, session) { null }?.copy(sonySelection = file.modifiedUtc)
+                val variant = if (entry.reduced) DownloadVariant.CAMERA_JPEG else DownloadVariant.ORIGINAL
+                val key = photo?.let { if (entry.reduced) jpegRepresentationKey(it.asset) else it.asset.cameraFileKey }
+                if (photo == null || file.size == 0L || key in history) {
+                    selection.skip(file)
+                    continue
+                }
+                report(true, "机身选片发送 · ${index + 1} / ${entries.size}")
+                val status = host.receiveSelection(session, photo, variant, selection, signal)
+                if (!session.link.connected || selection.current != signal) return
+                when (status) {
+                    DownloadStatus.COMPLETED -> if (key != null) history.add(key)
+                    DownloadStatus.CANCELLED -> selection.skip(file)
+                    else -> error("本批选片传输中断，请在机身重新发送")
+                }
+            }
+        } while (selection.takeAppend(signal))
+        report(true, "本批机身选片接收完成，等待下一批")
     }
 }

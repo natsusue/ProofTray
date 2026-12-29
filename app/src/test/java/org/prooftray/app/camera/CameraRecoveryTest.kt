@@ -121,6 +121,8 @@ class CameraRecoveryTest {
                 assertFalse(gate.accepts(task))
                 gate.offer(selected, DownloadVariant.ORIGINAL) {
                     assertTrue(gate.accepts(task))
+                    assertFalse(gate.accepts(task.copy(photo = selected.copy(sonySelection = 4L))))
+                    assertFalse(gate.accepts(task.copy(photo = selected.copy(handle = 52))))
                     assertFalse(gate.accepts(task.copy(variant = DownloadVariant.CAMERA_JPEG)))
                 }
                 assertFalse(gate.accepts(task))

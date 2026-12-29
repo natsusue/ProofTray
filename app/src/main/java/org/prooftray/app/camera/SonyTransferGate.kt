@@ -11,7 +11,8 @@ internal class SonyTransferGate {
     @Volatile var selecting = false
         private set
     @Volatile private var pulling: String? = null
-    @Volatile private var offer: Pair<String, DownloadVariant>? = null
+    private data class Offer(val photo: RemotePhoto, val size: DownloadVariant)
+    @Volatile private var offer: Offer? = null
     @Volatile var wakeDownloads: () -> Unit = {}
 
     fun tryPull(batchId: String): Boolean {
@@ -36,13 +37,14 @@ internal class SonyTransferGate {
     fun accepts(task: CameraDownload): Boolean {
         if (task.photo.sonySelection == null) return !selecting && (pulling == null || pulling == task.batchId)
         val current = offer ?: return false
-        return selecting && current.first == task.photo.asset.id && current.second == task.variant
+        return selecting && current.size == task.variant && current.photo.asset.id == task.photo.asset.id &&
+            current.photo.sonySelection == task.photo.sonySelection && current.photo.handle == task.photo.handle
     }
 
     /** Only the entry just read from this live camera list can be claimed by the shared download worker. */
     suspend fun <T> offer(photo: RemotePhoto, variant: DownloadVariant, receive: suspend () -> T): T {
         check(selecting && offer == null && photo.sonySelection != null)
-        offer = photo.asset.id to variant
+        offer = Offer(photo, variant)
         try { return receive() } finally { offer = null }
     }
 

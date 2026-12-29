@@ -206,9 +206,15 @@ internal class CameraDownloadQueue(
         if (changed) published()
     }
 
-    suspend fun enqueue(photos: List<RemotePhoto>, variant: DownloadVariant, automaticSession: CameraBrowseSession? = null): Int {
-        val batchId = UUID.randomUUID().toString()
-        val added = withTasks { tasks ->
+    suspend fun enqueue(photos: List<RemotePhoto>, variant: DownloadVariant, automaticSession: CameraBrowseSession? = null): Int =
+        enqueueBatch(photos, variant, automaticSession).added.size
+
+    private data class Enqueued(val added: List<CameraDownload>, val selection: CameraDownload?)
+
+    private suspend fun enqueueBatch(
+        photos: List<RemotePhoto>, variant: DownloadVariant, automaticSession: CameraBrowseSession?, batchId: String = UUID.randomUUID().toString()
+    ): Enqueued {
+        val result = withTasks { tasks ->
             if (automaticSession != null) {
                 val camera = state.value
                 if (!camera.connected || camera.connecting || camera.generation != automaticSession.generation ||
@@ -231,40 +237,45 @@ internal class CameraDownloadQueue(
             }
             fun identity(photo: RemotePhoto, size: DownloadVariant) =
                 if (size == DownloadVariant.ORIGINAL) photo.asset.id else jpegRepresentationKey(photo.asset, size)
-            val open = resumed.filter { it.pending || (sony && it.status == DownloadStatus.CANCELLED) }
-                .mapTo(hashSetOf()) { identity(it.photo, it.variant) }
+            val existing = resumed.filter { it.pending || (sony && it.status == DownloadStatus.CANCELLED) }
+                .associateBy { identity(it.photo, it.variant) }
+            val open = existing.keys.toMutableSet()
             val fresh = photos.filter { open.add(identity(it, variant)) }
                 .map { CameraDownload(UUID.randomUUID().toString(), it, variant = variant, automatic = automaticSession != null, batchId = batchId) }
             if (fresh.isNotEmpty() || resumed != tasks) saveTasks(resumed + fresh)
-            fresh
+            val offered = photos.singleOrNull()?.takeIf { it.sonySelection != null }
+            Enqueued(fresh, offered?.let { fresh.singleOrNull() ?: existing[identity(it, variant)] })
         }
         try {
             val queued = if (variant == DownloadVariant.ORIGINAL) DownloadState.QUEUED else DownloadState.REMOTE
-            if (added.isNotEmpty()) publish(added.map { it.photo.asset.copy(downloadState = queued) })
+            if (result.added.isNotEmpty()) publish(result.added.map { it.photo.asset.copy(downloadState = queued) })
         } finally { wake() }
-        return added.size
+        return result
     }
 
     suspend fun receiveSelection(session: CameraBrowseSession, photo: RemotePhoto, variant: DownloadVariant,
         selection: SonySelectionSession, signal: SonySelectionSignal): DownloadStatus? {
-        fun matches(task: CameraDownload) = task.photo.asset.id == photo.asset.id && task.variant == variant &&
-            task.photo.sonySelection == photo.sonySelection
+        val batchId = UUID.randomUUID().toString()
+        val gate = session.link.sony.transferGate
         try {
-            return session.link.sony.transferGate.offer(photo, variant) {
-                enqueue(listOf(photo), variant, session)
+            return gate.offer(photo, variant) {
+                val offered = enqueueBatch(listOf(photo), variant, session, batchId).selection ?: return@offer null
+                // Deduplication may find an earlier cancelled selection with the same material but a different list timestamp.
+                if (offered.status == DownloadStatus.CANCELLED || offered.cancelRequested) return@offer DownloadStatus.CANCELLED
+                if (!gate.accepts(offered)) return@offer DownloadStatus.WAITING
                 val camera = combine(state, selection.events) { value, event -> value to event }.first { (value, event) ->
                     event != signal || !value.connected || value.generation != session.generation || value.tasks.none {
-                        matches(it) && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
+                        it.id == offered.id && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING)
                     }
                 }.first
                 if (selection.current != signal || !camera.connected || camera.generation != session.generation) null
-                else camera.tasks.lastOrNull(::matches)?.status
+                else camera.tasks.firstOrNull { it.id == offered.id }?.status
             }
         } finally {
-            // The camera may withdraw the batch while the download worker is paused, before it claims this file.
+            // Cancellation can arrive between queue persistence and enqueueBatch returning the assigned task ID.
             withContext(NonCancellable) {
                 withTasks { tasks ->
-                    val queued = tasks.firstOrNull { matches(it) && it.status == DownloadStatus.QUEUED }
+                    val queued = tasks.firstOrNull { it.batchId == batchId && it.status == DownloadStatus.QUEUED }
                     if (queued != null) replaceTask(tasks, queued.copy(status = DownloadStatus.WAITING, resumeOnConnect = false,
                         message = "本批选片已结束，请在机身重新发送"))
                 }
