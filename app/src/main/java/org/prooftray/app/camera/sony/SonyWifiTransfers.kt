@@ -68,8 +68,14 @@ internal class SonyWifiTransfers(override val access: WifiTransfers) : WifiSched
         pull(photos, variant, automatic).added.size
 
     /** Never advance a difference watermark on the strength of a similarly named file or a UI progress value. */
-    suspend fun difference(photos: List<RemotePhoto>, size: DownloadVariant) {
-        val ids = pull(photos, size, true).accepted.mapTo(hashSetOf()) { it.id }
+    suspend fun difference(size: DownloadVariant, select: suspend () -> List<RemotePhoto>) {
+        // Re-read history after any push which acquired the mode since enumeration. Never wait for its writer under this lease.
+        val ids = gate.browse {
+            val photos = select()
+            if (photos.isEmpty()) return@browse emptySet()
+            pull(photos, size, true).accepted.mapTo(hashSetOf()) { it.id }
+        }
+        if (ids.isEmpty()) return
         access.imports.store.tasks.first { tasks ->
             !access.live || tasks.none { it.id in ids && (it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.RUNNING) }
         }

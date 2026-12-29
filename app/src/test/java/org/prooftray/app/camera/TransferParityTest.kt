@@ -16,6 +16,9 @@ import org.prooftray.app.camera.nikon.NikonImageProfile
 import org.prooftray.app.camera.nikon.nikonDeliveredSize
 import org.prooftray.app.camera.nikon.nikonWifiPolicy
 import org.prooftray.app.camera.nikon.supportsNikonWmu
+import org.prooftray.app.camera.runtime.transferKeys
+import org.prooftray.app.camera.sony.SonyFileRef
+import org.prooftray.app.camera.sony.SonyMediaFile
 import org.prooftray.app.camera.sony.SonyOffer
 import org.prooftray.app.camera.sony.SonyTransferGate
 import org.prooftray.app.camera.sony.matchesOffer
@@ -201,6 +204,20 @@ class TransferParityTest {
         assertFalse(photo.matchesOffer(photo.copy(catalogVersion = 2)))
         assertTrue(photo.matchesOffer(photo.copy(handle = 91)))
         Unit
+    }
+
+    @Test fun liveOffersAndCatalogRowsShareOnlyTheSameMaterialAndSize() {
+        val file = SonyMediaFile(SonyFileRef(1, 3, 1), "DCIM/101/A.ARW", 4096, 1, 1, 1730000000000L, 1730000000000L,
+            1730000000000L, "card", 4000, 3000, "material", 1)
+        fun mapped(item: SonyMediaFile) = requireNotNull(cameraPhoto(item.info(), item.ref.id, "body", "camera"))
+        val catalog = mapped(file)
+        val selection = mapped(file.copy(media = "selection:8", createdUtc = 0, createdLocal = 0, managementVersion = null))
+        assertFalse(catalog.asset.id == selection.asset.id)
+        assertTrue(catalog.transferKeys(DownloadVariant.ORIGINAL).intersect(selection.transferKeys(DownloadVariant.ORIGINAL)).isNotEmpty())
+        assertTrue(catalog.transferKeys(small).intersect(selection.transferKeys(small)).isNotEmpty())
+        assertTrue(catalog.transferKeys(small).intersect(selection.transferKeys(DownloadVariant.ORIGINAL)).isEmpty())
+        val jpeg = mapped(file.copy(path = "DCIM/101/A.JPG"))
+        assertTrue(jpeg.transferKeys(DownloadVariant.ORIGINAL).intersect(selection.transferKeys(DownloadVariant.ORIGINAL)).isEmpty())
     }
 
     @Test fun onlyAnExplicitCancelCanSkipACameraOfferAfterALocalFailure() {

@@ -7,7 +7,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.prooftray.app.camera.CameraBrowseSession
@@ -120,13 +119,16 @@ internal class SonyAutomation(
                 val photo = cameraPhoto(file.info(), file.ref.id, session) { null }
                 photo?.takeIf { it.asset.format in policy.formats }?.let { file.media to it }
             }
-            val history = repository.importedKeys()
-            val pending = selected.map { it.second }.filter {
-                it.asset.sizeBytes > 0 && it.asset.id !in failed && !policy.imported(it.asset, history)
-            }.distinctBy { policy.key(it.asset) ?: it.asset.id }
-            if (pending.isNotEmpty()) {
-                differenceStatus(true, "正在接收索尼差量照片")
-                host.transfers(session).difference(pending, policy.variant)
+            if (selected.isNotEmpty()) {
+                host.schedulerFor(session).difference(policy.variant) {
+                    if (link.catalogRevision != revision) return@difference emptyList()
+                    val history = repository.importedKeys()
+                    val pending = selected.map { it.second }.filter {
+                        it.asset.sizeBytes > 0 && it.asset.id !in failed && !policy.imported(it.asset, history)
+                    }.distinctBy { policy.key(it.asset) ?: it.asset.id }
+                    if (pending.isNotEmpty()) differenceStatus(true, "正在接收索尼差量照片")
+                    pending
+                }
                 if (host.wifiSession()?.link !== link) return
             }
             if (!link.connected || revision != link.catalogRevision) continue

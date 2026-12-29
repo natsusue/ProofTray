@@ -23,6 +23,7 @@ import org.prooftray.app.camera.task.TransferOwner
 import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.jpegRepresentationKey
+import org.prooftray.app.domain.representationKey
 
 /** Exactly one scheduler is attached to a published Wi-Fi session. It owns its own wakeups and scheduling policy. */
 internal interface WifiScheduler {
@@ -33,6 +34,12 @@ internal interface WifiScheduler {
 }
 
 internal data class Admission(val added: List<TransferTask>, val accepted: List<TransferTask>)
+
+/** A transient selection and the persistent catalog can identify one material with different local photo IDs. */
+internal fun RemotePhoto.transferKeys(size: DownloadVariant): Set<String> = buildSet {
+    add(if (size == DownloadVariant.ORIGINAL) asset.id else jpegRepresentationKey(asset, size))
+    asset.cameraContentKey?.let { add(representationKey(it, size)) }
+}
 
 /** Statically bound to a single camera and generation. No consumer loop, vendor modes or retry timers live here. */
 internal class WifiTransfers(
@@ -67,8 +74,6 @@ internal class WifiTransfers(
         reuse: (TransferTask, RemotePhoto) -> Boolean = { _, _ -> false }
     ): Admission {
         imports.awaitReady()
-        fun key(photo: RemotePhoto, size: DownloadVariant) =
-            if (size == DownloadVariant.ORIGINAL) photo.asset.id else jpegRepresentationKey(photo.asset, size)
         val result = imports.catalog.admit { tasks ->
             if (!live || photos.any { it.cameraIdentity != owner.sourceId }) throw CancellationException("传输所属的机身已变化")
             if (!automatic) check(photos.all {
@@ -81,18 +86,20 @@ internal class WifiTransfers(
             for ((index, task) in tasks.withIndex()) {
                 if (!task.pending && !(keepCancelled && task.status == DownloadStatus.CANCELLED)) continue
                 if (!owns(task) || (!automatic && task.onDisconnect == ResumeAction.RESELECT)) continue
-                val identity = key(task.photo, task.requested)
-                if (task.pending || identity !in byKey) byKey[identity] = index
+                for (key in task.photo.transferKeys(task.requested)) {
+                    if (task.pending || key !in byKey) byKey[key] = index
+                }
             }
             val added = mutableListOf<TransferTask>()
             val accepted = mutableListOf<TransferTask>()
             for (photo in photos) {
-                val identity = key(photo, variant)
-                val index = byKey[identity]
+                val keys = photo.transferKeys(variant)
+                val matching = keys.mapNotNull(byKey::get)
+                val index = matching.firstOrNull { next[it].pending } ?: matching.firstOrNull()
                 if (index == null) {
                     val task = TransferTask(UUID.randomUUID().toString(), photo, owner, requested = variant, automatic = automatic,
                         batchId = batch, onDisconnect = onDisconnect(photo))
-                    byKey[identity] = next.size
+                    for (key in keys) byKey[key] = next.size
                     next += task
                     added += task
                     accepted += task

@@ -60,7 +60,7 @@ internal class SonySelectionReceiver(
                 if (key in history) continue
                 if (photo.asset.sizeBytes == 0L) { deferred++; continue }
                 report(true, "机身选片 · ${index + 1} / ${handles.size}")
-                val status = host.transfers(session).offer(photo, variant, selection, signal)
+                val status = host.schedulerFor(session).offer(photo, variant, selection, signal)
                 if (signal != selection.current || !link.connected) return
                 when (status) {
                     SonyOffer.SAVED -> if (key != null) history.add(key)
@@ -132,7 +132,7 @@ internal class SonySelectionReceiver(
                     continue
                 }
                 report(true, "机身选片发送 · ${index + 1} / ${entries.size}")
-                val status = host.transfers(session).offer(photo, variant, selection, signal)
+                val status = host.schedulerFor(session).offer(photo, variant, selection, signal)
                 if (!session.link.connected || selection.current != signal) return
                 when (status) {
                     SonyOffer.SAVED -> if (key != null) history.add(key)

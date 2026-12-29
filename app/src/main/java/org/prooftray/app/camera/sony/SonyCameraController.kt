@@ -56,7 +56,7 @@ internal class SonyReports {
 }
 
 internal interface SonyTransferHost : AutomaticTransferHost {
-    fun transfers(session: CameraBrowseSession): SonyWifiTransfers
+    fun schedulerFor(session: CameraBrowseSession): SonyWifiTransfers
     fun finishSelection(generation: Int, message: String?)
     fun selectionBatch(generation: Int, version: Int?)
     suspend fun handles(session: CameraBrowseSession, changes: SonyCatalogChanges): CameraObjectSnapshot
@@ -111,11 +111,11 @@ internal class SonyCameraController(
         }
     }
 
-    override fun transfers(session: CameraBrowseSession) = host.scheduler(session) as SonyWifiTransfers
+    override fun schedulerFor(session: CameraBrowseSession) = host.scheduler(session) as SonyWifiTransfers
 
     suspend fun resumeBatch(generation: Int, batch: String) {
         val session = wifiSession()?.takeIf { it.generation == generation && it.link.make == CameraMake.SONY } ?: return
-        transfers(session).resumeBatch(generation, batch)
+        schedulerFor(session).resumeBatch(generation, batch)
     }
 
     override fun manualVariant(options: AppSettings) = options.sonyOptions.phoneSize
