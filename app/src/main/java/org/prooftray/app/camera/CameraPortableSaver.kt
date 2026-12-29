@@ -15,17 +15,6 @@ import org.prooftray.app.data.previewOrientation
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.MediaFormat
 
-internal class UnsupportedCameraImage(message: String) : IOException(message)
-
-internal fun portableFormat(bytes: ByteArray): MediaFormat {
-    if (bytes.size !in 4..(16 * 1024 * 1024)) throw UnsupportedCameraImage("便携副本大小异常")
-    return when (PreviewImageInfo.read(bytes)?.mimeType) {
-        "image/jpeg" -> MediaFormat.JPEG
-        "image/heic", "image/heif" -> MediaFormat.HEIF
-        else -> throw UnsupportedCameraImage("相机未提供可识别的 JPEG 或 HEIF 副本")
-    }
-}
-
 /** Write only the pending copy. The queue owns publication and import history for both transports. */
 internal class CameraPortableSaver(context: Context, private val outputs: CameraOutputStore) {
     private val repository = PhotoRepository.get(context)

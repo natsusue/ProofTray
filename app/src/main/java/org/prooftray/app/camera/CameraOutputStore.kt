@@ -20,8 +20,6 @@ import org.prooftray.app.domain.jpegRepresentationKey
 import org.prooftray.app.domain.photoMimeType
 import org.prooftray.app.domain.representationKey
 
-internal class CameraOutputException(message: String, cause: Throwable? = null) : IOException(message, cause)
-
 /** Only a fresh pending row can be opened for a new write. Existing checkpoints need non-truncating access. */
 internal enum class CameraOutputAccess {
     INSPECT, CREATE, RESUME;

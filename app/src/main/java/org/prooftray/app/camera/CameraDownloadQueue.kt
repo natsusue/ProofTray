@@ -24,6 +24,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.prooftray.app.ImportFeedback
+import org.prooftray.app.camera.core.transfer.portableFormat
 import org.prooftray.app.data.GalleryPublisher
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.data.sourceGeometry
