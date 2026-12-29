@@ -53,6 +53,13 @@ android {
         compose = true
     }
 
+    // Opt-in loopback suite uses a desktop build of our JNI codec. Ordinary Android builds keep strict mock behavior.
+    providers.gradleProperty("ptpHostLibraryDir").orNull?.let { library ->
+        sourceSets.getByName("test").java.srcDir("src/hostTest/kotlin")
+        testOptions.unitTests.isReturnDefaultValues = true
+        tasks.withType<Test>().configureEach { systemProperty("java.library.path", file(library).absolutePath) }
+    }
+
     buildTypes {
         release {
             isDebuggable = false
