@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.IconButton
@@ -20,12 +22,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.prooftray.app.camera.CameraConfirmation
 import org.prooftray.app.camera.CameraMake
 import org.prooftray.app.camera.CameraPrompt
+import org.prooftray.app.camera.CameraState
+import org.prooftray.app.camera.ConnectionPhase
+
+internal fun CameraConnectionSummary.statusTone(camera: CameraState): StatusTone = when {
+    camera.connectionPhase == ConnectionPhase.FAILED && !busy && !camera.connected -> StatusTone.ERROR
+    camera.connected || bluetoothReady -> StatusTone.ACCENT
+    else -> StatusTone.NEUTRAL
+}
 
 @Composable
 internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, onOpen: (CameraPanel?) -> Unit) {
@@ -40,14 +50,13 @@ internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, on
                 val canSelect = state.settings.cameras.isNotEmpty()
                 Column(Modifier.weight(1f).clickable(enabled = canSelect, onClickLabel = "查看我的相机") {
                     onOpen(CameraPanel.DEVICES)
-                }.padding(vertical = 8.dp)) {
+                }.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (camera.connected) "$name · 已连接" else name, Modifier.weight(1f, fill = false),
+                        Text(name, Modifier.weight(1f, fill = false),
                             style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (canSelect) AppIcon(AppGlyph.FORWARD, modifier = Modifier.rotate(90f))
+                        if (canSelect) AppIcon(AppGlyph.CHEVRON_DOWN)
                     }
-                    if (!camera.connected) Text(summary.title, style = MaterialTheme.typography.bodySmall, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    StatusPill(if (camera.connected) "已连接" else summary.title, summary.statusTone(camera), dot = true)
                 }
                 if (camera.connected) {
                     if (!camera.readingCatalog) IconButton(onClick = actions.onRefreshCamera, enabled = !camera.busy && !camera.connecting) {
@@ -65,10 +74,16 @@ internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, on
             if (camera.readingCatalog || (camera.catalogStopped && camera.hasMore)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(if (camera.total < 0) "已读取 ${camera.indexed} 张" else "已读取 ${camera.indexed} / ${camera.total}",
-                        Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                        Modifier.weight(1f), style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
                     if (camera.readingCatalog) TextButton(onClick = actions.onStopCatalogRead, enabled = !camera.catalogStopped) {
                         Text(if (camera.catalogStopped) "正在停止" else "停止读取")
                     } else TextButton(onClick = actions.onLoadMoreCamera) { Text("继续加载") }
+                }
+                val bar = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape)
+                if (camera.total > 0) {
+                    LinearProgressIndicator(progress = { (camera.indexed.toFloat() / camera.total).coerceIn(0f, 1f) }, modifier = bar)
+                } else if (camera.readingCatalog) {
+                    LinearProgressIndicator(modifier = bar)
                 }
             }
         }

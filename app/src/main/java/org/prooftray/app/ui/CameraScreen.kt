@@ -41,7 +41,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -86,17 +85,7 @@ internal fun CameraScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    val canSelect = state.settings.cameras.isNotEmpty()
-                    Column(Modifier.weight(1f).clickable(enabled = canSelect, onClickLabel = "查看我的相机") { openPanel(CameraPanel.DEVICES) },
-                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(state.connectionCameraName.ifBlank { "我的相机" }, Modifier.weight(1f, fill = false),
-                                style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (canSelect) AppIcon(AppGlyph.FORWARD, modifier = Modifier.rotate(90f))
-                        }
-                        Text(summary.title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                CameraHero(state, summary, onSelect = { openPanel(CameraPanel.DEVICES) }) {
                     Box {
                         IconButton(onClick = { menu = true }) { AppIcon(AppGlyph.MORE, "连接选项") }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -285,19 +274,50 @@ internal fun CameraScreen(
 }
 
 @Composable
-private fun DiscoveredCameraRow(make: CameraMake, name: String, status: String, enabled: Boolean, onClick: () -> Unit) {
-    ListItem(headlineContent = { Text(name.ifBlank { "相机" }) }, supportingContent = { Text(status) },
-        leadingContent = {
-            Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer) {
-                Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-                    when (make) {
-                        CameraMake.NIKON -> Text("Nikon", style = MaterialTheme.typography.labelSmall)
-                        CameraMake.SONY -> Text("SONY", style = MaterialTheme.typography.labelSmall)
-                        CameraMake.OTHER -> AppIcon(AppGlyph.CAMERA, "相机")
+private fun CameraHero(state: LibraryUiState, summary: CameraConnectionSummary, onSelect: () -> Unit, menu: @Composable () -> Unit) {
+    val camera = state.camera
+    val make = camera.pairingTarget?.make ?: when {
+        camera.connected -> camera.make
+        else -> state.settings.selectedCamera?.make ?: CameraMake.OTHER
+    }
+    val canSelect = state.settings.cameras.isNotEmpty()
+    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f).clickable(enabled = canSelect, role = Role.Button, onClickLabel = "查看我的相机", onClick = onSelect),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                CameraBadge(make)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(state.connectionCameraName.ifBlank { "我的相机" }, Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.headlineSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (canSelect) AppIcon(AppGlyph.CHEVRON_DOWN)
                     }
+                    StatusPill(summary.title, summary.statusTone(camera), dot = true, maxLines = 2)
                 }
             }
-        }, colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            menu()
+        }
+    }
+}
+
+@Composable
+private fun CameraBadge(make: CameraMake) {
+    Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer) {
+        Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+            when (make) {
+                CameraMake.NIKON -> Text("Nikon", style = MaterialTheme.typography.labelSmall)
+                CameraMake.SONY -> Text("SONY", style = MaterialTheme.typography.labelSmall)
+                CameraMake.OTHER -> AppIcon(AppGlyph.CAMERA, "相机")
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoveredCameraRow(make: CameraMake, name: String, status: String, enabled: Boolean, onClick: () -> Unit) {
+    ListItem(headlineContent = { Text(name.ifBlank { "相机" }) }, supportingContent = { Text(status) },
+        leadingContent = { CameraBadge(make) }, colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.55f).clickable(enabled = enabled, role = Role.Button, onClick = onClick))
 }
 

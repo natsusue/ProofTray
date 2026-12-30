@@ -94,12 +94,23 @@ internal fun rememberCameraAccess(model: LibraryViewModel): CameraAccess {
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val action = pendingCameraAction
         pendingCameraAction = null
-        if (requiredPermissions.all(::granted)) {
+        val missing = requiredPermissions.filterNot(::granted)
+        if (missing.isEmpty()) {
             if (action != null) runCameraAction(action)
             else if (pairedWifiTarget != null) ensurePhoneWifi(::connectRequestedCamera)
         } else {
             pairedWifiTarget = null
-            model.showError("连接功能需要附近设备权限；Android 12 及以下的 Wi‑Fi 连接还需要定位权限。", needsSettings = true)
+            val missingLabels = missing.map { permission ->
+                when (permission) {
+                    Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT -> "附近蓝牙设备"
+                    Manifest.permission.NEARBY_WIFI_DEVICES -> "附近 Wi‑Fi 设备"
+                    Manifest.permission.ACCESS_FINE_LOCATION ->
+                        if (granted(Manifest.permission.ACCESS_COARSE_LOCATION)) "精确位置信息" else "位置信息"
+                    Manifest.permission.ACCESS_COARSE_LOCATION -> "位置信息"
+                    else -> permission
+                }
+            }.distinct()
+            model.showError("连接功能需要${missingLabels.joinToString("和")}权限。", needsSettings = true)
         }
     }
     fun requestPermissions(bluetooth: Boolean, scanning: Boolean, wifi: Boolean, notify: Boolean = false, action: () -> Unit) {
@@ -115,16 +126,22 @@ internal fun rememberCameraAccess(model: LibraryViewModel): CameraAccess {
                 add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
         }
-        val notifications = if (Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
-            listOf(Manifest.permission.POST_NOTIFICATIONS)
-        } else emptyList()
-        if (required.all(::granted) && (!notify || notifications.isEmpty())) {
+        val requested = required.filterNotTo(mutableListOf<String>(), ::granted)
+        // Android 12 and 12L require both permissions even when upgrading an existing approximate grant.
+        if (Build.VERSION.SDK_INT in 31..32 && Manifest.permission.ACCESS_FINE_LOCATION in requested &&
+            Manifest.permission.ACCESS_COARSE_LOCATION !in requested) {
+            requested.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        if (notify && Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS)) {
+            requested.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (requested.isEmpty()) {
             runCameraAction(action)
             return
         }
         requiredPermissions = required.toTypedArray()
         pendingCameraAction = forCurrentCamera(action)
-        permissions.launch((required.filterNot(::granted) + notifications).toTypedArray())
+        permissions.launch(requested.toTypedArray())
     }
 
     return object : CameraAccess {
