@@ -40,12 +40,42 @@ class PhotoEditSessionTest {
     @Test fun previousEditWarningNamesOnlyEnabledEffectsAndCountsUneditedPhotos() {
         val photos = listOf(raw, jpeg)
         val edited = setOf(raw.id)
-        assertEquals("调色「测试调色」/边框「测试」来自之前的编辑，将应用到这 1 张；不需要时可关闭开关",
+        assertEquals("沿用上次的调色「测试调色」和边框「测试」，将一并应用到这 2 张照片，其中 1 张未单独编辑",
             previousEditWarning(look, frame, ExportEffects(true, true), photos, edited))
-        assertEquals("边框「测试」来自之前的编辑，将应用到这 2 张；不需要时可关闭开关",
+        assertEquals("沿用上次的边框「测试」，将应用到当前这 2 张照片",
             previousEditWarning(look, frame, ExportEffects(false, true), photos, emptySet()))
-        assertEquals("调色「测试调色」来自之前的编辑，将应用到这 1 张；不需要时可关闭开关",
+        assertEquals("沿用上次的调色「测试调色」，将一并应用到这 2 张照片，其中 1 张未单独编辑",
             previousEditWarning(look, frame, ExportEffects(true, false), photos, edited))
+        assertEquals("沿用上次的调色「测试调色」，将应用到当前照片",
+            previousEditWarning(look, null, ExportEffects(true, true), listOf(jpeg), edited))
+    }
+
+    @Test fun sessionScopeDistinguishesSingleBatchAndPartiallyEditedTargets() {
+        val edited = setOf("a", "b")
+        val both = activeEditEffects(look, frame)
+        assertEquals("沿用上次的调色和边框，将应用到当前照片", editSessionScopeNotice(setOf("c"), edited, both))
+        assertEquals("沿用上次的调色，将应用到当前这 2 张照片",
+            editSessionScopeNotice(setOf("c", "d"), edited, activeEditEffects(look, null)))
+        assertEquals("沿用上次的边框，将一并应用到这 3 张照片，其中 2 张未单独编辑",
+            editSessionScopeNotice(setOf("b", "c", "d"), edited, activeEditEffects(ColorLookSettings(), frame)))
+        assertNull(editSessionScopeNotice(setOf("a"), edited, both))
+        assertNull(editSessionScopeNotice(emptySet(), edited, both))
+        assertNull(editSessionScopeNotice(setOf("c"), edited, activeEditEffects(ColorLookSettings(), null)))
+    }
+
+    @Test fun onlyEnabledCompatibleInheritedEffectsCanTriggerAnExportWarning() {
+        val log = ColorLookSettings(lutId = "a".repeat(64), usage = LutUsage.nlog)
+        assertEquals(ExportEffects(false, true), activeEditEffects(log, frame, allowLog = false))
+        assertEquals(ExportEffects(true, true), activeEditEffects(log, frame, allowLog = true))
+        val both = ExportEffects(true, true)
+        val frameOnly = ExportEffects(false, true)
+        assertEquals("沿用上次的边框「测试」，将应用到当前照片",
+            previousEditWarning(log, frame, both, listOf(jpeg), emptySet()))
+        assertEquals(frameOnly, both.intersect(frameOnly))
+        assertEquals(frameOnly, frameOnly.intersect(both))
+        assertEquals(ExportEffects(false, false), frameOnly.intersect(ExportEffects(true, false)))
+        assertNull(previousEditWarning(look, frame, both.forFormat(ExportFormat.ORIGINAL), listOf(raw), emptySet()))
+        assertNull(previousEditWarning(look, frame, both.forFormat(ExportFormat.TIFF), listOf(raw), emptySet()))
     }
 
     @Test fun editorAndSelectionsWithoutInheritedEffectsShowNoWarning() {
