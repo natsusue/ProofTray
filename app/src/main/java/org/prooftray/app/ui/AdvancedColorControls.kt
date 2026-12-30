@@ -6,9 +6,12 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -102,7 +105,8 @@ private fun HslColorControls(look: ColorLookSettings, change: (ColorLookSettings
             if (i == selected) value else old
         })))
     }
-    EditToolPane(modifier, pinned = { HslBandSelector(selected, look.adjustments.hsl.map { it != HslBand() }) { selected = it } }) {
+    val modified = look.adjustments.hsl.map { it != HslBand() }
+    HslToolPane(modifier, selector = { HslBandSelector(selected, modified) { selected = it } }) {
         Surface(Modifier.fillMaxWidth().padding(horizontal = 12.dp), shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow) {
             Column(Modifier.padding(vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -126,6 +130,18 @@ private fun HslColorControls(look: ColorLookSettings, change: (ColorLookSettings
                     update(band.copy(luminance = it))
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun HslToolPane(modifier: Modifier, selector: @Composable () -> Unit, controls: @Composable () -> Unit) {
+    BoxWithConstraints(modifier) {
+        // Let the swatches scroll with the sliders when pinning them would leave too little room to adjust a value.
+        val pin = maxHeight >= (if (maxWidth < 340.dp) 192.dp else 136.dp)
+        EditToolPane(Modifier.fillMaxSize(), pinned = { if (pin) selector() }) { viewport ->
+            if (!pin) Box(Modifier.heightIn(max = viewport.height)) { selector() }
+            controls()
         }
     }
 }

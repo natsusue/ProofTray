@@ -1,15 +1,157 @@
 package org.prooftray.app.ui
 
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.*
 import org.junit.Test
 import org.prooftray.app.domain.ColorLookSettings
 import org.prooftray.app.domain.ExportDialogDraft
+import org.prooftray.app.domain.ExportEffects
 import org.prooftray.app.domain.ExportFormat
 import org.prooftray.app.domain.ExportPreferences
+import org.prooftray.app.domain.LutUsage
+import org.prooftray.app.domain.MediaFormat
+import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PhotoEditTab
+import org.prooftray.app.domain.editSessionScopeNotice
+import org.prooftray.app.domain.previousEditWarning
 import org.prooftray.app.frame.FrameTemplates
 
 class PhotoEditorStateTest {
+    private val previousLook = ColorLookSettings(name = "上次调色", exposure = .5f)
+    private val previousFrame = FrameTemplates.blank()
+    private val both = ExportEffects(true, true)
+    private val neither = ExportEffects(false, false)
+
+    private fun inheritedSession() = PhotoEditorState(listOf("a", "b"), "b", PhotoEditTab.COLOR, previousLook, previousFrame,
+        sessionPhotoIds = setOf("a"))
+
+    @Test fun editorLayoutUsesTheSameLandscapeBreakpointAndBoundedPortraitDeck() {
+        assertTrue(useSideBySideEditLayout(640.dp, 360.dp))
+        assertFalse(useSideBySideEditLayout(360.dp, 640.dp))
+        assertFalse(useSideBySideEditLayout(479.dp, 360.dp))
+        assertTrue(useSideBySideEditLayout(480.dp, 360.dp))
+        assertTrue(useSideBySideEditLayout(700.dp, 900.dp))
+        assertEquals(160.dp, editToolDeckHeight(320.dp))
+        assertEquals(220.dp, editToolDeckHeight(400.dp))
+        assertEquals(248.dp, editToolDeckHeight(500.dp))
+        assertEquals(288.dp, editToolDeckHeight(640.dp))
+        assertEquals(372.dp, editToolDeckHeight(1024.dp))
+    }
+
+    @Test fun originalToggleSurvivesReleaseButBothGesturesAndDirectAdjustmentsResumeTheEffect() {
+        val comparison = ColorPreviewComparison()
+        assertFalse(comparison.showingOriginal(holding = false))
+        assertTrue(comparison.showingOriginal(holding = true))
+        assertFalse(comparison.original)
+        comparison.toggle()
+        comparison.gesture(false)
+        assertTrue(comparison.showingOriginal(holding = false))
+        comparison.gesture(true)
+        assertFalse(comparison.original)
+        comparison.toggle()
+        comparison.adjusting()
+        assertFalse(comparison.showingOriginal(holding = false))
+        assertTrue(comparison.showingOriginal(holding = true))
+        comparison.toggle()
+        comparison.toggle()
+        assertFalse(comparison.original)
+    }
+
+    @Test fun inheritanceRequiresBothAnActiveEffectAndANewTarget() {
+        val same = PhotoEditorState(listOf("a"), "a", PhotoEditTab.FRAME, previousLook, previousFrame, sessionPhotoIds = setOf("a", "b"))
+        assertEquals(neither, same.inheritedEffects)
+        same.clearInheritedEffects()
+        assertFalse(same.hasChanges)
+        val fresh = PhotoEditorState(listOf("b"), "b", PhotoEditTab.COLOR, ColorLookSettings(), null, sessionPhotoIds = setOf("a"))
+        fresh.changeLook(previousLook)
+        fresh.frameState.value.getOrThrow().replace(previousFrame)
+        assertEquals(neither, fresh.inheritedEffects)
+        val mixed = inheritedSession()
+        assertEquals(both, mixed.inheritedEffects)
+        assertNull(editSessionScopeNotice(setOf("a"), mixed.sessionPhotoIds, mixed.inheritedEffects))
+    }
+
+    @Test fun changingColorPreservesOnlyTheFrameWarningAndItsScopeAcrossRebinding() {
+        val session = inheritedSession()
+        session.beginColorGesture()
+        session.changeLook(previousLook)
+        session.endColorGesture()
+        assertEquals(both, session.inheritedEffects)
+        val custom = previousLook.copy(name = "新调色", exposure = 1f)
+        session.changeLook(custom)
+        val retained = checkNotNull(LibraryUiState(editor = session).copy(isLoading = true).editor)
+        assertEquals(ExportEffects(false, true), retained.inheritedEffects)
+        val assets = listOf(PhotoAsset("a", "content:a", "a.JPG", MediaFormat.JPEG), PhotoAsset("b", "content:b", "b.JPG", MediaFormat.JPEG))
+        assertEquals("沿用上次的边框「${previousFrame.name}」，将一并应用到这 2 张照片，其中 1 张未单独编辑",
+            previousEditWarning(custom, retained.frame.value, both.intersect(retained.inheritedEffects), assets, retained.sessionPhotoIds))
+        retained.clearInheritedEffects()
+        assertNull(retained.frame.value)
+        assertFalse(retained.frameState.value.getOrThrow().enabled)
+        assertEquals(custom, retained.look.value)
+        assertEquals(neither, retained.inheritedEffects)
+    }
+
+    @Test fun editingTheFrameThenClearingInheritanceLeavesTheNewFrameIntact() {
+        val session = inheritedSession()
+        val editor = session.frameState.value.getOrThrow()
+        editor.change { it.copy(custom = "新文字") }
+        assertEquals(ExportEffects(true, false), session.inheritedEffects)
+        session.lookKey.value = "preset:previous"
+        session.clearInheritedEffects()
+        assertEquals(ColorLookSettings(), session.look.value)
+        assertNull(session.lookKey.value)
+        assertEquals("新文字", session.frame.value?.custom)
+        assertTrue(editor.enabled)
+        assertEquals(neither, session.inheritedEffects)
+    }
+
+    @Test fun removingBothInheritedEffectsIsUndoableAndExplicitRestoresAreLocalEdits() {
+        val session = inheritedSession()
+        session.clearInheritedEffects()
+        assertEquals(neither, session.inheritedEffects)
+        assertTrue(session.look.value.isIdentity)
+        assertNull(session.frame.value)
+        assertFalse(session.requestClose())
+        session.undoColor()
+        session.frameState.value.getOrThrow().undo()
+        assertEquals(previousLook, session.look.value)
+        assertEquals(previousFrame, session.frame.value)
+        assertEquals(neither, session.inheritedEffects)
+        session.redoColor()
+        session.frameState.value.getOrThrow().redo()
+        assertEquals(neither, session.inheritedEffects)
+    }
+
+    @Test fun automaticLutRemovalDoesNotClaimTheUserEditedRemainingExposure() {
+        val lut = previousLook.copy(lutId = "a".repeat(64))
+        val session = PhotoEditorState(listOf("b"), "b", PhotoEditTab.COLOR, lut, null, sessionPhotoIds = setOf("a"))
+        session.changeLook(lut.withoutLut(), userEdit = false)
+        assertEquals(ExportEffects(true, false), session.inheritedEffects)
+        session.changeLook(ColorLookSettings(), userEdit = false)
+        assertEquals(neither, session.inheritedEffects)
+    }
+
+    @Test fun automaticLogRemovalCannotBeUndoneOrRedoneOnNonRawPhotos() {
+        val session = PhotoEditorState(listOf("a"), "a", PhotoEditTab.COLOR, previousLook, null)
+        val log = previousLook.copy(lutId = "a".repeat(64), usage = LutUsage.nlog)
+        session.changeLook(log)
+        session.changeLook(log.copy(exposure = 1f))
+        session.changeLook(log.copy(exposure = 2f))
+        session.undoColor()
+        val compatible = session.look.value.withoutLut()
+        session.beginColorGesture()
+        session.sanitizeColorHistory(allowLog = false)
+        session.changeLook(compatible, userEdit = false)
+        session.endColorGesture()
+        assertFalse(session.canRedoColor)
+        session.undoColor()
+        assertEquals(previousLook, session.look.value)
+        assertFalse(session.canUndoColor)
+        session.redoColor()
+        assertEquals(compatible, session.look.value)
+        assertFalse(session.look.value.usesLog)
+    }
+
     @Test fun removingOneSessionEffectKeepsItsPhotoIdsUntilBothEffectsAreCleared() {
         val look = ColorLookSettings(exposure = 1f)
         val frame = FrameTemplates.blank()

@@ -3,11 +3,12 @@ package org.prooftray.app.ui
 import android.graphics.Bitmap
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.RememberObserver
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalContext
 import java.io.Closeable
 import kotlinx.coroutines.CancellationException
@@ -93,11 +94,28 @@ internal fun <T> rememberEditResult(initial: T, vararg keys: Any?, load: suspend
     return result
 }
 
+/** A lease acquired during composition also needs releasing if that composition never commits. */
+internal class RememberedEditResource<T>(val value: T, private val release: () -> Unit) : RememberObserver {
+    private var closed = false
+
+    override fun onRemembered() = Unit
+    override fun onForgotten() = close()
+    override fun onAbandoned() = close()
+
+    @Synchronized private fun close() {
+        if (closed) return
+        closed = true
+        release()
+    }
+}
+
 @Composable
 internal fun rememberEditBitmap(image: EditBitmap?): Bitmap? {
-    val lease = remember(image) { image?.retain() }
-    DisposableEffect(lease) { onDispose { lease?.close() } }
-    return lease?.bitmap
+    if (image == null) return null
+    return remember(image) {
+        val lease = image.retain()
+        RememberedEditResource(lease.bitmap, lease::close)
+    }.value
 }
 
 internal data class ColorPreviewSource(

@@ -1,6 +1,7 @@
 package org.prooftray.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,12 +11,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
@@ -24,6 +25,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -44,8 +46,6 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -57,6 +57,7 @@ import org.prooftray.app.domain.ColorLookSettings
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PhotoEditTab
+import org.prooftray.app.domain.editSessionScopeNotice
 import org.prooftray.app.domain.photoEditSession
 
 internal typealias PhotoEditMenuContent = @Composable (closeMenu: () -> Unit) -> Unit
@@ -69,8 +70,12 @@ internal fun PhotoEditScreen(
     launch: AppLaunch?, onLaunchHandled: (String) -> Unit, onNavigate: (AppTarget, String?) -> Unit, onDismiss: () -> Unit
 ) {
     val allowLog = assets.all { it.format == MediaFormat.RAW }
-    var draftLook by session.look
-    var draftFrame by session.frame
+    val targetIds = remember(assets) { assets.mapTo(linkedSetOf()) { it.id } }
+    val scopeNotice = remember(targetIds, session.sessionPhotoIds, session.inheritedEffects) {
+        editSessionScopeNotice(targetIds, session.sessionPhotoIds, session.inheritedEffects)
+    }
+    val draftLook by session.look
+    val draftFrame by session.frame
     var draftLookKey by session.lookKey
     var awaitingImport by session.awaitingImport
     var tab by session.tab
@@ -87,19 +92,24 @@ internal fun PhotoEditScreen(
     val currentIndex = index.coerceIn(0, assets.lastIndex)
     LaunchedEffect(assets.size) { session.clampIndex(assets.size) }
     val asset = assets[currentIndex]
+    var gestureNotice by remember(session, tab, asset.uri, reload) { mutableStateOf<String?>(null) }
+    fun holdScopeNotice(active: Boolean) {
+        gestureNotice = if (active) gestureNotice ?: scopeNotice else null
+    }
     var metadataOverride by remember(asset.uri, reload) { mutableStateOf<Map<String, String>?>(null) }
     val frameState by session.frameState
     val editor = frameState.getOrNull()
     var seenDeletions by session.seenDeletions
     LaunchedEffect(state.deletedFrameTemplateIds) {
         val deleted = state.deletedFrameTemplateIds - seenDeletions
-        if (draftFrame?.id in deleted) { editor?.clear(); draftFrame = null }
+        if (draftFrame?.id in deleted) session.clearFrame()
         seenDeletions = state.deletedFrameTemplateIds
     }
-    LaunchedEffect(state.luts, state.removedLuts, allowLog) {
+    LaunchedEffect(session, state.luts, state.removedLuts, allowLog) {
+        session.sanitizeColorHistory(allowLog)
         if ((!allowLog && draftLook.usesLog) ||
             (draftLook.lutId != null && (state.luts + state.removedLuts).none { it.id == draftLook.lutId })) {
-            session.changeLook(draftLook.withoutLut()); draftLookKey = null
+            session.changeLook(draftLook.withoutLut(), userEdit = false); draftLookKey = null
         }
     }
     LaunchedEffect(state.colorImportRevision) {
@@ -117,7 +127,7 @@ internal fun PhotoEditScreen(
         session.endColorGesture()
         editor?.endGesture()
         val committed = photoEditSession(draftLook, draftFrame)
-        actions.onCommitEdit(committed.look ?: ColorLookSettings(), committed.frame, assets.mapTo(linkedSetOf()) { it.id })
+        actions.onCommitEdit(committed.look ?: ColorLookSettings(), committed.frame, targetIds)
     }
     fun finishClose() {
         onDismiss()
@@ -153,10 +163,13 @@ internal fun PhotoEditScreen(
             onRedo = { if (color) session.redoColor() else frameEditor?.redo() },
             onExport = { session.endColorGesture(); editor?.endGesture(); exporting = true },
             onResetLook = { session.endColorGesture(); session.changeLook(ColorLookSettings()); draftLookKey = null },
-            onClearFrame = { editor?.clear(); draftFrame = null }, extraMenu = extra)
+            onClearFrame = session::clearFrame, extraMenu = extra)
+        (gestureNotice ?: scopeNotice)?.let { notice ->
+            EditScopeBanner(notice, "清除沿用", enabled = gestureNotice == null && editor?.busy != true, onClick = session::clearInheritedEffects)
+        }
     }
     val pager: @Composable BoxScope.() -> Unit = {
-        PhotoEditPager(currentIndex, assets.size, Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)) { next ->
+        PhotoEditPager(currentIndex, assets.size, Modifier) { next ->
             editor?.endGesture(); editor?.selectedId = null; index = next; ready = false
         }
     }
@@ -172,13 +185,16 @@ internal fun PhotoEditScreen(
                             awaitingImport = state.colorImportRevision; actions.onImportColor()
                         },
                             photos = sources, graded = graded, allowLog = allowLog,
-                            onGesture = { if (it) session.beginColorGesture() else session.endColorGesture() },
+                            onGesture = { active ->
+                                holdScopeNotice(active)
+                                if (active) session.beginColorGesture() else session.endColorGesture()
+                            },
                             onReady = { ready = it }, onRetry = { reload++; ready = false }, header = header, pager = pager)
                         else if (editor != null) FrameEditorScreen(asset, graded, metadataOverride ?: sources.values, editor, state, actions,
                             operationScope = frameScope, snackbar = frameSnackbar,
                             onMetadataChanged = { metadataOverride = it },
                             onReady = { ready = it && graded.renderedLook == draftLook }, onRetry = { reload++; ready = false },
-                            header = header, pager = pager)
+                            header = header, pager = pager, onGesture = ::holdScopeNotice)
                         else {
                             header(null)
                             FrameEditorLoadError(frameState.exceptionOrNull()?.message ?: "无法读取边框模板",
@@ -194,12 +210,13 @@ internal fun PhotoEditScreen(
             }, Modifier.align(Alignment.BottomCenter), frameSnackbar)
         }
     }
-    if (exporting) ExportDialog(assets, draftLook, draftFrame, state, actions, sessionPhotoIds = null,
+    if (exporting) ExportDialog(assets, draftLook, draftFrame, state, actions, sessionPhotoIds = session.sessionPhotoIds,
+        inheritedEffects = session.inheritedEffects,
         onChange = { target, choices -> exportDraft = choices; exporting = false; switchTo(target) }, onExport = { options, directory ->
-            commit(); actions.onExportPhotos(assets.mapTo(linkedSetOf()) { it.id }, options, directory); onDismiss()
+            commit(); actions.onExportPhotos(targetIds, options, directory); onDismiss()
         }, onDismiss = { exporting = false; exportDraft = null }, initial = exportDraft)
     if (confirmingClose) AlertDialog(onDismissRequest = ::cancelClose, title = { Text("保留修改？") },
-        text = { Text("可以保留本次编辑，或放弃修改并关闭。") }, confirmButton = {
+        text = { Text("保留后，调色和边框将用于成片导出，也可能沿用到后续照片。可随时清除。") }, confirmButton = {
             TextButton(onClick = { confirmingClose = false; commit(); finishClose() }) { Text("保留修改") }
         }, dismissButton = {
             Row {
@@ -245,30 +262,41 @@ private fun PhotoEditHeader(
     }
 }
 
-@Composable
-internal fun EditPhotoLabel(name: String, detail: String?, modifier: Modifier = Modifier) {
-    Row(modifier.widthIn(max = 240.dp).clip(MaterialTheme.shapes.small).background(Color.Black.copy(alpha = .55f))
-        .padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(name, Modifier.weight(1f, fill = false), color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.labelSmall)
-        detail?.let { Text(" · $it", color = Color.White.copy(alpha = .75f), maxLines = 1, style = MaterialTheme.typography.labelSmall) }
-    }
-}
+internal fun useSideBySideEditLayout(maxWidth: Dp, maxHeight: Dp): Boolean =
+    maxWidth >= 700.dp || (maxWidth > maxHeight && maxWidth >= 480.dp)
 
-internal fun editPanelMaxHeight(width: Dp, height: Dp, photoAspect: Float? = null): Dp {
-    val preview = minOf(height * 0.45f, photoAspect?.let { width * it } ?: height).coerceAtLeast(height * 0.3f)
-    return height - preview
+internal fun editToolDeckHeight(maxHeight: Dp): Dp =
+    (maxHeight * 0.45f).coerceIn(248.dp, 372.dp).coerceAtMost((maxHeight - 180.dp).coerceAtLeast(160.dp))
+
+/** Reserve the same strip below both canvases so changing tools never moves the photo. */
+@Composable
+internal fun EditPreviewStage(modifier: Modifier, label: String, canvasModifier: Modifier = Modifier,
+    actions: @Composable () -> Unit = {}, content: @Composable BoxScope.() -> Unit) {
+    Column(modifier.background(PhotoCanvasDarkSurface)) {
+        Box(Modifier.fillMaxWidth().weight(1f).then(canvasModifier), contentAlignment = Alignment.Center, content = content)
+        Column(Modifier.fillMaxWidth().height(40.dp).background(PhotoCanvasSurfaceElevated)) {
+            HorizontalDivider(thickness = 1.dp, color = PhotoCanvasHairline)
+            Row(Modifier.fillMaxSize().padding(start = 12.dp, end = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(label, Modifier.weight(1f).padding(end = 4.dp), color = PhotoCanvasMutedContent, maxLines = 1,
+                    overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.labelSmall)
+                actions()
+            }
+        }
+    }
 }
 
 @Composable
 private fun PhotoEditPager(index: Int, count: Int, modifier: Modifier, onChange: (Int) -> Unit) {
     if (count < 2) return
-    Surface(modifier, shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = .94f),
-        tonalElevation = 3.dp) {
+    val colors = IconButtonDefaults.iconButtonColors(contentColor = PhotoCanvasContent,
+        disabledContentColor = PhotoCanvasMutedContent.copy(alpha = 0.45f))
+    Surface(modifier, shape = MaterialTheme.shapes.extraLarge, color = PhotoCanvasSurfaceElevated, contentColor = PhotoCanvasContent,
+        border = BorderStroke(1.dp, PhotoCanvasHairline), tonalElevation = 0.dp) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            IconButton(enabled = index > 0, onClick = { onChange(index - 1) }) { AppIcon(AppGlyph.BACK, "上一张") }
+            IconButton(enabled = index > 0, onClick = { onChange(index - 1) }, colors = colors) { AppIcon(AppGlyph.BACK, "上一张") }
             Text("${index + 1} / $count", style = MaterialTheme.typography.labelMedium)
-            IconButton(enabled = index < count - 1, onClick = { onChange(index + 1) }) { AppIcon(AppGlyph.FORWARD, "下一张") }
+            IconButton(enabled = index < count - 1, onClick = { onChange(index + 1) }, colors = colors) { AppIcon(AppGlyph.FORWARD, "下一张") }
         }
     }
 }

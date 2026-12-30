@@ -4,10 +4,15 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -19,8 +24,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -46,12 +53,13 @@ internal fun CurveColorControls(curves: List<ToneCurve>, inputHistogram: @Compos
     val hitRadius = with(LocalDensity.current) { 24.dp.toPx() }
     val grid = MaterialTheme.colorScheme.outlineVariant
     val background = MaterialTheme.colorScheme.surfaceContainerHigh
-    val ink = if (channel == 0) MaterialTheme.colorScheme.primary else histogramColors[channel - 1]
+    val curveColors = if (isSystemInDarkTheme()) histogramColors else listOf(Color(0xFFC62828), Color(0xFF2E7D32), Color(0xFF1565C0))
+    val ink = if (channel == 0) MaterialTheme.colorScheme.primary else curveColors[channel - 1]
     val labels = listOf("RGB", "红", "绿", "蓝")
     val histogram = inputHistogram(channel != 0)
     val backdrop = remember(histogram, channel) { Modifier.drawHistogram(histogram, channel) }
     DisposableEffect(Unit) { onDispose { gesture(false) } }
-    val swatches = listOf(MaterialTheme.colorScheme.onSurface) + histogramColors
+    val swatches = listOf(MaterialTheme.colorScheme.onSurface) + curveColors
     EditToolPane(modifier, pinned = { ChoiceChips(labels, channel, swatches) { channel = it } }) { viewport ->
         val guide = if (histogram != null) "输入直方图 · " else ""
         Text("${guide}点击加点，拖动调整 · ${curve.points.size}/16 点", Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
@@ -116,17 +124,37 @@ internal fun CurveColorControls(curves: List<ToneCurve>, inputHistogram: @Compos
                 drawCircle(background, 2.dp.toPx(), point)
             }
         }
-        val point = curve.points[active]
+        val points = curve.points
+        val buttonPadding = PaddingValues(horizontal = 6.dp)
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { selected = active - 1 }, enabled = active > 0, contentPadding = buttonPadding) { Text("上一点") }
+            Text("点 ${active + 1}/${points.size}", style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = { selected = active + 1 }, enabled = active < points.lastIndex, contentPadding = buttonPadding) {
+                Text("下一点")
+            }
+            TextButton(onClick = {
+                val right = (1..points.lastIndex).maxBy { points[it].x - points[it - 1].x }
+                val midX = (points[right - 1].x + points[right].x) / 2f
+                change(curve.insert(midX, curve.evaluate(midX)))
+                selected = right
+            }, enabled = points.size < 16, contentPadding = buttonPadding) { Text("加点") }
+        }
+        val point = points[active]
         EditorSlider("输入", point.x, 0f..1f, "${(point.x * 100).roundToInt()}", onReset = null,
             enabled = active > 0 && active < curve.points.lastIndex) { change(curve.move(active, it, point.y)) }
-        EditorSlider("输出", point.y, 0f..1f, "${(point.y * 100).roundToInt()}", onReset = { change(curve.move(active, point.x, point.x)) }) {
+        val resetOutput = { change(curve.move(active, point.x, point.x)) }
+        EditorSlider("输出", point.y, 0f..1f, "${(point.y * 100).roundToInt()}", onReset = resetOutput.takeIf { point.y != point.x },
+            neutral = point.x) {
             change(curve.move(active, point.x, it))
         }
-        Row(Modifier.padding(horizontal = 8.dp)) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = { change(curve.remove(active)); selected = 0 }, enabled = active > 0 && active < curve.points.lastIndex) {
                 Text("删除控制点")
             }
-            TextButton(onClick = { change(ToneCurve()); selected = 0 }) { Text("重置当前曲线") }
+            TextButton(onClick = { change(ToneCurve()); selected = 0 }, enabled = curve != ToneCurve()) { Text("重置当前曲线") }
         }
     }
 }

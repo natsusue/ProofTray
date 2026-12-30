@@ -1,6 +1,7 @@
 package org.prooftray.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -125,6 +126,7 @@ internal fun Modifier.drawHistogram(histogram: RgbHistogram?, channel: Int = 0):
 @Composable
 internal fun PreviewHistogram(histogram: RgbHistogram, modifier: Modifier = Modifier) {
     val plot = remember(histogram) { Modifier.drawHistogram(histogram) }
-    Spacer(modifier.size(124.dp, 54.dp).clip(MaterialTheme.shapes.small).background(Color.Black.copy(alpha = .7f))
+    val shape = MaterialTheme.shapes.small
+    Spacer(modifier.size(124.dp, 54.dp).clip(shape).background(PhotoCanvasOverlayContainer).border(1.dp, PhotoCanvasHairline, shape)
         .semantics { contentDescription = "预览 RGB 直方图" }.padding(5.dp).then(plot))
 }

@@ -10,25 +10,25 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -51,12 +51,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -91,6 +91,17 @@ private const val ORIGINAL_KEY = "original"
 private const val THUMBNAIL_EDGE = 192f
 private val COLOR_TOOLS = listOf("LUT", "基础", "曲线", "HSL", "颜色分级")
 
+/** The toggle belongs to one recipe. Press-and-hold belongs to the preview pointer gesture. */
+internal class ColorPreviewComparison {
+    var original by mutableStateOf(false)
+        private set
+
+    fun toggle() { original = !original }
+    fun adjusting() { original = false }
+    fun gesture(active: Boolean) { if (active) adjusting() }
+    fun showingOriginal(holding: Boolean) = original || holding
+}
+
 /**
  * Grading panel inside PhotoEditScreen. The parent owns the draft, decode cache and export flow.
  */
@@ -114,8 +125,17 @@ internal fun ColorEditor(
     var tab by rememberSaveable { mutableStateOf(0) }
     var showHistogram by rememberSaveable { mutableStateOf(true) }
     var previewSize by remember { mutableStateOf(IntSize.Zero) }
-    var original by remember { mutableStateOf(false) }
+    // A new recipe (including undo, redo and imports) releases the toggle without waiting for an effect.
+    val comparison = remember(look) { ColorPreviewComparison() }
     var holding by remember { mutableStateOf(false) }
+    val comparing = comparison.showingOriginal(holding)
+    val changeLook: (ColorLookSettings) -> Unit = { comparison.adjusting(); onLookChange(it) }
+    // Wheel and curve pointer handlers can outlive the recipe they started on.
+    val latestGesture by rememberUpdatedState<(Boolean) -> Unit> { active ->
+        comparison.gesture(active)
+        onGesture(active)
+    }
+    val gesture = remember { { active: Boolean -> latestGesture(active) } }
     var library by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var presetName by remember { mutableStateOf("") }
@@ -127,12 +147,9 @@ internal fun ColorEditor(
     val normal = photos.normal
     val raw = photos.raw
     val glLeases = remember { mutableMapOf<GlColorView, EditBitmap.Lease>() }
-    val logLook = if (original || holding) ColorLookSettings() else look
     val source = if (raw) {
         if (linear.error != null) ColorPreviewSource(error = linear.error)
-        else if (original || holding) {
-            normal.copy(renderedLook = logLook)
-        } else graded
+        else if (comparing) normal else graded
     } else normal
     val thumbBase = normal.image
     val thumbnail = rememberEditResult(ColorPreviewSource(), thumbBase) {
@@ -164,20 +181,20 @@ internal fun ColorEditor(
             }
         }
     }
-    val displayedLook = if (original || holding || lut.error != null) ColorLookSettings() else look
-    val displayTable = lut.table.takeUnless { displayedLook.isIdentity }
+    val displayTable = lut.table.takeUnless { comparing || look.isIdentity || lut.error != null }
     val compatible = !raw && !look.usesLog && (gpuFailed || !supportsGpu)
-    val cpu = rememberEditResult(ColorPreviewSource(), source.image, displayedLook, compatible) {
+    // Keep the graded CPU bitmap ready while comparing, just as for RAW and GPU previews.
+    val cpu = rememberEditResult(ColorPreviewSource(), source.image, look, compatible) {
         val image = source.image ?: return@rememberEditResult ColorPreviewSource()
         if (!compatible) return@rememberEditResult ColorPreviewSource()
         delay(100)
-        renderBitmapLook(image, displayedLook, repository)
+        renderBitmapLook(image, look, repository)
     }
     val bitmap = rememberEditBitmap(source.image)
     val cpuBitmap = rememberEditBitmap(cpu.image)
-    val histogram = if (showHistogram && previewSize != IntSize.Zero) key(original || holding) {
+    val histogram = if (showHistogram && previewSize != IntSize.Zero) key(comparing) {
         when {
-            raw -> rememberColorHistogram(source.image, repository, viewport = previewSize)
+            raw || comparing -> rememberColorHistogram(source.image, repository, viewport = previewSize)
             compatible -> rememberColorHistogram(cpu.image, repository, viewport = previewSize)
             else -> rememberColorHistogram(source.image, repository, table = displayTable, viewport = previewSize)
         }
@@ -192,52 +209,75 @@ internal fun ColorEditor(
         onDispose { lifecycle.removeObserver(observer); view?.onPause() }
     }
     val tableReady = look.isIdentity || lut.recipe == look.copy(name = "")
-    val ready = if (raw) (!look.usesLog || allowLog) && source.renderedLook == logLook && source.bitmap != null && source.error == null
-        else source.bitmap != null && source.error == null && lut.error == null && !lut.loading && cpu.error == null &&
-            tableReady && (!compatible || (cpu.image != null && cpu.renderedLook == displayedLook))
+    val ready = if (raw) (!look.usesLog || allowLog) && graded.renderedLook == look && graded.bitmap != null && graded.error == null
+        else !look.usesLog && source.bitmap != null && source.error == null && lut.error == null && !lut.loading && cpu.error == null &&
+            tableReady && (!compatible || (cpu.image != null && cpu.renderedLook == look))
     val savable = look.copy(name = "", strength = 1f) != ColorLookSettings(name = "") &&
         state.colorPresets.none { it.look.copy(name = look.name) == look }
     SideEffect { onReady(ready) }
     val sourceLabel = when {
         !raw -> null
-        look.usesLog -> "RAW · Log"
+        !comparing && look.usesLog -> "RAW · Log"
         else -> "RAW · 标准"
     }
+    val canHoldCompare by rememberUpdatedState(source.error == null && !comparison.original)
     val preview: @Composable (Modifier) -> Unit = { modifier ->
-        Box(modifier.onSizeChanged { previewSize = it }.background(Color(0xFF1F1F1F))
-            .pointerInput(Unit) { detectTapGestures(onPress = { holding = true; tryAwaitRelease(); holding = false }) },
-            contentAlignment = Alignment.Center) {
-            when {
-                source.error != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(source.error.orEmpty(), color = Color.White, modifier = Modifier.padding(24.dp))
-                    TextButton(onClick = onRetry) { Text("重试") }
+        val label = if (sourceLabel != null) "${asset.name} · $sourceLabel" else asset.name
+        EditPreviewStage(modifier, label, canvasModifier = Modifier.onSizeChanged { previewSize = it }, actions = {
+            DarkroomHudButton("直方图", showHistogram, { showHistogram = !showHistogram }, glyph = AppGlyph.HISTOGRAM)
+            DarkroomHudButton("原图", comparison.original, comparison::toggle, glyph = AppGlyph.COMPARE)
+        }) {
+            Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                detectTapGestures(onPress = {
+                    if (!canHoldCompare) return@detectTapGestures
+                    holding = true
+                    try { tryAwaitRelease() } finally { holding = false }
+                })
+            }, contentAlignment = Alignment.Center) {
+                when {
+                    source.error != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(source.error.orEmpty(), color = PhotoCanvasContent, modifier = Modifier.padding(24.dp))
+                        TextButton(onClick = onRetry, colors = ButtonDefaults.textButtonColors(contentColor = PhotoCanvasAction)) { Text("重试") }
+                    }
+                    bitmap == null -> LoadingIndicator(Modifier.size(56.dp))
+                    raw || (compatible && comparing) ->
+                        Image(bitmap.asImageBitmap(), asset.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    compatible -> cpuBitmap?.let { Image(it.asImageBitmap(), asset.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+                    else -> AndroidView(
+                        factory = { GlColorView(it) { gpuFailed = true }.also { view ->
+                            glView = view; glLeases[view] = checkNotNull(source.image).retain()
+                        } },
+                        modifier = Modifier.aspectRatio(bitmap.width.toFloat() / bitmap.height),
+                        update = { it.update(bitmap, displayTable?.data) },
+                        onReset = null,
+                        onRelease = { it.releasePreview(); glLeases.remove(it)?.close(); if (glView === it) glView = null }
+                    )
                 }
-                bitmap == null -> LoadingIndicator(Modifier.size(56.dp))
-                raw -> Image(bitmap.asImageBitmap(), asset.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                compatible -> cpuBitmap?.let { Image(it.asImageBitmap(), asset.name, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
-                else -> AndroidView(
-                    factory = { GlColorView(it) { gpuFailed = true }.also { view ->
-                        glView = view; glLeases[view] = checkNotNull(source.image).retain()
-                    } },
-                    modifier = Modifier.fillMaxSize(),
-                    update = { it.update(bitmap, displayTable?.data) },
-                    onReset = null,
-                    onRelease = { it.releasePreview(); glLeases.remove(it)?.close(); if (glView === it) glView = null }
-                )
+                if (lut.loading) LoadingIndicator(Modifier.size(48.dp))
             }
-            if (lut.loading) LoadingIndicator(Modifier.size(48.dp))
-            Column(Modifier.align(Alignment.TopStart).padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                EditPhotoLabel(asset.name, sourceLabel)
-                if (histogram != null) PreviewHistogram(histogram)
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxSize().padding(bottom = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                // Let the histogram use only the space left above the comparison and paging controls.
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    if (histogram != null && source.error == null) {
+                        PreviewHistogram(histogram, Modifier.align(Alignment.TopStart).padding(8.dp))
+                    }
+                }
+                val shape = MaterialTheme.shapes.extraLarge
+                val pill = Modifier.clip(shape).background(PhotoCanvasOverlayContainer)
+                if (comparison.original) {
+                    Text("正在看原图 · 返回效果", pill.border(1.dp, PhotoCanvasAction.copy(alpha = 0.6f), shape)
+                        .clickable(role = Role.Button, onClick = comparison::adjusting).padding(horizontal = 12.dp, vertical = 8.dp),
+                        color = PhotoCanvasContent, style = MaterialTheme.typography.labelMedium)
+                } else if (holding) {
+                    Text("按住对比原图 · 松开返回", pill.padding(horizontal = 12.dp, vertical = 8.dp),
+                        color = PhotoCanvasContent, style = MaterialTheme.typography.labelMedium)
+                }
+                Box(content = pager)
             }
-            Column(Modifier.align(Alignment.TopEnd).padding(end = 8.dp), horizontalAlignment = Alignment.End) {
-                PreviewToggle("原图", original) { original = !original }
-                PreviewToggle("直方图", showHistogram) { showHistogram = !showHistogram }
-            }
-            pager()
         }
     }
-    val controls: @Composable (Modifier, Boolean) -> Unit = { modifier, fill ->
+    val controls: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier.padding(top = 8.dp)) {
             state.errorMessage?.let { message ->
                 ErrorNotice(message, Modifier.padding(start = 20.dp, end = 20.dp, bottom = 8.dp)) {
@@ -249,7 +289,7 @@ internal fun ColorEditor(
                     TextButton(onClick = onRetry) { Text("重试") }
                 }
             }
-            val pane = Modifier.weight(1f, fill)
+            val pane = Modifier.weight(1f, fill = true)
             if (tab == 0) EditToolPane(pane) {
                 if (!allowLog && options.any { it.look.usesLog }) Text("所选照片含非 RAW，Log LUT 不可用",
                     Modifier.padding(horizontal = 20.dp), style = MaterialTheme.typography.bodySmall)
@@ -260,14 +300,14 @@ internal fun ColorEditor(
                         option.key.startsWith("lut:") -> look.withLut(option.look)
                         else -> option.look
                     }
-                    onLookChange(selected)
+                    changeLook(selected)
                     onLookKeyChange(option.key)
                 }, enabled = allowLog || !option.look.usesLog) { LookThumbnail(thumbnail.image, linear.thumb, option.look, repository) }
                 LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     item(key = ORIGINAL_KEY) { OptionTile(options.first()) }
                     item(key = "import") {
                         LookTile(if (state.colorBusy) "正在导入" else "导入 LUT", false,
-                            onClick = { onImport() }, enabled = !state.colorBusy) {
+                            onClick = { comparison.adjusting(); onImport() }, enabled = !state.colorBusy) {
                             if (state.colorBusy) LoadingIndicator(Modifier.size(32.dp)) else AppIcon(AppGlyph.ADD)
                         }
                     }
@@ -286,52 +326,52 @@ internal fun ColorEditor(
                 val lutId = look.lutId
                 if (lutId != null) {
                     val warning = state.luts.firstOrNull { it.id == lutId }?.domainWarning(look.usage)
-                    LutUsageControls(look, allowLog, warning, onGainChange = { onLookChange(look.copy(logGainEv = it)) }) { usage ->
+                    LutUsageControls(look, allowLog, warning, onGainChange = { changeLook(look.copy(logGainEv = it)) }) { usage ->
                         val next = look.withUsage(usage)
-                        onLookChange(next)
+                        changeLook(next)
                         if (lookKey == look.lutKey) {
                             onLookKeyChange(next.lutKey ?: ORIGINAL_KEY)
                             actions.onSetLutDefault(lutId, usage)
                         }
                     }
-                    val resetStrength = { onLookChange(look.copy(strength = DEFAULT_LUT_STRENGTH)) }
+                    val resetStrength = { changeLook(look.copy(strength = DEFAULT_LUT_STRENGTH)) }
                     EditorSlider("LUT 强度", look.strength, 0f..1f, "${(look.strength * 100).roundToInt()}%",
-                        onReset = resetStrength.takeIf { look.strength != DEFAULT_LUT_STRENGTH }) {
-                        onLookChange(look.copy(strength = it))
+                        onReset = resetStrength.takeIf { look.strength != DEFAULT_LUT_STRENGTH }, neutral = DEFAULT_LUT_STRENGTH) {
+                        changeLook(look.copy(strength = it))
                     }
                 }
             } else {
-                AdvancedColorControls(tab, look, onLookChange, pane) { singleChannel ->
+                AdvancedColorControls(tab, look, changeLook, pane) { singleChannel ->
                     // The GPU samples the fitted texture before the curve. CPU and RAW develop at bitmap resolution.
                     rememberCurveInputHistogram(photos, look, singleChannel, repository, if (raw || compatible) IntSize.Zero else previewSize)
                 }
             }
-            EditToolTabs(COLOR_TOOLS, tab) { onGesture(false); tab = it }
+            EditToolTabs(COLOR_TOOLS, tab) { gesture(false); tab = it }
         }
     }
-    CompositionLocalProvider(LocalColorGesture provides onGesture) {
+    CompositionLocalProvider(LocalColorGesture provides gesture) {
         Column(Modifier.fillMaxSize()) {
             header { closeMenu ->
                 DropdownMenuItem(text = { Text("存为调色预设") }, enabled = savable && ready, onClick = { closeMenu(); saving = true })
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val panelWidth = (maxWidth * 0.43f).coerceIn(240.dp, 400.dp)
-                val panelHeight = editPanelMaxHeight(maxWidth, maxHeight, bitmap?.let { it.height.toFloat() / it.width })
-                if (maxWidth >= 700.dp || (maxWidth > maxHeight && maxWidth >= 480.dp)) {
+                val deckHeight = editToolDeckHeight(maxHeight)
+                if (useSideBySideEditLayout(maxWidth, maxHeight)) {
                     Row(Modifier.fillMaxSize()) {
                         preview(Modifier.weight(1f).fillMaxHeight())
-                        controls(Modifier.width(panelWidth).fillMaxHeight(), true)
+                        controls(Modifier.width(panelWidth).fillMaxHeight())
                     }
                 } else Column(Modifier.fillMaxSize()) {
                     preview(Modifier.weight(1f).fillMaxWidth())
-                    controls(Modifier.fillMaxWidth().heightIn(max = panelHeight), false)
+                    controls(Modifier.fillMaxWidth().height(deckHeight))
                 }
             }
         }
     }
     if (library) ColorLibrarySheet(state, actions, allowLog = allowLog, onPick = { picked ->
         val key = options.firstOrNull { it.look == picked }?.key ?: picked.lutKey ?: ORIGINAL_KEY
-        onLookChange(if (key.startsWith("lut:")) look.withLut(picked) else picked)
+        changeLook(if (key.startsWith("lut:")) look.withLut(picked) else picked)
         onLookKeyChange(key)
     }) { library = false }
     if (saving) AlertDialog(onDismissRequest = { saving = false }, title = { Text("存为预设") },
@@ -339,12 +379,6 @@ internal fun ColorEditor(
         confirmButton = { TextButton(enabled = presetName.isNotBlank(), onClick = {
             actions.onSaveColorPreset(presetName, look); saving = false
         }) { Text("保存") } }, dismissButton = { TextButton(onClick = { saving = false }) { Text("取消") } })
-}
-
-@Composable
-private fun PreviewToggle(label: String, selected: Boolean, onClick: () -> Unit) {
-    FilterChip(selected = selected, onClick = onClick, label = { Text(label) },
-        colors = FilterChipDefaults.filterChipColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = .85f)))
 }
 
 @Composable

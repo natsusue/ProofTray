@@ -8,12 +8,15 @@ import android.provider.MediaStore
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -24,7 +27,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,6 +43,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -61,6 +65,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -68,6 +73,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,8 +111,9 @@ internal fun FrameEditorScreen(
     state: LibraryUiState, actions: LibraryActions, operationScope: CoroutineScope, snackbar: SnackbarHostState,
     onMetadataChanged: (Map<String, String>) -> Unit,
     onReady: (Boolean) -> Unit, onRetry: () -> Unit,
-    header: PhotoEditHeaderContent, pager: @Composable BoxScope.() -> Unit
+    header: PhotoEditHeaderContent, pager: @Composable BoxScope.() -> Unit, onGesture: (Boolean) -> Unit = {}
 ) {
+    val latestGesture by rememberUpdatedState(onGesture)
     val context = LocalContext.current
     val repository = remember(context) { FrameRepository(context) }
     val scope = operationScope
@@ -239,30 +247,41 @@ internal fun FrameEditorScreen(
                     }
                 })
             }
-            state.errorMessage?.let { message ->
-                ErrorNotice(message) { TextButton(onClick = actions.onDismissError) { Text("关闭") } }
-            }
-            BoxWithConstraints(Modifier.weight(1f)) {
-                val wide = maxWidth >= 700.dp
+            // Observe canvas and property drags before child handlers edit the draft, without consuming events.
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    latestGesture(true)
+                    try {
+                        do {
+                            val event = awaitPointerEvent(PointerEventPass.Final)
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        latestGesture(false)
+                    }
+                }
+            }) {
+                val wide = useSideBySideEditLayout(maxWidth, maxHeight)
                 val previewContent: @Composable (Modifier) -> Unit = { modifier ->
-                    Box(modifier.padding(12.dp), contentAlignment = Alignment.Center) {
+                    EditPreviewStage(modifier, asset.name) {
                         when {
                             error != null -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(16.dp))
-                                TextButton(onClick = { onRetry(); editor.resourcesChanged() }) { Text("重试") }
+                                Text(error, color = PhotoCanvasContent, modifier = Modifier.padding(16.dp))
+                                TextButton(onClick = { onRetry(); editor.resourcesChanged() },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = PhotoCanvasAction)) { Text("重试") }
                             }
                             !editor.enabled && sourceBitmap != null -> Image(sourceBitmap.asImageBitmap(), asset.name,
                                 Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                             preview.rendered != null && previewBitmap != null && sourceBitmap != null ->
                                 FrameCanvasPreview(checkNotNull(preview.rendered), editor, width, height,
-                                    MaterialTheme.colorScheme.primary, Modifier.fillMaxSize())
+                                    PhotoCanvasAction, Modifier.fillMaxSize())
                             else -> LoadingIndicator()
                         }
-                        pager()
-                        if (editor.enabled && selected != null) Surface(
-                            Modifier.align(Alignment.TopCenter).padding(top = 8.dp).widthIn(max = 360.dp),
-                            shape = MaterialTheme.shapes.extraLarge,
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f), tonalElevation = 3.dp
+                        Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp), content = pager)
+                        if (error == null && editor.enabled && selected != null) Surface(
+                            Modifier.align(Alignment.TopCenter).padding(start = 8.dp, top = 8.dp, end = 8.dp).widthIn(max = 360.dp),
+                            shape = MaterialTheme.shapes.extraLarge, border = BorderStroke(1.dp, PhotoCanvasHairline),
+                            color = PhotoCanvasSurfaceElevated, contentColor = PhotoCanvasContent
                         ) {
                             Row(Modifier.padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(selected.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -275,19 +294,22 @@ internal fun FrameEditorScreen(
                                     AppIcon(AppGlyph.DELETE, "删除图层")
                                 }
                             }
-                        } else EditPhotoLabel(asset.name, null, Modifier.align(Alignment.TopStart))
+                        }
                     }
                 }
-                val panel: @Composable (Modifier, Boolean) -> Unit = { modifier, fill ->
-                    val shape = if (fill) MaterialTheme.shapes.extraLarge else RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                val panel: @Composable (Modifier) -> Unit = { modifier ->
+                    val shape = if (wide) MaterialTheme.shapes.extraLarge else RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
                     Surface(modifier, shape = shape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
                         Column {
-                            val body = Modifier.weight(1f, fill)
+                            state.errorMessage?.let { message ->
+                                ErrorNotice(message) { TextButton(onClick = actions.onDismissError) { Text("关闭") } }
+                            }
+                            val body = Modifier.weight(1f, fill = true)
                             when (tab) {
                                 FRAME_TEMPLATES -> FrameTemplatePane(presets, if (editor.enabled) current.id else "", source.image, values,
                                     repository, revision, onSelect = { editor.replace(it); properties = false }, onDelete = { deleting = it },
                                     onBlank = { editor.replace(FrameTemplates.blank()); tab = FRAME_LAYERS; properties = false },
-                                    grid = fill, modifier = body)
+                                    grid = wide, modifier = body)
                                 FRAME_CANVAS -> FrameCanvasProperties(editor, width, height, fonts,
                                     onImage = { imageTarget = "background"; importImage.launch(arrayOf("image/*")) },
                                     onFont = { fontTarget = null; importFont.launch(arrayOf("*/*")) }, onGps = ::showGps,
@@ -309,14 +331,16 @@ internal fun FrameEditorScreen(
                                                 onImage = { imageTarget = selected.id; importImage.launch(arrayOf("image/*")) },
                                                 onFont = { fontTarget = selected.id; importFont.launch(arrayOf("*/*")) },
                                                 onDetach = {
-                                                    preview.rendered?.plan?.placements?.find { it.layer.id == selected.id }?.let {
-                                                        editor.detach(width, height, it)
+                                                    if (preview.request == request) {
+                                                        preview.rendered?.plan?.placements?.find { it.layer.id == selected.id }?.let {
+                                                            editor.detach(width, height, it)
+                                                        }
                                                     }
                                                 },
                                                 onField = {
                                                     if (it == "gps") showGps(true)
                                                     else if (it == "time") editor.change { template -> template.copy(showTime = true) }
-                                                }, modifier = Modifier.weight(1f, fill = false))
+                                                }, modifier = Modifier.weight(1f))
                                         }
                                     } else {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -344,7 +368,7 @@ internal fun FrameEditorScreen(
                                             onSelect = { editor.endGesture(); editor.selectedId = it; properties = true },
                                             onToggle = { id -> editor.updateLayer(width, height, id) { it.copy(visible = !it.visible) } },
                                             onReorder = { id, delta -> editor.reorder(width, height, id, delta) },
-                                            modifier = Modifier.weight(1f, fill = false))
+                                            modifier = Modifier.weight(1f))
                                     }
                                 }
                             }
@@ -352,13 +376,14 @@ internal fun FrameEditorScreen(
                         }
                     }
                 }
-                val panelHeight = editPanelMaxHeight(maxWidth, maxHeight)
-                if (wide) Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val panelWidth = (maxWidth * 0.43f).coerceIn(240.dp, 400.dp)
+                val deckHeight = editToolDeckHeight(maxHeight)
+                if (wide) Row(Modifier.fillMaxSize()) {
                     previewContent(Modifier.weight(1f).fillMaxHeight())
-                    panel(Modifier.width(320.dp).fillMaxHeight(), true)
+                    panel(Modifier.width(panelWidth).fillMaxHeight())
                 } else Column(Modifier.fillMaxSize()) {
                     previewContent(Modifier.fillMaxWidth().weight(1f))
-                    panel(Modifier.fillMaxWidth().heightIn(max = panelHeight), false)
+                    panel(Modifier.fillMaxWidth().height(deckHeight))
                 }
             }
         }
