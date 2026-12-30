@@ -92,7 +92,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
     private var autoImportNoticeId: String? = null
     private var pendingUndo: PendingUndo? = null
     internal val browser = LibraryBrowser(viewModelScope, mutableState, camera::setCatalogSort,
-        onQueryRunning = { queryRunning = it; updateLoading() }, onError = { showError(it) })
+        onQueryRunning = { queryRunning = it; updateLoading() }, onError = { showError(it) }, onNotice = ::showNotice)
 
     init {
         viewModelScope.launch { exporter.tasks.collect { tasks -> mutableState.update { it.copy(tasks = tasks) } } }
@@ -105,7 +105,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 val sameSession = previous.connected == value.connected && previous.sourceId == value.sourceId &&
                     previous.generation == value.generation && previous.make == value.make && previous.activeCameraId == value.activeCameraId
                 mutableState.update { it.copy(camera = value, sessionImportVariant = if (sameSession) it.sessionImportVariant else null) }
-                if (!sameSession || previous.catalogIds != value.catalogIds) {
+                val batchFinished = previous.readingCatalog && !value.readingCatalog &&
+                    state.value.browser.collection == PhotoCollection.CAMERA_IMPORT
+                if (!sameSession || previous.catalogIds != value.catalogIds || batchFinished) {
                     browser.refresh()
                 }
             }

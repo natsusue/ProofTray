@@ -12,6 +12,10 @@ class PhotoCollectionsTest {
         downloadState = state, sourceId = source, folder = "card:1/parent:2", inImportList = true, cameraFileKey = "key:$id"
     )
 
+    @Test fun exportsSectionDescribesCompletedExports() {
+        assertEquals("已导出", LibrarySection.EXPORTS.label)
+    }
+
     @Test fun photosContainLocalFilesOnly() {
         val remote = photo("remote")
         val local = photo("local", DownloadState.DOWNLOADED)

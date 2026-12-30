@@ -4,7 +4,7 @@ import org.prooftray.app.util.sha256Hex
 import java.util.Locale
 
 enum class PhotoCollection { LIBRARY, CAMERA_IMPORT }
-enum class LibrarySection(val label: String) { ORIGINALS("照片"), EXPORTS("导出") }
+enum class LibrarySection(val label: String) { ORIGINALS("照片"), EXPORTS("已导出") }
 enum class ImportVisibility { NEW, ALL, IMPORTED }
 
 data class PhotoBrowserState(
