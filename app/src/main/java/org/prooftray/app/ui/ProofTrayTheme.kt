@@ -20,6 +20,15 @@ private val graphite = Color(0xFF2E323C)
 private val lightAccent = Color(0xFFA63820)
 private val darkAccent = Color(0xFFFF795A)
 
+internal val PhotoCanvasBackground = Color.Black
+internal val PhotoCanvasDarkSurface = Color(0xFF16181D)
+internal val PhotoCanvasSurfaceElevated = Color(0xFF22252C)
+internal val PhotoCanvasContent = paper
+internal val PhotoCanvasMutedContent = Color(0xFFB5BAC4)
+internal val PhotoCanvasAction = darkAccent
+internal val PhotoCanvasOverlayContainer = Color(0xFF101216).copy(alpha = 0.90f)
+internal val PhotoCanvasHairline = Color.White.copy(alpha = 0.12f)
+
 private val lightPalette = lightColorScheme(
     primary = lightAccent, onPrimary = Color.White, primaryContainer = Color(0xFFFF5A36), onPrimaryContainer = ink,
     secondary = Color(0xFF754936), onSecondary = Color.White, secondaryContainer = Color(0xFFF5DBCE), onSecondaryContainer = Color(0xFF45271C),

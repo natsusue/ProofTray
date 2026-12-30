@@ -1,6 +1,9 @@
 package org.prooftray.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -33,6 +37,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -44,16 +50,20 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.math.cos
 import kotlin.math.sin
 
 enum class AppGlyph {
     PHOTOS, CAMERA, TASKS, ADD, FILTER, MORE, CLOSE, CHECK, REFRESH, STAR, STAR_FILLED, BLUETOOTH, WIFI, DOWNLOAD, SHARE, BACK, FORWARD,
-    SETTINGS, LOCATION, INFO, FRAME, LAYERS, EDIT, COPY, DELETE, UNDO, REDO, LOCK, VISIBLE, HIDDEN, BATTERY
+    SETTINGS, LOCATION, INFO, FRAME, LAYERS, EDIT, COPY, DELETE, UNDO, REDO, LOCK, VISIBLE, HIDDEN, BATTERY,
+    HISTOGRAM, COMPARE, LOUPE, CHEVRON_DOWN, ALERT, TUNE
 }
 
 @Composable
@@ -188,6 +198,29 @@ fun AppIcon(glyph: AppGlyph, description: String? = null, modifier: Modifier = M
                     line(21.5f, 10.5f, 21.5f, 13.5f)
                     drawRect(tint, Offset(4.5f, 9.5f), Size(8f, 5f))
                 }
+                AppGlyph.HISTOGRAM -> {
+                    line(3f, 19f, 21f, 19f)
+                    path(4f, 19f, 7f, 13f, 10f, 15f, 13.5f, 6f, 17f, 11f, 20f, 19f)
+                }
+                AppGlyph.COMPARE -> {
+                    drawRoundRect(tint, Offset(3f, 4f), Size(18f, 16f), CornerRadius(2.5f), style = stroke)
+                    line(12f, 2.5f, 12f, 21.5f)
+                    drawRect(tint.copy(alpha = 0.28f), Offset(4f, 5f), Size(7.2f, 14f))
+                }
+                AppGlyph.LOUPE -> {
+                    drawCircle(tint, 6.5f, Offset(10.5f, 10.5f), style = stroke)
+                    line(15.3f, 15.3f, 20.5f, 20.5f)
+                    line(8f, 10.5f, 13f, 10.5f); line(10.5f, 8f, 10.5f, 13f)
+                }
+                AppGlyph.CHEVRON_DOWN -> path(6f, 9f, 12f, 15f, 18f, 9f)
+                AppGlyph.ALERT -> {
+                    drawCircle(tint, 9f, Offset(12f, 12f), style = stroke)
+                    line(12f, 7.5f, 12f, 13f); drawCircle(tint, 1.1f, Offset(12f, 16.5f))
+                }
+                AppGlyph.TUNE -> {
+                    line(3f, 8f, 21f, 8f); line(3f, 16f, 21f, 16f)
+                    drawCircle(tint, 2.4f, Offset(9f, 8f)); drawCircle(tint, 2.4f, Offset(15f, 16f))
+                }
             }
         }
     }
@@ -214,11 +247,11 @@ fun SectionCard(title: String, subtitle: String? = null, glyph: AppGlyph? = null
 /** Failure reason with its recovery actions in the same place. */
 @Composable
 fun ErrorNotice(message: String, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}) {
-    Surface(modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.errorContainer,
-        contentColor = MaterialTheme.colorScheme.onErrorContainer) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small, color = scheme.errorContainer, contentColor = scheme.onErrorContainer) {
         Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(message, Modifier.weight(1f).padding(vertical = 8.dp), style = MaterialTheme.typography.bodyMedium)
-            actions()
+            MaterialTheme(colorScheme = scheme.copy(primary = scheme.onErrorContainer)) { actions() }
         }
     }
 }
@@ -263,4 +296,60 @@ private fun Modifier.belowInset(insets: WindowInsets) = layout { measurable, con
         else constraints.maxHeight
     val placeable = measurable.measure(constraints.copy(maxHeight = maxHeight))
     layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+}
+
+internal enum class StatusTone { NEUTRAL, ACCENT, ERROR }
+
+/** Compact tonal status indicator used in camera headers, task rows and summaries. */
+@Composable
+internal fun StatusPill(
+    label: String, tone: StatusTone = StatusTone.NEUTRAL, modifier: Modifier = Modifier, dot: Boolean = false, maxLines: Int = 1
+) {
+    val scheme = MaterialTheme.colorScheme
+    val (container, content, dotColor) = when (tone) {
+        StatusTone.NEUTRAL -> Triple(scheme.surfaceContainerHigh, scheme.onSurfaceVariant, scheme.onSurfaceVariant)
+        StatusTone.ACCENT -> Triple(scheme.secondaryContainer, scheme.onSecondaryContainer, scheme.primary)
+        StatusTone.ERROR -> Triple(scheme.errorContainer, scheme.onErrorContainer, scheme.error)
+    }
+    Surface(modifier, shape = MaterialTheme.shapes.extraSmall, color = container, contentColor = content) {
+        Row(Modifier.padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (dot) Box(Modifier.size(6.dp).background(dotColor, CircleShape))
+            Text(label, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+/** Calm elevated container grouping related rows in Settings and info panels. */
+@Composable
+internal fun SettingsCardGroup(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Surface(modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(content = content)
+    }
+}
+
+/** High-contrast compact control designed for darkroom photo canvases without bright white glare. */
+@Composable
+internal fun DarkroomHudButton(
+    label: String, active: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, glyph: AppGlyph? = null,
+    enabled: Boolean = true, description: String? = null
+) {
+    val iconTint = if (active) PhotoCanvasAction else PhotoCanvasContent
+    val container = if (active) Color(0xFF3A231E) else Color.Transparent
+    val border = if (active) BorderStroke(1.dp, PhotoCanvasAction.copy(alpha = 0.7f)) else null
+    Surface(
+        modifier = modifier.heightIn(min = 36.dp).alpha(if (enabled) 1f else 0.45f).clip(MaterialTheme.shapes.extraLarge)
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = description ?: label, onClick = onClick)
+            .semantics { this.selected = active; if (description != null) contentDescription = description },
+        shape = MaterialTheme.shapes.extraLarge, color = container, contentColor = PhotoCanvasContent, border = border
+    ) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            glyph?.let { AppIcon(it, modifier = Modifier.size(16.dp), tint = iconTint) }
+            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium)
+        }
+    }
 }
