@@ -3,6 +3,9 @@ package org.prooftray.app.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -154,7 +157,8 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
         if (photos.isEmpty() || photos.any { !it.canEdit }) return
         val first = preferred ?: photos.first()
         val look = state.look.takeIf { !it.usesLog || photos.all { photo -> photo.format == MediaFormat.RAW } } ?: ColorLookSettings()
-        actions.onSetEditor(PhotoEditorState(photos.map { it.id }, first.id, target, look, state.frame, export, state.deletedFrameTemplateIds))
+        actions.onSetEditor(PhotoEditorState(photos.map { it.id }, first.id, target, look, state.frame, export,
+            state.deletedFrameTemplateIds, sessionPhotoIds = state.sessionPhotoIds))
         push(LibraryPage.EDITOR)
     }
 
@@ -174,6 +178,8 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
     }
     val visibleIds = remember(state.catalog) { state.catalog.visiblePhotoIds() }
     val visibleSelected = remember(state.catalog, state.selectedIds) { state.catalog.selectedPhotos(state.selectedIds) }
+    val selectedGroup = remember(state.catalog, state.selectedIds) { state.catalog.groups.selectedGroup(state.selectedIds) }
+    val grouped = remember(state.catalog, state.collapseStacks) { !state.collapseStacks || state.catalog.groups.hasGroups() }
     val hiddenCount = selected.count { it.id !in visibleIds }
     val canDelete = selected.isNotEmpty() && selected.all { it.deletable() }
     val compareAssets = remember(comparing, state.assets) { comparing.mapNotNull { id -> state.assets.find { it.id == id } } }
@@ -268,7 +274,6 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
                         Box {
                             IconButton(onClick = { menu = true }) { AppIcon(AppGlyph.MORE, "照片选项") }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                val grouped = state.catalog.groups.any { group -> group.members.any { it.stackId != null } }
                                 val offline = importing && !state.camera.connected && cached > 0
                                 if (grouped) DropdownMenuItem(text = { Text(if (state.collapseStacks) "展开分组" else "折叠分组") }, onClick = {
                                     menu = false; actions.onSetCollapseStacks(!state.collapseStacks)
@@ -286,7 +291,12 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
                                     DropdownMenuItem(text = { Text("添加手机照片") }, onClick = { menu = false; actions.onImport() })
                                 }
                                 DropdownMenuItem(enabled = visibleIds.isNotEmpty(), text = { Text("全选当前结果") }, onClick = {
-                                    menu = false; actions.onSelectVisible()
+                                    menu = false
+                                    actions.onSelectVisible()
+                                    if (grouped && visibleIds.size > state.catalog.groups.size) {
+                                        val extra = visibleIds.size - state.catalog.groups.size
+                                        actions.onShowNotice("已全选 ${visibleIds.size} 张，含组内 $extra 张")
+                                    }
                                 })
                                 if (tab == MainTab.LIBRARY) DropdownMenuItem(text = { Text("调色与边框管理") },
                                     onClick = { menu = false; push(LibraryPage.COLORS) })
@@ -315,15 +325,16 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
             bottomBar = {
                 if (selecting) {
                     Column {
-                        if (!importing) EditSessionBar(state, actions, canEditSelection) { openEditor(it) }
+                        if (!importing) EditSessionBar(state, actions, canEditSelection, state.selectedIds) { openEditor(it) }
                         SelectionBar(selected.size, visibleSelected, actions, importing, state.camera.connected, state.camera.catalogBatchSize,
-                        state.manualImport.variant, canGrade = canEditSelection, canUngroup = selected.any { it.stackId != null },
-                        onPromote = if (exports) ({ actions.onPromoteExports(state.selectedIds) }) else null,
-                        onCompare = { if (selected.size == 1) openViewer(selected.single().id) else openCompare() },
-                        onExport = { actions.onSetExportSelection(selected.map { it.id }) },
-                        onTags = { actions.onSetTagEditIds(selected.mapTo(hashSetOf()) { it.id }) }, onGrade = { openEditor(PhotoEditTab.COLOR) },
-                        onFrame = { openEditor(PhotoEditTab.FRAME) },
-                        onCamera = { openCamera() })
+                            state.manualImport.variant, canGrade = canEditSelection, canUngroup = selected.any { it.stackId != null },
+                            onExpandGroup = if (selectedGroup != null) ({ expandedGroupId = selectedGroup.id }) else null,
+                            onPromote = if (exports) ({ actions.onPromoteExports(state.selectedIds) }) else null,
+                            onCompare = { if (selected.size == 1) openViewer(selected.single().id) else openCompare() },
+                            onExport = { actions.onSetExportSelection(selected.map { it.id }) },
+                            onTags = { actions.onSetTagEditIds(selected.mapTo(hashSetOf()) { it.id }) },
+                            onGrade = { openEditor(PhotoEditTab.COLOR) }, onFrame = { openEditor(PhotoEditTab.FRAME) },
+                            onCamera = { openCamera() })
                     }
                 } else NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer, tonalElevation = 0.dp) {
                     MainTab.entries.forEach { destination ->
@@ -372,6 +383,7 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
                             it.downloadState == DownloadState.DOWNLOADED) },
                         onExport = { actions.onSetExportSelection(listOf(it.id)) }, onImport = { actions.onDownloadPhoto(it.id) },
                         onCamera = { openCamera() }, onCompare = ::openCompare,
+                        onExpandGroup = if (expandedGroupId == null) ({ id -> expandedGroupId = id; back() }) else null,
                         versionCount = { asset ->
                             if (page == MainTab.LIBRARY && asset.derivedFromId == null) versions.forSource(asset.id).size else 0
                         },
@@ -381,7 +393,10 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
                             openEditor(PhotoEditTab.COLOR, asset)
                         }, onFrame = { asset ->
                             openEditor(PhotoEditTab.FRAME, asset)
-                        }, onDismiss = ::back)
+                        },
+                        onViewInLibrary = { asset -> visibleLibraryPhotoId(state.assets, asset)?.let { followTarget(AppTarget.PHOTOS, it) } },
+                        onViewTasks = { followTarget(AppTarget.IMPORT_TASKS) },
+                        onDismiss = ::back)
                 } else if (!state.isLoading) LaunchedEffect(Unit) { if (nav.currentDestination?.route == destination) back() }
             }
             LibraryPage.COMPARE.name -> {
@@ -415,7 +430,13 @@ private fun LibraryContent(state: LibraryUiState, actions: LibraryActions, launc
     val currentRender by rememberUpdatedState(render)
     NavHost(nav, startDestination = MainTab.LIBRARY.name, enterTransition = { EnterTransition.None }, exitTransition = { ExitTransition.None }) {
         (MainTab.entries.map { it.name } + LibraryPage.entries.map { it.name }).forEach { destination ->
-            composable(destination) { currentRender(destination) }
+            when (destination) {
+                LibraryPage.CAMERA.name, LibraryPage.COLORS.name, LibraryPage.ABOUT.name ->
+                    composable(destination, enterTransition = { fadeIn(tween(180)) }, exitTransition = { fadeOut(tween(180)) }) {
+                        currentRender(destination)
+                    }
+                else -> composable(destination) { currentRender(destination) }
+            }
         }
     }
     if (showingFilters) FilterDialog(state.filter, actions.onFilterChange) { showingFilters = false }
