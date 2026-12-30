@@ -24,12 +24,12 @@ internal object RawPreviewExtractor {
     private const val CACHE_BYTES = 128L * 1024 * 1024
     private val mutex = Mutex()
 
-    suspend fun load(context: Context, asset: PhotoAsset, sourceKey: String): PreviewCandidate? = mutex.withLock {
+    suspend fun load(context: Context, asset: PhotoAsset, sourceKey: String, cache: Boolean = true): PreviewCandidate? = mutex.withLock {
         val directory = File(context.cacheDir, "raw-embedded-previews-v2")
         val digest = sourceKey.toByteArray().sha256Hex()
         val target = File(directory, "$digest.jpg")
         val metadata = File(directory, "$digest.json")
-        val colorSpace = if (metadata.isFile && metadata.length() in 1..256) runCatching {
+        val colorSpace = if (cache && metadata.isFile && metadata.length() in 1..256) runCatching {
             JSONObject(metadata.readText()).getInt("colorSpace").takeIf { it in 0..255 }
         }.getOrNull() else null
         if (colorSpace != null && target.isFile && target.length() in 1..MAX_PREVIEW_BYTES.toLong()) {
@@ -51,6 +51,7 @@ internal object RawPreviewExtractor {
             val space = if (jpegSpace in 1..2) jpegSpace else extracted.colorSpace
             val info = PreviewImageInfo.read(bytes)?.copy(cameraColorSpace = space) ?: return@withLock null
             Log.d("ProofTray.Preview", "embedded JPEG size=${info.dimensions.width}x${info.dimensions.height} bytes=${bytes.size}")
+            if (!cache) return@withLock PreviewCandidate(PreviewInput.Thumbnail(bytes, true, null), info, PreviewOrigin.RAW_EMBEDDED)
             try {
                 directory.mkdirs()
                 target.writeBytesAtomically(bytes)

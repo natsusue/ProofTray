@@ -7,6 +7,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.prooftray.app.camera.runtime.WifiTransfers
 import org.prooftray.app.data.PhotoRepository
 
 /** Binds the cancellable catalog reader to one live camera connection, its preview cache and the local database. */
@@ -45,6 +46,12 @@ internal class CameraCatalogBrowser(
     fun requestPreview(id: String, detailed: Boolean): () -> Unit {
         if (clearing) return {}
         return photos[id]?.let { previews.request(it, detailed) } ?: {}
+    }
+
+    suspend fun inspect(id: String, access: WifiTransfers, show: suspend (String) -> Unit) {
+        check(!clearing) { "正在清理选片列表" }
+        val photo = checkNotNull(photos[id]) { "请先刷新当前相机目录" }
+        previews.inspect(photo, access, show)
     }
 
     private fun source(): CatalogReadSource? {

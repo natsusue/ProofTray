@@ -1,6 +1,5 @@
 package org.prooftray.app.camera
 
-import org.prooftray.app.io.writeBytesAtomically
 import android.content.Context
 import android.net.Uri
 import android.util.AtomicFile
@@ -19,6 +18,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import org.prooftray.app.camera.runtime.WifiTransfers
+import org.prooftray.app.camera.runtime.awaitPreviewTurn
+import org.prooftray.app.camera.runtime.readPreview
+import org.prooftray.app.data.MAX_PHOTO_SOURCE_BYTES
 import org.prooftray.app.data.PhotoRepository
 import org.prooftray.app.data.bestPreviewFile
 import org.prooftray.app.data.orientationTag
@@ -28,6 +31,7 @@ import org.prooftray.app.data.sourceGeometry
 import org.prooftray.app.data.withCaptureExif
 import org.prooftray.app.domain.PreviewDimensions
 import org.prooftray.app.domain.photoMediaFormat
+import org.prooftray.app.io.writeBytesAtomically
 
 /** Visible items own request leases. Scrolling away cancels queued work; an active PTP transaction is allowed to finish. */
 internal class CameraPreviewCache(
@@ -82,6 +86,31 @@ internal class CameraPreviewCache(
                 request.observers--
                 if (request.observers == 0) request.job?.cancel()
             }
+        }
+    }
+
+    /** The UI holds this lease while inspecting one photo. Release the command lane before decoding or panning. */
+    suspend fun inspect(photo: RemotePhoto, access: WifiTransfers, show: suspend (String) -> Unit) {
+        val bytes = photo.asset.sizeBytes
+        check(photo.selectionStamp == null && photo.cameraIdentity == access.session.sourceId) { "请从当前相机目录重新选择" }
+        check(bytes in 1..MAX_PHOTO_SOURCE_BYTES) { "文件大小不适合临时预览，请导入原片后查看" }
+        access.awaitPreviewTurn(photo)
+        var scratch: File? = null
+        try {
+            val uri = decoder.withPermit {
+                check(session() == access.session && access.host.foreground) { "相机已断开" }
+                val cache = appContext.cacheDir
+                check(cache.usableSpace >= bytes + 100L * 1024 * 1024) { "手机缓存空间不足" }
+                val file = File.createTempFile("camera-detail-", ".tmp", cache)
+                scratch = file
+                access.readPreview(photo, file)
+                Uri.fromFile(file).toString()
+            }
+            currentCoroutineContext().ensureActive()
+            show(uri)
+        } finally {
+            // Only this request's private scratch file, never a library URI or a pending import.
+            scratch?.delete()
         }
     }
 

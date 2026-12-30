@@ -13,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
@@ -122,7 +123,7 @@ private class CameraPeer(
                 val id = request.optLong("request")
                 val reply = JSONObject().put("reply", id)
                 try {
-                    execute(CameraCommand.valueOf(request.getString("command")), request, reply)
+                    if (!execute(CameraCommand.valueOf(request.getString("command")), request, reply, this)) continue
                 } catch (cancelled: CancellationException) {
                     currentCoroutineContext().ensureActive()
                     reply.put("error", "相机操作已取消")
@@ -139,7 +140,10 @@ private class CameraPeer(
         }
     }
 
-    private suspend fun execute(command: CameraCommand, data: JSONObject, result: JSONObject) = with(controller) {
+    /** A large preview must leave the command reader free to handle cancellation and disconnect. */
+    private suspend fun execute(
+        command: CameraCommand, data: JSONObject, result: JSONObject, peer: CoroutineScope
+    ): Boolean = with(controller) {
         fun id() = data.getString("id")
         fun flag() = data.getBoolean("flag")
         fun generation() = data.getInt("generation")
@@ -190,6 +194,26 @@ private class CameraPeer(
             CameraCommand.PREVIEW -> {
                 if (state.value.generation == generation()) previews[data.getLong("token")] = requestPreview(id(), flag())
             }
+            CameraCommand.INSPECT -> {
+                val token = data.getLong("token")
+                val source = data.getString("source")
+                val photoId = id()
+                val session = generation()
+                result.put("inspection", true)
+                val job = peer.launch {
+                    try {
+                        inspectPhoto(photoId, session, source) { uri ->
+                            pipe.send(result.put("uri", uri))
+                            awaitCancellation()
+                        }
+                    } catch (failure: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        pipe.send(result.put("error", failure.message ?: "暂时无法获取超清预览"))
+                    }
+                }
+                previews[token] = { job.cancel() }
+                return@with false
+            }
             CameraCommand.END_PREVIEW -> previews.remove(data.getLong("token"))?.invoke()
             CameraCommand.ENQUEUE -> {
                 val size = DownloadVariant.valueOf(data.getString("variant"))
@@ -203,11 +227,11 @@ private class CameraPeer(
             CameraCommand.CLEAR_LIST -> clearImportList(generation(), data.getString("source"))
             CameraCommand.HIDE -> result.put("ids", JSONArray(hideImportSelection(generation(), data.optional("source"), ids())))
         }
-        Unit
+        true
     }
 
     private companion object {
-        val localCommands = setOf(CameraCommand.PREVIEW, CameraCommand.END_PREVIEW, CameraCommand.LOAD, CameraCommand.AUTO_LOAD,
-            CameraCommand.DIAGNOSTICS, CameraCommand.SORT, CameraCommand.CANCEL, CameraCommand.PAUSE)
+        val localCommands = setOf(CameraCommand.PREVIEW, CameraCommand.INSPECT, CameraCommand.END_PREVIEW, CameraCommand.LOAD,
+            CameraCommand.AUTO_LOAD, CameraCommand.DIAGNOSTICS, CameraCommand.SORT, CameraCommand.CANCEL, CameraCommand.PAUSE)
     }
 }

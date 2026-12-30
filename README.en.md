@@ -49,6 +49,9 @@ Direct camera transfer supports selected **Nikon** and **Sony** bodies. Pairing,
 
 - **RAW + JPEG pairing & burst folding**: Matching RAW and JPEG files pair automatically, and burst sequences can be collapsed into stacks.
 - **Synchronized focus comparison**: Select two to four photos in the library and tap **Compare** (比较) to inspect details with synchronized zoom and pan.
+- Pinch to **3×** and pause briefly in the viewer or comparison view to load a higher-resolution preview. A short message confirms the switch.
+  Zoom reaches 16×. Double-tap stays at 2.5×. For camera-only photos, the app temporarily reads the original over the current Wi-Fi connection.
+  Large files take longer. Previewing a photo leaves the gallery and import history unchanged.
 - **Filtering & batch actions**: Jump by capture date, save reusable filters (such as "4+ star RAWs"), and enable auto-advance after rating or marking in the full-screen viewer. Batch ratings, marks, tag edits, and list removals all support undo.
 
 ### Color Grading & Frames

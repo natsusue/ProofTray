@@ -147,6 +147,7 @@ data class LibraryActions(
     val onDownloadSelection: () -> Unit,
     val onDownloadPhoto: (String) -> Unit,
     val onRequestPreview: (String, Boolean) -> (() -> Unit),
+    val onInspectPhoto: suspend (PhotoAsset, Int, suspend (String) -> Unit) -> Unit,
     val onPreviewGeometry: (PhotoAsset) -> Unit,
     val onSetCollection: (PhotoCollection) -> Unit,
     val onSetLibrarySection: (LibrarySection, String?) -> Unit,

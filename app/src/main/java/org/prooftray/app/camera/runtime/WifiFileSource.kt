@@ -1,14 +1,22 @@
 package org.prooftray.app.camera.runtime
 
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import org.prooftray.app.camera.CameraFileChanged
+import org.prooftray.app.camera.DownloadStatus
 import org.prooftray.app.camera.RemotePhoto
 import org.prooftray.app.camera.core.storage.Delivery
+import org.prooftray.app.camera.core.transfer.FileSink
 import org.prooftray.app.camera.core.transfer.FileSource
 import org.prooftray.app.camera.core.transfer.portableFormat
+import org.prooftray.app.camera.core.transfer.transferFile
 import org.prooftray.app.camera.task.TransferExecution
 import org.prooftray.app.camera.task.TransferTask
 import org.prooftray.app.data.SourceOrientation
@@ -17,7 +25,7 @@ import org.prooftray.app.domain.MediaFormat
 
 /** The protocol decides command sizes. Only untrusted legacy offsets require comparing the entire prefix. */
 private class WifiFileSource(
-    private val access: WifiTransfers, private val photo: RemotePhoto, private val work: TransferExecution,
+    private val access: WifiTransfers, private val photo: RemotePhoto, private val checkInput: () -> Unit,
     private val verifyPrefix: Boolean, private val fixedProbe: Boolean, private val awaitReady: suspend () -> Unit
 ) : FileSource {
     private val link = access.session.link
@@ -54,7 +62,7 @@ private class WifiFileSource(
 
     override suspend fun read(offset: Long, count: Long, first: Boolean, sink: OutputStream, progress: (Long) -> Unit): Long =
         access.host.read(access.session) {
-            work.checkCancelled()
+            checkInput()
             if (blockSize == 0) it.original(photo.handle, sink, count, progress)
             else it.partial(photo.handle, offset, count.toInt(), sink, first)
         }
@@ -64,7 +72,7 @@ internal suspend fun WifiTransfers.original(
     work: TransferExecution, photo: RemotePhoto, reserveBytes: Long, verifyPrefix: Boolean = true, fixedProbe: Boolean = false,
     await: suspend () -> Unit = { awaitReady(work) }
 ): TransferTask {
-    val input = WifiFileSource(this, photo, work, verifyPrefix, fixedProbe, await)
+    val input = WifiFileSource(this, photo, work::checkCancelled, verifyPrefix, fixedProbe, await)
     val delivery = Delivery(input, DownloadVariant.ORIGINAL, photo.asset.format, reserveBytes)
     await()
     return imports.writer.save(work, delivery, await)
@@ -89,4 +97,59 @@ internal suspend fun WifiTransfers.portable(
     val format = portableFormat(bytes)
     val copy = imports.portable.delivery(work.task, bytes, delivered(variant, format), format, reserveBytes, geometry)
     return imports.writer.save(work, copy)
+}
+
+/** Do not occupy the camera mode while actual imports have work to do. */
+private fun WifiTransfers.importReady(tasks: List<TransferTask>, paused: Boolean) = tasks.any {
+    (it.status == DownloadStatus.RUNNING && owns(it)) || (!paused && eligible(it))
+}
+
+internal suspend fun WifiTransfers.awaitPreviewTurn(photo: RemotePhoto) {
+    imports.awaitReady()
+    combine(imports.store.tasks, imports.paused, host.visible) { tasks, paused, visible ->
+        if (!visible || !live) throw CancellationException("相机会话已变化")
+        if (tasks.any { owns(it) && it.photo.asset.id == photo.asset.id && it.requested == DownloadVariant.ORIGINAL &&
+                (it.status == DownloadStatus.RUNNING || it.status == DownloadStatus.QUEUED) }) {
+            throw CancellationException("这张原片正在导入")
+        }
+        !importReady(tasks, paused)
+    }.first { it }
+}
+
+/** One temporary read. Use the same verified PTP path as import, without a task, MediaStore row or history entry. */
+internal suspend fun WifiTransfers.readPreview(photo: RemotePhoto, output: File) {
+    val caller = currentCoroutineContext()
+    val link = session.link
+    val revision = link.catalogRevision
+    fun checkInput() {
+        caller.ensureActive()
+        if (!live || !host.foreground || host.changingSelection || revision != link.catalogRevision ||
+            host.browser.photos[photo.asset.id]?.cameraIdentity != owner.sourceId) {
+            throw CancellationException("超清预览所属的相机或存储卡已变化")
+        }
+    }
+    fun checkPriority() {
+        checkInput()
+        // Waiting here would block the import that needs the same mode lease. Yield at a complete command boundary.
+        if (importReady(tasks, imports.paused.value)) throw CancellationException("正在优先导入照片")
+    }
+    link.protocol.browse {
+        checkPriority()
+        val verified = host.read(session) {
+            it.confirmDownload(photo, photo, session, recovering = false, hasCheckpoint = false)
+        }
+        checkPriority()
+        val source = WifiFileSource(this, verified, ::checkInput, verifyPrefix = false, fixedProbe = false, awaitReady = {})
+        // The preview never resumes. Flush to the reader, without a durable checkpoint on every block.
+        output.outputStream().use { file ->
+            val sink = object : FileSink {
+                override val stream = file
+                override val length get() = file.channel.size()
+                override fun position(offset: Long) { file.channel.position(offset) }
+                override fun sync() = file.flush()
+            }
+            transferFile(source, sink, 0, { checkPriority() }, ::checkInput, {}, {})
+        }
+        checkInput()
+    }
 }

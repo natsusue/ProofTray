@@ -194,6 +194,7 @@ class MainActivity : ComponentActivity() {
                     onDownloadSelection = model::downloadSelection,
                     onDownloadPhoto = model::downloadPhoto,
                     onRequestPreview = model.camera::requestPreview,
+                    onInspectPhoto = model.camera::inspectPhoto,
                     onPreviewGeometry = model::updatePreviewGeometry,
                     onSetCollection = model.browser::setCollection,
                     onSetLibrarySection = model.browser::setLibrarySection,

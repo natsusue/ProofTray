@@ -30,9 +30,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
@@ -44,48 +44,36 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.isActive
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Locale
-import org.prooftray.app.domain.PickState
+import kotlinx.coroutines.isActive
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PhotoEditTab
-
-private data class PreviewTransform(val scale: Float = 1f, val x: Float = 0f, val y: Float = 0f) {
-    /** Zooms around a focus given in viewport fractions (-0.5..0.5), then pans, keeping the image inside the viewport. */
-    fun zoomed(zoom: Float, focusX: Float, focusY: Float, panX: Float = 0f, panY: Float = 0f): PreviewTransform {
-        val next = (scale * zoom).coerceIn(1f, 8f)
-        val ratio = next / scale
-        val limit = (next - 1f) / 2f
-        return PreviewTransform(next, (focusX + (x - focusX) * ratio + panX).coerceIn(-limit, limit),
-            (focusY + (y - focusY) * ratio + panY).coerceIn(-limit, limit))
-    }
-}
+import org.prooftray.app.domain.PickState
+import org.prooftray.app.domain.PreviewTransform
 
 private fun dismissDistance(heightPx: Float, limitPx: Float) = minOf(heightPx * 0.25f, limitPx).coerceAtLeast(1f)
 
 /** Pinch always zooms; one-finger drags only pan when zoomed, so an enclosing pager keeps its swipe at 1×. */
-private fun Modifier.photoZoom(
+internal fun Modifier.photoZoom(
     key: Any, current: () -> PreviewTransform, onTap: (() -> Unit)? = null, onSwipeDown: (() -> Unit)? = null,
     onPull: ((Float?) -> Unit)? = null, onTransform: (PreviewTransform) -> Unit
 ): Modifier = this
@@ -280,7 +268,6 @@ private fun ZoomablePhoto(
     var transform by remember(asset.id) { mutableStateOf(PreviewTransform()) }
     var pull by remember(asset.id) { mutableStateOf<Float?>(null) }
     val rebound by animateFloatAsState(pull ?: 0f, animationSpec = if (pull != null) snap() else spring(), label = "viewer pull")
-    val latest by rememberUpdatedState(transform)
     val zoomed = transform.scale > 1f
     LaunchedEffect(active, zoomed) { if (active) onZoomChange(zoomed) }
     val backdrop = MaterialTheme.colorScheme.surfaceVariant
@@ -290,14 +277,9 @@ private fun ZoomablePhoto(
         drawRect(backdrop, alpha = 1f - progress)
     }.semantics(mergeDescendants = true) {
         onClick(if (controls) "隐藏照片操作" else "显示照片操作") { tap(); true }
-    }.photoZoom(asset.id, { latest }, { tap() }, { dismiss() }, onPull = { pull = it }) { transform = it },
-        contentAlignment = Alignment.Center) {
-        PhotoImage(asset, Modifier.fillMaxSize().graphicsLayer {
-            scaleX = transform.scale
-            scaleY = transform.scale
-            translationX = transform.x * size.width
-            translationY = transform.y * size.height + displacement()
-        }, maxEdge = 3072, contentScale = ContentScale.Fit, showSource = true, backgroundColor = Color.Transparent)
+    }) {
+        ZoomPreview(asset, transform, 3072, active = active, onTap = { tap() }, onSwipeDown = { dismiss() },
+            onPull = { pull = it }, displacement = ::displacement) { transform = it }
     }
 }
 
@@ -341,7 +323,7 @@ fun CompareDialog(
                             row.forEach { asset ->
                                 val transform = if (linked) shared else individual[asset.id] ?: PreviewTransform()
                                 ComparePanel(asset, asset.id in state.selectedIds, { actions.onToggleSelection(asset.id) }, transform,
-                                    Modifier.weight(1f)) { next ->
+                                    assets.size, Modifier.weight(1f)) { next ->
                                     if (linked) shared = next else individual = individual + (asset.id to next)
                                 }
                             }
@@ -356,11 +338,9 @@ fun CompareDialog(
 
 @Composable
 private fun ComparePanel(
-    asset: PhotoAsset, selected: Boolean, onToggle: () -> Unit, transform: PreviewTransform, modifier: Modifier,
+    asset: PhotoAsset, selected: Boolean, onToggle: () -> Unit, transform: PreviewTransform, panels: Int, modifier: Modifier,
     onTransform: (PreviewTransform) -> Unit
 ) {
-    val latestTransform by rememberUpdatedState(transform)
-    val latestUpdate by rememberUpdatedState(onTransform)
     Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(start = 4.dp)) {
@@ -374,16 +354,8 @@ private fun ComparePanel(
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
             val panelWidth = minOf(maxWidth, maxHeight * (4f / 3f))
-            Box(Modifier.width(panelWidth).aspectRatio(4f / 3f).clipToBounds().background(Color.Black)
-                .photoZoom(asset.id, { latestTransform }) { latestUpdate(it) }) {
-                PhotoImage(
-                    asset, modifier = Modifier.fillMaxSize().graphicsLayer {
-                        scaleX = transform.scale
-                        scaleY = transform.scale
-                        translationX = transform.x * size.width
-                        translationY = transform.y * size.height
-                    }, maxEdge = 2048, contentScale = ContentScale.Fit, showSource = true
-                )
+            Box(Modifier.width(panelWidth).aspectRatio(4f / 3f).clipToBounds().background(Color.Black)) {
+                ZoomPreview(asset, transform, 2048, panels = panels, onTransform = onTransform)
             }
         }
     }

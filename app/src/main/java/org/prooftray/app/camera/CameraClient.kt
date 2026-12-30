@@ -35,6 +35,7 @@ import org.prooftray.app.ImportFeedback
 import org.prooftray.app.ImportSummary
 import org.prooftray.app.data.AppSettingsRepository
 import org.prooftray.app.domain.DownloadVariant
+import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PhotoListChange
 import org.prooftray.app.domain.SortOrder
 
@@ -193,7 +194,8 @@ class CameraClient private constructor(private val app: Application) {
                 val pending = replies.remove(packet.getLong("reply"))
                 val failure = packet.optional("error")
                 if (failure == null) pending?.complete(packet)
-                else if (pending != null) pending.completeExceptionally(IOException(failure)) else errors.tryEmit(failure)
+                else if (pending != null) pending.completeExceptionally(IOException(failure))
+                else if (!packet.optBoolean("inspection")) errors.tryEmit(failure)
             }
             packet.has("catalog") -> changes.tryEmit(Unit)
             packet.has("ble") -> ble.value = decodeBle(packet.getJSONObject("ble"))
@@ -220,12 +222,12 @@ class CameraClient private constructor(private val app: Application) {
         post(command) { put("target", target); fill() }
     }
 
-    private suspend fun request(command: CameraCommand, fill: JSONObject.() -> Unit = {}): JSONObject {
+    private suspend fun request(command: CameraCommand, timeout: Long = 90_000, fill: JSONObject.() -> Unit = {}): JSONObject {
         val id = sequence.incrementAndGet()
         val result = CompletableDeferred<JSONObject>()
         try {
             commands.send(Request(epoch.get(), message(command).put("request", id).apply(fill), result))
-            return withTimeoutOrNull(90_000) { result.await() } ?: throw IOException("等待相机服务超时，请核对任务状态")
+            return withTimeoutOrNull(timeout) { result.await() } ?: throw IOException("等待相机服务超时，请核对任务状态")
         } finally {
             replies.remove(id)
             result.cancel()
@@ -296,6 +298,18 @@ class CameraClient private constructor(private val app: Application) {
         post(CameraCommand.PREVIEW) { put("token", token); put("id", id); put("flag", detailed); put("generation", generation) }
         return { post(CameraCommand.END_PREVIEW) { put("token", token) } }
     }
+    suspend fun inspectPhoto(asset: PhotoAsset, generation: Int, show: suspend (String) -> Unit) {
+        val token = sequence.incrementAndGet()
+        try {
+            val response = request(CameraCommand.INSPECT, timeout = 300_000) {
+                put("generation", generation); put("source", asset.sourceId); put("id", asset.id); put("token", token)
+            }
+            val current = camera.value
+            check(current.generation == generation && current.connected && current.sourceId == asset.sourceId) { "相机连接已更换" }
+            show(response.getString("uri"))
+        } finally { post(CameraCommand.END_PREVIEW) { put("token", token) } }
+    }
+
     suspend fun enqueue(shown: CameraState, ids: Set<String>, variant: DownloadVariant) = request(CameraCommand.ENQUEUE) {
         put("ids", JSONArray(ids)); put("generation", shown.generation); put("source", shown.sourceId); put("variant", variant.name)
     }.getInt("count")

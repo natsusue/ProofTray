@@ -393,6 +393,12 @@ class CameraController private constructor(private val context: Application) {
     }
     fun requestPreview(id: String, detailed: Boolean): () -> Unit = browser.requestPreview(id, detailed)
 
+    internal suspend fun inspectPhoto(id: String, generation: Int, source: String, show: suspend (String) -> Unit) {
+        val session = checkNotNull(host.wifiSession()) { "请先连接原相机" }
+        check(session.generation == generation && session.sourceId == source) { "连接已变化，请重新查看照片" }
+        browser.inspect(id, host.scheduler(session).access, show)
+    }
+
     fun setCatalogBatchSize(size: Int?) {
         require(CatalogBatchSize.valid(size)) { "请输入 1–5000 的整数，或选择不限" }
         host.preferences.edit().apply {

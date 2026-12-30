@@ -69,6 +69,7 @@ private fun PhotoAsset.deletable(): Boolean = downloadState == DownloadState.DOW
 @Composable
 fun LibraryScreen(state: LibraryUiState, actions: LibraryActions, launch: AppLaunch?, onLaunchHandled: (String) -> Unit) {
     CompositionLocalProvider(LocalCameraPreviewRequest provides actions.onRequestPreview,
+        LocalOriginalPreview provides actions.onInspectPhoto, LocalPreviewSource provides state.camera.sourceId.takeIf { state.camera.connected },
         LocalCameraSessionGeneration provides state.camera.generation, LocalPhotoGeometryUpdate provides actions.onPreviewGeometry) {
         ProofTrayTheme { LibraryContent(state, actions, launch, onLaunchHandled) }
     }

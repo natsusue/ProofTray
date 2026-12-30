@@ -126,7 +126,7 @@ internal object PreviewBitmapDecoder {
         }
     }
 
-    private fun orientationMatrix(orientation: Int) = Matrix().apply {
+    internal fun orientationMatrix(orientation: Int) = Matrix().apply {
         when (orientation) {
             ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
             ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)

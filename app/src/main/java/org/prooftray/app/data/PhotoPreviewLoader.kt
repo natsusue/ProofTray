@@ -84,7 +84,7 @@ internal object PhotoPreviewLoader {
         return null
     }
 
-    private fun sourceIdentity(context: Context, asset: PhotoAsset): String {
+    internal fun sourceIdentity(context: Context, asset: PhotoAsset): String {
         val uri = Uri.parse(asset.uri)
         val revision = if (asset.downloadState == DownloadState.DOWNLOADED) try {
             context.contentResolver.openFileDescriptor(uri, "r")?.use {
