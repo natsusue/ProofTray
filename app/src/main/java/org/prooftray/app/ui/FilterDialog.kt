@@ -5,16 +5,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.rememberDateRangePickerState
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -22,46 +23,84 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import org.prooftray.app.domain.DownloadState
-import org.prooftray.app.domain.hasAdvancedConditions
-import org.prooftray.app.domain.pickerDayMillis
-import org.prooftray.app.domain.filterDayMillis
 import org.prooftray.app.domain.FilterSpec
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.OrientationFilter
 import org.prooftray.app.domain.PickState
 import org.prooftray.app.domain.SortOrder
+import org.prooftray.app.domain.filterDayMillis
+import org.prooftray.app.domain.hasAdvancedConditions
+import org.prooftray.app.domain.pickerDayMillis
 import java.time.Instant
 import java.time.ZoneId
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 private const val MEBIBYTE = 1024.0 * 1024.0
+private val filterRangeKeys = listOf("date", "size", "iso", "aperture", "exposure", "focal")
+
+internal fun filterErrorsAfterEdit(errors: Map<String, String>, key: String): Map<String, String> =
+    errors - key - key.removeSuffix("Min").removeSuffix("Max")
 
 @Composable
 fun FilterDialog(initial: FilterSpec, onApply: (FilterSpec) -> Unit, onDismiss: () -> Unit) {
     var draft by remember(initial) { mutableStateOf(initial) }
     var fields by remember(initial) { mutableStateOf(initial.toFields()) }
     var advanced by remember(initial) { mutableStateOf(initial.hasAdvancedConditions()) }
-    var error by remember { mutableStateOf<String?>(null) }
-    fun update(key: String, value: String) { fields = fields + (key to value); error = null }
+    val scrollState = rememberScrollState()
+    val requesters = remember { filterRangeKeys.associateWith { BringIntoViewRequester() } }
+    var errors by remember(initial) { mutableStateOf(emptyMap<String, String>()) }
+    var pendingField by remember(initial) { mutableStateOf<String?>(null) }
+    var scrollAttempt by remember(initial) { mutableIntStateOf(0) }
+    fun fieldModifier(key: String) = Modifier.bringIntoViewRequester(requesters.getValue(key))
+    fun update(key: String, value: String) {
+        fields = fields + (key to value)
+        errors = filterErrorsAfterEdit(errors, key)
+        pendingField = null
+    }
+    @Composable
+    fun RangeField(title: String, key: String) {
+        RangeInputs(title, key, fields, ::update, minError = errors["${key}Min"], maxError = errors["${key}Max"],
+            rangeError = errors[key], modifier = fieldModifier(key))
+    }
     AppSheet(
-        title = "筛选照片", onDismiss = onDismiss,
+        title = "筛选照片", onDismiss = onDismiss, scrollState = scrollState,
         actions = {
             TextButton(onClick = {
-                draft = FilterSpec(sortOrder = initial.sortOrder); fields = draft.toFields(); advanced = false; error = null
+                draft = FilterSpec(sortOrder = initial.sortOrder)
+                fields = draft.toFields()
+                advanced = false
+                errors = emptyMap()
+                pendingField = null
             }) { Text("重置") }
             Spacer(Modifier.weight(1f))
             PrimaryAction("应用筛选", onClick = {
-                runCatching { draft.withFields(fields) }.onSuccess { onApply(it); onDismiss() }
-                    .onFailure { error = it.message ?: "请检查筛选范围" }
+                val validation = draft.validateFields(fields)
+                if (validation.filter != null) {
+                    onApply(validation.filter)
+                    onDismiss()
+                } else {
+                    errors = validation.fieldErrors
+                    advanced = true
+                    pendingField = validation.firstErrorKey
+                    scrollAttempt++
+                }
             })
         },
         content = {
@@ -84,9 +123,29 @@ fun FilterDialog(initial: FilterSpec, onApply: (FilterSpec) -> Unit, onDismiss: 
                     value = draft.text, onValueChange = { draft = draft.copy(text = it) },
                     label = { Text("文件名 / 标签关键词") }, modifier = Modifier.fillMaxWidth(), singleLine = true
                 )
-                ExpandableSection("更多条件", advanced, { advanced = !advanced }) {
-                    CaptureDateRange(draft) { from, until -> draft = draft.copy(capturedAfterMillis = from, capturedBeforeMillis = until) }
-                    RangeInputs("文件大小（MiB）", "size", fields, ::update)
+                ExpandableSection("更多条件", advanced, { advanced = !advanced; pendingField = null }) {
+                    if (pendingField != null) {
+                        LaunchedEffect(pendingField, scrollAttempt) {
+                            val target = pendingField ?: return@LaunchedEffect
+                            // Wait for two stable frames after the section expands and error labels are laid out.
+                            var previousMax = -1
+                            var stableFrames = 0
+                            while (stableFrames < 2) {
+                                withFrameNanos { }
+                                val currentMax = scrollState.maxValue
+                                stableFrames = if (currentMax == previousMax) stableFrames + 1 else 0
+                                previousMax = currentMax
+                            }
+                            requesters[target]?.bringIntoView()
+                            pendingField = null
+                        }
+                    }
+                    CaptureDateRange(draft, errors["date"], fieldModifier("date")) { from, until ->
+                        draft = draft.copy(capturedAfterMillis = from, capturedBeforeMillis = until)
+                        errors = errors - "date"
+                        pendingField = null
+                    }
+                    RangeField("文件大小（MiB）", "size")
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Text("拍摄信息", style = MaterialTheme.typography.titleMedium)
                     OutlinedTextField(
@@ -97,10 +156,10 @@ fun FilterDialog(initial: FilterSpec, onApply: (FilterSpec) -> Unit, onDismiss: 
                         value = draft.lens, onValueChange = { draft = draft.copy(lens = it) }, label = { Text("镜头名称包含") },
                         modifier = Modifier.fillMaxWidth(), singleLine = true
                     )
-                    RangeInputs("ISO", "iso", fields, ::update)
-                    RangeInputs("光圈 f/", "aperture", fields, ::update)
-                    RangeInputs("曝光时间（秒，可填 1/250）", "exposure", fields, ::update)
-                    RangeInputs("焦距（mm）", "focal", fields, ::update)
+                    RangeField("ISO", "iso")
+                    RangeField("光圈 f/", "aperture")
+                    RangeField("曝光时间（秒，可填 1/250）", "exposure")
+                    RangeField("焦距（mm）", "focal")
                     ChoiceRow("画面方向", OrientationFilter.entries, setOf(draft.orientation), { it.label() }) {
                         draft = draft.copy(orientation = it)
                     }
@@ -113,7 +172,6 @@ fun FilterDialog(initial: FilterSpec, onApply: (FilterSpec) -> Unit, onDismiss: 
                     CheckRow("仅有 RAW + JPEG 配对的照片", draft.pairedRawJpegOnly) { draft = draft.copy(pairedRawJpegOnly = it) }
                     CheckRow("保留元数据未知的照片", draft.includeUnknownMetadata) { draft = draft.copy(includeUnknownMetadata = it) }
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }
     )
@@ -121,25 +179,29 @@ fun FilterDialog(initial: FilterSpec, onApply: (FilterSpec) -> Unit, onDismiss: 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CaptureDateRange(filter: FilterSpec, onChange: (Long?, Long?) -> Unit) {
+private fun CaptureDateRange(filter: FilterSpec, errorText: String?, modifier: Modifier, onChange: (Long?, Long?) -> Unit) {
     var open by remember { mutableStateOf(false) }
     val hasDate = filter.capturedAfterMillis != null || filter.capturedBeforeMillis != null
-    Column {
-        Text("拍摄日期", style = MaterialTheme.typography.labelLarge)
+    val isError = errorText != null
+    Column(modifier) {
+        Text("拍摄日期", style = MaterialTheme.typography.labelLarge,
+            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { open = true }, modifier = Modifier.weight(1f)) {
+            TextButton(onClick = { open = true }, modifier = Modifier.weight(1f).semantics { if (errorText != null) error(errorText) }) {
                 Text(if (!hasDate) "选择日期范围" else filter.capturedAfterMillis.toDate().ifEmpty { "不限" } + " — " +
                     filter.capturedBeforeMillis.toDate().ifEmpty { "不限" })
             }
             if (hasDate) TextButton(onClick = { onChange(null, null) }) { Text("清除") }
         }
+        if (errorText != null) Text(errorText, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
     }
     if (open) {
         val zone = remember { ZoneId.systemDefault() }
         val first = pickerDayMillis(filter.capturedAfterMillis, zone)
         val last = pickerDayMillis(filter.capturedBeforeMillis, zone)
+        val validEnd = last?.takeIf { first != null && it >= first }
         val picker = rememberDateRangePickerState(initialSelectedStartDateMillis = first,
-            initialSelectedEndDateMillis = last.takeIf { first != null }, initialDisplayedMonthMillis = first ?: last)
+            initialSelectedEndDateMillis = validEnd, initialDisplayedMonthMillis = first ?: last)
         DatePickerDialog(onDismissRequest = { open = false }, confirmButton = {
             TextButton(enabled = picker.selectedStartDateMillis != null && picker.selectedEndDateMillis != null, onClick = {
                 onChange(filterDayMillis(picker.selectedStartDateMillis, false, zone), filterDayMillis(picker.selectedEndDateMillis, true, zone))
@@ -165,8 +227,9 @@ private fun <T> ChoiceRow(title: String, values: List<T>, selected: Set<T>, labe
 
 @Composable
 private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(checked = checked, onCheckedChange = onChange)
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(value = checked, role = Role.Checkbox, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Checkbox(checked = checked, onCheckedChange = null)
         Text(label, style = MaterialTheme.typography.bodyMedium)
     }
 }
@@ -174,24 +237,29 @@ private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Uni
 @Composable
 private fun RangeInputs(
     title: String, key: String, fields: Map<String, String>, onChange: (String, String) -> Unit,
-    lowerHint: String = "最小", upperHint: String = "最大"
+    minError: String?, maxError: String?, rangeError: String?, modifier: Modifier
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(title, style = MaterialTheme.typography.labelLarge)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = fields["${key}Min"].orEmpty(), onValueChange = { onChange("${key}Min", it) },
-                label = { Text(lowerHint) }, modifier = Modifier.weight(1f), singleLine = true
+                label = { Text("最小") }, modifier = Modifier.weight(1f), singleLine = true, isError = minError != null || rangeError != null
             )
             OutlinedTextField(
                 value = fields["${key}Max"].orEmpty(), onValueChange = { onChange("${key}Max", it) },
-                label = { Text(upperHint) }, modifier = Modifier.weight(1f), singleLine = true
+                label = { Text("最大") }, modifier = Modifier.weight(1f), singleLine = true, isError = maxError != null || rangeError != null
             )
         }
+        val errorColor = MaterialTheme.colorScheme.error
+        val errorStyle = MaterialTheme.typography.bodySmall
+        if (minError != null) Text("最小值 · $minError", color = errorColor, style = errorStyle)
+        if (maxError != null) Text("最大值 · $maxError", color = errorColor, style = errorStyle)
+        if (rangeError != null) Text(rangeError, color = errorColor, style = errorStyle)
     }
 }
 
-private fun FilterSpec.toFields(): Map<String, String> = mapOf(
+internal fun FilterSpec.toFields(): Map<String, String> = mapOf(
     "sizeMin" to (minimumSizeBytes?.div(MEBIBYTE)?.toString() ?: ""),
     "sizeMax" to (maximumSizeBytes?.div(MEBIBYTE)?.toString() ?: ""),
     "isoMin" to (minimumIso?.toString() ?: ""), "isoMax" to (maximumIso?.toString() ?: ""),
@@ -201,7 +269,32 @@ private fun FilterSpec.toFields(): Map<String, String> = mapOf(
     "tags" to tags.joinToString(", ")
 )
 
-private fun FilterSpec.withFields(fields: Map<String, String>): FilterSpec {
+internal data class FilterFieldValidation(
+    val filter: FilterSpec? = null, val fieldErrors: Map<String, String> = emptyMap(), val firstErrorKey: String? = null
+)
+
+internal fun FilterSpec.validateFields(fields: Map<String, String>): FilterFieldValidation {
+    val errors = mutableMapOf<String, String>()
+    val result = parseFields(fields, errors)
+    if (errors.isEmpty()) return FilterFieldValidation(filter = result)
+    val first = filterRangeKeys.first { it in errors || "${it}Min" in errors || "${it}Max" in errors }
+    return FilterFieldValidation(fieldErrors = errors, firstErrorKey = first)
+}
+
+internal fun FilterSpec.withFields(fields: Map<String, String>): FilterSpec = parseFields(fields, null)
+
+private fun FilterSpec.parseFields(fields: Map<String, String>, errors: MutableMap<String, String>?): FilterSpec {
+    val original = toFields()
+    if (errors == null && fields == original) return this
+
+    // withFields fails immediately. The dialog collects individual input and range errors in one pass.
+    fun <T> field(key: String, read: (String) -> T): T? = try {
+        read(key)
+    } catch (failure: IllegalArgumentException) {
+        if (errors == null) throw failure
+        errors.putIfAbsent(key, failure.message ?: "请检查筛选范围")
+        null
+    }
     fun number(key: String, label: String, allowZero: Boolean = false): Double? {
         val text = fields[key].orEmpty().trim()
         if (text.isEmpty()) return null
@@ -223,25 +316,32 @@ private fun FilterSpec.withFields(fields: Map<String, String>): FilterSpec {
         require(value <= Int.MAX_VALUE && value % 1.0 == 0.0) { "ISO 必须为正整数" }
         return value.toInt()
     }
-    fun bytes(key: String): Long? {
+    fun bytes(key: String, unchanged: Long?): Long? {
+        // Preserve the exact byte count even when its MiB representation exceeds Double precision.
+        if (fields[key] == original[key]) return unchanged
         val value = number(key, "文件大小", allowZero = true) ?: return null
         require(value < Long.MAX_VALUE / MEBIBYTE) { "文件大小超出范围" }
-        return (value * MEBIBYTE).toLong()
+        return (value * MEBIBYTE).roundToLong()
     }
     val result = copy(
-        minimumSizeBytes = bytes("sizeMin"), maximumSizeBytes = bytes("sizeMax"),
-        minimumIso = iso("isoMin"), maximumIso = iso("isoMax"),
-        minimumAperture = number("apertureMin", "光圈"), maximumAperture = number("apertureMax", "光圈"),
-        minimumExposureSeconds = number("exposureMin", "曝光时间"), maximumExposureSeconds = number("exposureMax", "曝光时间"),
-        minimumFocalLengthMm = number("focalMin", "焦距"), maximumFocalLengthMm = number("focalMax", "焦距"),
-        tags = fields["tags"].orEmpty().split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        minimumSizeBytes = field("sizeMin") { bytes(it, minimumSizeBytes) },
+        maximumSizeBytes = field("sizeMax") { bytes(it, maximumSizeBytes) },
+        minimumIso = field("isoMin", ::iso), maximumIso = field("isoMax", ::iso),
+        minimumAperture = field("apertureMin") { number(it, "光圈") },
+        maximumAperture = field("apertureMax") { number(it, "光圈") },
+        minimumExposureSeconds = field("exposureMin") { number(it, "曝光时间") },
+        maximumExposureSeconds = field("exposureMax") { number(it, "曝光时间") },
+        minimumFocalLengthMm = field("focalMin") { number(it, "焦距") },
+        maximumFocalLengthMm = field("focalMax") { number(it, "焦距") },
+        tags = if (fields["tags"] == original["tags"]) tags
+            else fields["tags"].orEmpty().split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
     )
-    checkRange(result.capturedAfterMillis, result.capturedBeforeMillis, "拍摄日期")
-    checkRange(result.minimumSizeBytes, result.maximumSizeBytes, "文件大小")
-    checkRange(result.minimumIso, result.maximumIso, "ISO")
-    checkRange(result.minimumAperture, result.maximumAperture, "光圈")
-    checkRange(result.minimumExposureSeconds, result.maximumExposureSeconds, "曝光时间")
-    checkRange(result.minimumFocalLengthMm, result.maximumFocalLengthMm, "焦距")
+    field("date") { checkRange(result.capturedAfterMillis, result.capturedBeforeMillis, "拍摄日期") }
+    field("size") { checkRange(result.minimumSizeBytes, result.maximumSizeBytes, "文件大小") }
+    field("iso") { checkRange(result.minimumIso, result.maximumIso, "ISO") }
+    field("aperture") { checkRange(result.minimumAperture, result.maximumAperture, "光圈") }
+    field("exposure") { checkRange(result.minimumExposureSeconds, result.maximumExposureSeconds, "曝光时间") }
+    field("focal") { checkRange(result.minimumFocalLengthMm, result.maximumFocalLengthMm, "焦距") }
     return result
 }
 

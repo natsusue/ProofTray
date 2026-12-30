@@ -66,22 +66,59 @@ internal val LocalOriginalPreview = staticCompositionLocalOf<(suspend (PhotoAsse
 internal val LocalPreviewSource = staticCompositionLocalOf<String?> { null }
 private val detailDispatcher = Dispatchers.IO.limitedParallelism(2)
 private data class DetailPatch(val bitmap: Bitmap, val size: PreviewDimensions, val window: DetailWindow? = null)
-private data class DetailState(val patch: DetailPatch? = null, val hint: String? = null, val loading: Boolean = false)
+private data class DetailState(
+    val patch: DetailPatch? = null, val hint: String? = null, val loading: Boolean = false, val failed: Boolean = false
+)
+
+internal enum class ZoomDetailStatus(val label: String) {
+    PREVIEW("普通预览"), LOADING("读取中"), HIGH_RES("超清"), FAILED("读取失败")
+}
+
+internal fun isNativePreview(origin: PreviewOrigin, decoded: PreviewDimensions, source: PreviewDimensions): Boolean =
+    origin == PreviewOrigin.ORIGINAL && source.valid && decoded.width >= source.width && decoded.height >= source.height
+
+internal fun zoomDetailStatus(
+    hasPreview: Boolean, previewLoading: Boolean = false, nativePreview: Boolean = false, hasPatch: Boolean = false,
+    detailLoading: Boolean = false, detailFailed: Boolean = false
+): ZoomDetailStatus = when {
+    detailFailed -> ZoomDetailStatus.FAILED
+    detailLoading -> ZoomDetailStatus.LOADING
+    hasPatch || nativePreview -> ZoomDetailStatus.HIGH_RES
+    hasPreview -> ZoomDetailStatus.PREVIEW
+    previewLoading -> ZoomDetailStatus.LOADING
+    else -> ZoomDetailStatus.FAILED
+}
+
+/** Keep the displayed quality in sync with the decoder, including while the next crop is debounced. */
+internal fun DetailViewport.missingDetailWindow(image: PreviewDimensions, previous: DetailWindow?, budget: Long): DetailWindow? {
+    if (width <= 0 || height <= 0 || !transform.inspect(true)) return null
+    val frame = frame(image)
+    val next = window(frame, budget)
+    return if (previous != null && previous.sample <= next.sample && previous.area.contains(visible(frame))) null else next
+}
 
 @Composable
 internal fun ZoomPreview(
     asset: PhotoAsset, transform: PreviewTransform, maxEdge: Int, active: Boolean = true, panels: Int = 1,
     onTap: (() -> Unit)? = null, onSwipeDown: (() -> Unit)? = null, onPull: ((Float?) -> Unit)? = null,
-    displacement: () -> Float = { 0f }, onTransform: (PreviewTransform) -> Unit
+    displacement: () -> Float = { 0f }, onStatusChange: (ZoomDetailStatus) -> Unit = {}, retryToken: Int = 0,
+    onTransform: (PreviewTransform) -> Unit
 ) = key(asset.id) {
-    val preview = rememberPhotoPreview(asset, maxEdge, requestCamera = active)
+    val preview = rememberPhotoPreview(asset, maxEdge, requestCamera = active, retryToken = retryToken)
     var bounds by remember { mutableStateOf(IntSize.Zero) }
     val viewport = DetailViewport(bounds.width, bounds.height, transform)
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val visible = active && lifecycle == Lifecycle.State.RESUMED && bounds.width > 0 && bounds.height > 0
-    val detail = rememberDetail(asset, viewport, preview, visible, panels)
-    val base = preview.image?.bitmap
-    val dimensions = detail.patch?.size ?: base?.let { PreviewDimensions(it.width, it.height) }
+    val image = preview.image
+    val base = image?.bitmap
+    val baseSize = base?.let { PreviewDimensions(it.width, it.height) }
+    val nativeSize = image != null && baseSize != null && isNativePreview(image.origin, baseSize, image.dimensions)
+    val detail = rememberDetail(asset, viewport, base, nativeSize, visible, panels, retryToken)
+    val status = zoomDetailStatus(hasPreview = base != null, previewLoading = preview.loading, nativePreview = nativeSize,
+        hasPatch = detail.patch != null, detailLoading = detail.loading, detailFailed = detail.failed)
+    val reportStatus by rememberUpdatedState(onStatusChange)
+    LaunchedEffect(status) { reportStatus(status) }
+    val dimensions = detail.patch?.size ?: baseSize
     val current by rememberUpdatedState(dimensions?.let(viewport::constrained) ?: transform)
     val update by rememberUpdatedState(onTransform)
     val tap by rememberUpdatedState(onTap)
@@ -90,7 +127,7 @@ internal fun ZoomPreview(
     Box(Modifier.fillMaxSize().clipToBounds().onSizeChanged { bounds = it }
         .photoZoom(asset.id, { current }, { tap?.invoke() }, if (onSwipeDown == null) null else ({ dismiss?.invoke() }),
             { pull?.invoke(it) }) { update(it) }, contentAlignment = Alignment.Center) {
-        if (dimensions == null) PreviewPlaceholder(asset, preview.loading)
+        if (dimensions == null) PreviewPlaceholder(asset, status == ZoomDetailStatus.LOADING)
         else Canvas(Modifier.fillMaxSize().semantics { contentDescription = asset.name }) {
             if (viewport.width <= 0 || viewport.height <= 0) return@Canvas
             val frame = viewport.frame(dimensions)
@@ -102,7 +139,7 @@ internal fun ZoomPreview(
                 if (patch != null) drawPhoto(patch.bitmap, frame, patch.window?.area)
             }
         }
-        if (transform.scale == 1f) preview.image?.let { SourceLabel(asset, it) }
+        if (transform.scale == 1f && image != null) SourceLabel(asset, image)
         DetailHint(detail, Modifier.align(Alignment.BottomCenter).padding(12.dp))
     }
 }
@@ -120,37 +157,35 @@ private fun DrawScope.drawPhoto(bitmap: Bitmap, frame: PhotoFrame, area: PixelAr
 
 @Composable
 private fun DetailHint(detail: DetailState, modifier: Modifier) {
-    var visible by remember { mutableStateOf(false) }
-    var text by remember { mutableStateOf("") }
-    LaunchedEffect(detail.hint) {
-        visible = false
-        val hint = detail.hint ?: return@LaunchedEffect
-        if (detail.loading) delay(400)
-        text = hint
-        visible = true
+    val hint = detail.hint ?: return
+    val persistent = detail.loading || detail.failed
+    var visible by remember(hint, persistent) { mutableStateOf(true) }
+    if (!persistent) LaunchedEffect(hint) {
         delay(1600)
         visible = false
     }
     AnimatedVisibility(visible, modifier, enter = fadeIn(), exit = fadeOut()) {
-        Text(text, Modifier.background(MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.88f), MaterialTheme.shapes.extraLarge)
+        Text(hint, Modifier.background(PhotoCanvasOverlayContainer, MaterialTheme.shapes.extraLarge)
             .padding(horizontal = 14.dp, vertical = 7.dp).semantics { liveRegion = LiveRegionMode.Polite },
-            color = MaterialTheme.colorScheme.inverseOnSurface, style = MaterialTheme.typography.labelMedium)
+            color = PhotoCanvasContent, style = MaterialTheme.typography.labelMedium)
     }
 }
 
 @Composable
 private fun rememberDetail(
-    asset: PhotoAsset, viewport: DetailViewport, preview: PhotoPreviewState, visible: Boolean, panels: Int
+    asset: PhotoAsset, viewport: DetailViewport, base: Bitmap?, nativeSize: Boolean, visible: Boolean, panels: Int, retryToken: Int
 ): DetailState {
     val context = LocalContext.current.applicationContext
     val inspect by rememberUpdatedState(LocalOriginalPreview.current)
     val current by rememberUpdatedState(viewport)
-    val quick by rememberUpdatedState(preview.image)
+    val quick by rememberUpdatedState(base)
+    val budget = remember(panels) { minOf(8_000_000L, Runtime.getRuntime().maxMemory() / 32 / panels) }
     val local = asset.downloadState == DownloadState.DOWNLOADED && (asset.format != MediaFormat.RAW || asset.uri != asset.previewUri)
     val generation = if (local) 0 else LocalCameraSessionGeneration.current
     val connected = !local && asset.sourceId == LocalPreviewSource.current
     // A normal camera thumbnail completing in the background must not start a second original read.
-    return key(asset.id, asset.sourceId, asset.downloadState, asset.uri.takeIf { local }, asset.sizeBytes, generation, connected, panels) {
+    return key(asset.id, asset.sourceId, asset.downloadState, asset.uri.takeIf { local }, asset.sizeBytes,
+        generation, connected, panels) {
         var entered by remember { mutableStateOf(false) }
         var held by remember { mutableStateOf(false) }
         var detail by remember { mutableStateOf(DetailState()) }
@@ -167,14 +202,11 @@ private fun rememberDetail(
                 held = false
             }
         }
-        LaunchedEffect(held && visible) {
+        LaunchedEffect(held && visible, nativeSize, retryToken) {
             if (!held || !visible) {
                 detail = DetailState()
                 return@LaunchedEffect
             }
-            val image = quick
-            val nativeSize = image != null && image.origin == PreviewOrigin.ORIGINAL &&
-                image.bitmap.width >= image.dimensions.width && image.bitmap.height >= image.dimensions.height
             if (nativeSize || (!local && !connected) || asset.downloadState == DownloadState.QUEUED) {
                 detail = DetailState(hint = when {
                     nativeSize -> "已是当前文件的原始分辨率"
@@ -183,36 +215,43 @@ private fun rememberDetail(
                 })
                 return@LaunchedEffect
             }
-            detail = DetailState(hint = if (local) "正在加载超清预览" else "正在从相机读取原片", loading = true)
+            detail = DetailState(hint = if (local) "正在加载超清预览" else "正在临时读取原片，不会保存到相册", loading = true)
             suspend fun read(uri: String) {
                 val input = if (local) asset else asset.copy(uri = uri, previewUri = null)
-                loadDetail(context, input, temporary = !local, panels = panels, viewport = { current }, quick = { quick?.bitmap }) { detail = it }
+                loadDetail(context, input, !local, panels, budget, viewport = { current }, quick = { quick }) { detail = it }
             }
             try {
                 if (local) read(asset.uri) else checkNotNull(inspect)(asset, generation, ::read)
             } catch (stop: CancellationException) { throw stop }
             catch (_: OutOfMemoryError) {
                 PhotoPreviewLoader.clearMemoryCache()
-                detail = DetailState(hint = "内存不足，保留普通预览")
+                detail = DetailState(hint = "内存不足，无法读取超清预览", failed = true)
             } catch (_: Exception) {
-                detail = DetailState(hint = "超清预览暂不可用")
+                detail = DetailState(hint = "超清预览读取失败", failed = true)
             }
         }
-        if (entered && wanted) detail else DetailState()
+        val shown = detail
+        val patch = shown.patch
+        when {
+            !entered || !wanted -> DetailState()
+            patch?.window != null && viewport.missingDetailWindow(patch.size, patch.window, budget) != null ->
+                shown.copy(hint = "正在加载超清预览", loading = true)
+            else -> shown
+        }
     }
 }
 
 private suspend fun loadDetail(
-    context: Context, input: PhotoAsset, temporary: Boolean, panels: Int, viewport: () -> DetailViewport,
+    context: Context, input: PhotoAsset, temporary: Boolean, panels: Int, budget: Long, viewport: () -> DetailViewport,
     quick: () -> Bitmap?, display: (DetailState) -> Unit
 ) = withContext(detailDispatcher) {
     val ready = "已进入超清预览"
-    fun showFull(source: PhotoDetailSource) {
+    fun showFull(source: PhotoDetailSource, regionFailed: Boolean = false) {
         val image = checkNotNull(source.bitmap)
         val base = quick()
         if (base != null && source.size.longestEdge <= maxOf(base.width, base.height)) {
             image.recycle()
-            display(DetailState(hint = "已达当前可用分辨率"))
+            display(if (regionFailed) DetailState(hint = "超清预览读取失败", failed = true) else DetailState(hint = "已达当前可用分辨率"))
         } else display(DetailState(DetailPatch(image, source.size), ready))
     }
     val source = PhotoDetailSource.open(context, input, temporary, panels)
@@ -227,17 +266,11 @@ private suspend fun loadDetail(
             display(DetailState(hint = "已达当前可用分辨率"))
             return@withContext
         }
-        val budget = minOf(8_000_000L, Runtime.getRuntime().maxMemory() / 32 / panels)
         var previous: DetailWindow? = null
         try {
             snapshotFlow(viewport).collectLatest { view ->
-                if (view.width == 0 || view.height == 0 || !view.transform.inspect(true)) return@collectLatest
-                val frame = view.frame(source.size)
-                val next = view.window(frame, budget)
-                previous?.let { last ->
-                    if (last.sample <= next.sample && last.area.contains(view.visible(frame))) return@collectLatest
-                    delay(55)
-                }
+                val next = view.missingDetailWindow(source.size, previous, budget) ?: return@collectLatest
+                if (previous != null) delay(55)
                 val tile = source.read(next)
                 if (!currentCoroutineContext().isActive) {
                     tile.recycle()
@@ -251,8 +284,13 @@ private suspend fun loadDetail(
             // A provider can accept the image header but fail a region read. Try the app's normal full-image path once.
             ensureActive()
             val full = PhotoDetailSource.fallback(context, input, panels)
-            ensureActive()
-            showFull(full)
+            try {
+                ensureActive()
+                showFull(full, regionFailed = true)
+            } catch (stop: CancellationException) {
+                full.bitmap?.recycle()
+                throw stop
+            }
         }
     }
 }

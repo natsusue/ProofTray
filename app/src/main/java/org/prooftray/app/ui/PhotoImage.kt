@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,14 +57,14 @@ fun PhotoImage(
 }
 
 @Composable
-internal fun rememberPhotoPreview(asset: PhotoAsset, maxEdge: Int, requestCamera: Boolean = true): PhotoPreviewState {
+internal fun rememberPhotoPreview(asset: PhotoAsset, maxEdge: Int, requestCamera: Boolean = true, retryToken: Int = 0): PhotoPreviewState {
     val context = LocalContext.current.applicationContext
     val edge = maxEdge.coerceIn(128, 3072)
     val request = LocalCameraPreviewRequest.current
     val generation = LocalCameraSessionGeneration.current
     val onGeometry by rememberUpdatedState(LocalPhotoGeometryUpdate.current)
     val preview by produceState(PhotoPreviewState(), asset.id, asset.uri, asset.previewUri, asset.previewRevision, asset.sizeBytes, edge,
-        asset.format, asset.sourceOrientation, asset.width, asset.height, asset.downloadState) {
+        asset.format, asset.sourceOrientation, asset.width, asset.height, asset.downloadState, retryToken) {
         value = PhotoPreviewState()
         value = withContext(previewDispatcher) {
             val image = try {
@@ -77,7 +78,7 @@ internal fun rememberPhotoPreview(asset: PhotoAsset, maxEdge: Int, requestCamera
     }
     val needsCamera = asset.downloadState != DownloadState.DOWNLOADED ||
         (asset.format == MediaFormat.RAW && !preview.loading && preview.image?.dimensions?.sufficient(edge > 768) != true)
-    DisposableEffect(asset.id, needsCamera, edge > 768, generation, requestCamera) {
+    DisposableEffect(asset.id, needsCamera, edge > 768, generation, requestCamera, retryToken) {
         val release = if (requestCamera && needsCamera) request(asset.id, edge > 768) else ({})
         onDispose { release() }
     }
@@ -94,13 +95,15 @@ internal fun BoxScope.SourceLabel(asset: PhotoAsset, image: LoadedPhotoPreview) 
         PreviewOrigin.ORIGINAL -> "原片预览"
     }
     Text("$label · ${bitmap.width}×${bitmap.height}", modifier = Modifier.align(Alignment.BottomStart)
-        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)).padding(4.dp), style = MaterialTheme.typography.labelSmall)
+        .background(PhotoCanvasOverlayContainer, MaterialTheme.shapes.extraSmall).padding(horizontal = 6.dp, vertical = 3.dp),
+        color = PhotoCanvasContent, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"))
 }
 
 @Composable
 internal fun PreviewPlaceholder(asset: PhotoAsset, loading: Boolean) {
-    if (loading) CircularProgressIndicator()
+    if (loading) CircularProgressIndicator(color = LocalContentColor.current)
     else Text(if (asset.format == MediaFormat.RAW && asset.downloadState == DownloadState.DOWNLOADED) "暂未读到 RAW 预览"
         else if (asset.downloadState == DownloadState.DOWNLOADED) "暂无法读取预览" else "预览待载入\n连接相机后获取",
-        modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
+        modifier = Modifier.padding(12.dp), color = LocalContentColor.current,
+        style = MaterialTheme.typography.labelMedium, textAlign = TextAlign.Center)
 }

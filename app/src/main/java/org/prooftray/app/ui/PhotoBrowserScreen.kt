@@ -9,11 +9,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -54,6 +59,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -79,19 +86,26 @@ import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PhotoCollection
 import org.prooftray.app.domain.PickState
 import org.prooftray.app.domain.SortOrder
-import org.prooftray.app.domain.importedAs
 import org.prooftray.app.domain.hasConditions
 import org.prooftray.app.domain.hasAdvancedConditions
 
-/** Where the original of a tile lives. [badge] is drawn on the photo; [detail] is the caption in the viewer. */
-internal enum class OriginalState(val badge: String?, val detail: String) {
-    CAMERA(null, "原片在相机"),
-    QUEUED("等待导入", "原片等待导入"),
-    IMPORTED("已导入", "原片已导入"),
-    JPEG_ONLY("仅 JPEG", "手机只有 JPEG · 原片在相机"),
-    HEIF_ONLY("仅 HEIF", "手机只有 HEIF · 原片在相机"),
-    LOCAL(null, "手机文件"),
-    NO_ORIGINAL("无原片", "原片不在手机")
+/** The grid badge describes the selected variant. The viewer also explains where the original is. */
+internal data class OriginalState(val badge: String?, val detail: String) {
+    companion object {
+        val QUEUED = OriginalState("等待导入", "原片等待导入")
+        val JPEG_ONLY = OriginalState("仅 JPEG", "手机只有 JPEG · 原片在相机")
+        val HEIF_ONLY = OriginalState("仅 HEIF", "手机只有 HEIF · 原片在相机")
+        val LOCAL = OriginalState(null, "手机文件")
+        val NO_ORIGINAL = OriginalState("无原片", "原片不在手机")
+    }
+}
+
+internal fun visibleLibraryPhotoId(assets: List<PhotoAsset>, target: PhotoAsset): String? {
+    fun PhotoAsset.isVisibleOriginal() = downloadState == DownloadState.DOWNLOADED &&
+        !hiddenFromLibrary && derivedFromId == null && companionOfId == null
+    if (target.isVisibleOriginal()) return target.id
+    val fileKey = target.cameraFileKey ?: return null
+    return assets.firstOrNull { it.cameraFileKey == fileKey && it.isVisibleOriginal() }?.id
 }
 
 @Composable
@@ -104,21 +118,18 @@ internal fun rememberOriginalState(state: LibraryUiState): (PhotoAsset) -> Origi
 internal fun originalStateResolver(
     assets: List<PhotoAsset>, importing: Boolean, variant: DownloadVariant = DownloadVariant.ORIGINAL
 ): (PhotoAsset) -> OriginalState {
-    val byId = assets.associateBy { it.id }
     val originals = assets.filter { it.downloadState == DownloadState.DOWNLOADED && it.derivedFromId == null && it.companionOfId == null }
     val localFiles = originals.mapNotNull { it.cameraFileKey }.toHashSet()
+    if (importing) return { asset -> importState(asset, variant, localFiles) }
+    val byId = assets.associateBy { it.id }
     val localRawCaptures = originals.filter { it.format == MediaFormat.RAW }.mapNotNull { it.cameraCaptureKey }.toHashSet()
-    return { asset -> originalState(asset, importing, variant, byId, localFiles, localRawCaptures) }
+    return { asset -> libraryOriginalState(asset, byId, localFiles, localRawCaptures) }
 }
 
-private fun originalState(
-    asset: PhotoAsset, importing: Boolean, variant: DownloadVariant, byId: Map<String, PhotoAsset>,
-    localFiles: Set<String>, localRawCaptures: Set<String>
+private fun libraryOriginalState(
+    asset: PhotoAsset, byId: Map<String, PhotoAsset>, localFiles: Set<String>, localRawCaptures: Set<String>
 ): OriginalState {
     if (asset.downloadState == DownloadState.QUEUED) return OriginalState.QUEUED
-    if (importing) {
-        return if (asset.importedAs(variant)) OriginalState.IMPORTED else OriginalState.CAMERA
-    }
     val sourceId = asset.companionOfId ?: asset.derivedFromId ?: return OriginalState.LOCAL
     val source = byId[sourceId]
     val originalOnPhone = source?.downloadState == DownloadState.DOWNLOADED || source?.cameraFileKey?.let { it in localFiles } == true ||
@@ -133,6 +144,36 @@ private fun originalState(
     }
 }
 
+private fun importState(asset: PhotoAsset, variant: DownloadVariant, localFiles: Set<String>): OriginalState {
+    val subject = if (asset.format == MediaFormat.RAW) "RAW " else "原片"
+    if (asset.downloadState == DownloadState.QUEUED) {
+        val queued = if (variant == DownloadVariant.ORIGINAL) subject else "副本"
+        return OriginalState("等待导入", "${queued}等待导入")
+    }
+    val originalOnPhone = asset.downloadState == DownloadState.DOWNLOADED || asset.cameraFileKey?.let { it in localFiles } == true
+    val originalHistory = asset.importedAtMillis != null
+    val copy2Mp = "曾导入约 2MP 副本".takeIf { asset.jpegCopyImportedAtMillis != null }
+    val copy8Mp = "曾导入约 8MP 副本".takeIf { asset.jpeg8MpImportedAtMillis != null }
+    val matchingCopy = when (variant) {
+        DownloadVariant.ORIGINAL -> null
+        DownloadVariant.CAMERA_JPEG -> copy2Mp
+        DownloadVariant.CAMERA_JPEG_8MP -> copy8Mp
+    }
+    if (originalOnPhone) {
+        val badge = if (variant == DownloadVariant.ORIGINAL || matchingCopy != null) "已导入" else "已有原片"
+        return OriginalState(badge, "${subject}已在手机")
+    }
+    val badge = if (matchingCopy != null) "已导副本" else null
+    if (originalHistory) {
+        val detail = if (matchingCopy != null) "$matchingCopy · 曾导入原片，手机文件待确认" else "曾导入原片 · 手机文件待确认"
+        return OriginalState(badge ?: "待确认", detail)
+    }
+    val copies = if (variant == DownloadVariant.ORIGINAL && copy2Mp != null && copy8Mp != null) "曾导入约 2MP 和 8MP 副本"
+        else matchingCopy ?: copy2Mp ?: copy8Mp
+    val camera = "${subject}在相机"
+    return OriginalState(badge, if (copies == null) camera else "$copies · $camera")
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PhotoBrowserScreen(
@@ -144,6 +185,7 @@ internal fun PhotoBrowserScreen(
     val filtering = state.filter.hasConditions()
     val cached = remember(state.assets) { state.assets.count { it.inImportList } }
     val browsingCamera = state.camera.connected || (state.browser.showOfflinePreviews && cached > 0)
+    val showQuickControls = state.catalog.groups.isNotEmpty() || filtering || (importing && browsingCamera)
     if (importing && !browsingCamera) {
         Column(Modifier.fillMaxSize()) {
             CameraScreen(state, actions, onBrowse = onBrowseImport,
@@ -189,7 +231,7 @@ internal fun PhotoBrowserScreen(
         if (importing && state.camera.connecting) Text(state.camera.stage, Modifier.padding(horizontal = 16.dp))
         val pending = state.catalog.pendingMetadataCount
         val filter = state.filter
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+        if (showQuickControls) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             FilterChip(filter.minimumRating >= 3, {
                 val minimum = if (filter.minimumRating >= 3) 0 else 3
@@ -206,7 +248,6 @@ internal fun PhotoBrowserScreen(
                 FilterChip(active, { actions.onSetImportVisibility(if (active) ImportVisibility.ALL else visibility) },
                     label = { Text(visibility.label()) })
             }
-            TextButton(onClick = onFilters) { Text("更多筛选") }
             CatalogSortMenu(filter.sortOrder) { actions.onFilterChange(filter.copy(sortOrder = it)) }
             if (importing && state.camera.connected && state.camera.make == CameraMake.SONY && state.camera.catalogDates.isNotEmpty()) {
                 CameraDatePicker(state.camera, filter.sortOrder, actions.onJumpToDay)
@@ -215,8 +256,9 @@ internal fun PhotoBrowserScreen(
         }
         val otherFilters = filter.copy(minimumRating = if (filter.minimumRating == 3) 0 else filter.minimumRating,
             formats = filter.formats - MediaFormat.RAW, pickStates = filter.pickStates - PickState.PICKED)
-        if (pending > 0 || otherFilters.hasConditions()) {
-            val summary = listOfNotNull(filter.summary().takeIf { filtering }, "$pending 张信息不全".takeIf { pending > 0 })
+        val showSummary = filtering && state.catalog.groups.isNotEmpty()
+        if (pending > 0 || (showSummary && otherFilters.hasConditions())) {
+            val summary = listOfNotNull(filter.summary().takeIf { showSummary }, "$pending 张信息不全".takeIf { pending > 0 })
             Text(summary.joinToString(" · "), Modifier.clickable(onClick = onFilters).padding(horizontal = 16.dp),
                 style = MaterialTheme.typography.bodySmall)
         }
@@ -227,10 +269,11 @@ internal fun PhotoBrowserScreen(
         else BrowserGrid(entries, grid, footer = if (importing && state.camera.connected && state.camera.hasMore) ({
             FilledTonalButton(onClick = actions.onLoadMoreCamera, enabled = !state.camera.busy && !state.camera.connecting,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) { Text(state.camera.loadMoreLabel()) }
-        }) else null) { group ->
+        }) else null) { group, dense ->
             val photo = group.members.first()
             PhotoCard(photo, photo.id in state.selectedIds, { actions.onToggleSelection(photo.id); anchor = photo.id },
-                onOpen = { onPreview(photo.id) }, selecting = selecting, badge = originalOf(photo).badge, showFormat = mixedFormats,
+                onOpen = { onPreview(photo.id) }, selecting = selecting, dense = dense,
+                badge = if (dense) null else originalOf(photo).badge, showFormat = mixedFormats,
                 groupSize = group.members.size, onExpand = { onExpand(group.id) }, isAnchor = photo.id == anchor, onLongSelect = {
                     val first = anchor
                     if (first != null && first != photo.id && first in state.selectedIds && grid.hasVisibleAnchor(entries, first)) {
@@ -247,7 +290,10 @@ internal fun PhotoBrowserScreen(
 private fun CatalogSortMenu(order: SortOrder, onChange: (SortOrder) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { open = true }) { Text(order.label()) }
+        TextButton(onClick = { open = true }) {
+            Text(order.label())
+            AppIcon(AppGlyph.CHEVRON_DOWN, modifier = Modifier.size(18.dp))
+        }
         DropdownMenu(open, { open = false }) {
             SortOrder.entries.forEach { option -> DropdownMenuItem(text = { Text(option.label()) },
                 onClick = { open = false; if (option != order) onChange(option) }) }
@@ -308,6 +354,7 @@ private fun CameraDatePicker(camera: CameraState, sort: SortOrder, onDay: (Camer
     }, confirmButton = { TextButton(onClick = { open = false }) { Text("关闭") } })
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BrowserEmptyState(
     state: LibraryUiState, actions: LibraryActions, onCamera: () -> Unit, onBrowseImport: () -> Unit, onFilters: () -> Unit, cached: Int
@@ -316,7 +363,7 @@ private fun BrowserEmptyState(
     val filtering = state.filter.hasConditions()
     val disconnecting = importing && state.camera.connectionPhase == ConnectionPhase.DISCONNECTING
     val exports = !importing && state.browser.librarySection == LibrarySection.EXPORTS
-    Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
             AppIcon(if (importing) AppGlyph.CAMERA else AppGlyph.PHOTOS, modifier = Modifier.size(64.dp))
             val title = when {
@@ -355,7 +402,16 @@ private fun BrowserEmptyState(
                     TextButton(onClick = actions.onImport) { Text("添加手机照片") }
                 }
             }
-            if (filtering) TextButton(onClick = onFilters) { Text("调整筛选") }
+            if (filtering) {
+                Text(state.filter.summary(), Modifier.clickable(onClick = onFilters), textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+                    FilledTonalButton(onClick = { actions.onFilterChange(FilterSpec(sortOrder = state.filter.sortOrder)) }) {
+                        Text("清除筛选")
+                    }
+                    TextButton(onClick = onFilters) { Text("调整筛选") }
+                }
+            }
         }
     }
 }
@@ -365,17 +421,30 @@ private fun BrowserEmptyState(
 internal fun PhotoCard(
     asset: PhotoAsset, selected: Boolean, onToggle: () -> Unit, onOpen: () -> Unit = onToggle, selecting: Boolean = false,
     badge: String? = null, showFormat: Boolean = false, groupSize: Int = 1, onExpand: () -> Unit = {}, showSelection: Boolean = false,
-    isAnchor: Boolean = false, onLongSelect: () -> Unit = onToggle
+    isAnchor: Boolean = false, dense: Boolean = false, onLongSelect: () -> Unit = onToggle
 ) {
-    val inset by animateDpAsState(if (selected) 8.dp else 0.dp, label = "photo selection")
+    val inset by animateDpAsState(if (!selected) 0.dp else if (dense) 4.dp else 8.dp, label = "photo selection")
     val shape = MaterialTheme.shapes.extraSmall
     Box(Modifier.fillMaxWidth().aspectRatio(1f)
         .background(if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent, shape)
         .then(if (isAnchor && selected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f), shape) else Modifier)
-        .semantics { if (selecting) this.selected = selected }
+        .semantics {
+            if (selecting) this.selected = selected
+            if (groupSize > 1 && dense) {
+                customActions = listOf(CustomAccessibilityAction("展开分组") { onExpand(); true })
+            }
+        }
         .combinedClickable(onClick = if (selecting) onToggle else onOpen, onLongClickLabel = "选择照片或范围",
             hapticFeedbackEnabled = true, onLongClick = onLongSelect)) {
         PhotoImage(asset, Modifier.fillMaxSize().padding(inset).clip(shape).alpha(if (asset.pickState == PickState.REJECTED) 0.45f else 1f))
+        if (dense) {
+            Column(Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(3.dp), horizontalAlignment = Alignment.End) {
+                if (selecting || selected) SelectionMark(selected, compact = true)
+                Spacer(Modifier.weight(1f))
+                if (groupSize > 1) TileLabel(if (selecting) "$groupSize 张" else "$groupSize")
+            }
+            return@Box
+        }
         val picked = asset.pickState == PickState.PICKED
         val mark = when (asset.pickState) { PickState.PICKED -> "入选"; PickState.REJECTED -> "排除"; PickState.UNMARKED -> null }
         if (badge != null || mark != null) Column(Modifier.align(Alignment.TopStart).padding(inset + 6.dp),
@@ -386,34 +455,43 @@ internal fun PhotoCard(
                 else TileLabel(it)
             }
         }
-        if (selecting || selected || showSelection) Box(Modifier.align(Alignment.TopEnd).size(48.dp)
-            .clickable(onClickLabel = if (selected) "取消选择" else "选择照片", onClick = onToggle), contentAlignment = Alignment.TopEnd) {
-            SelectionMark(selected, Modifier.padding(6.dp))
+        if (!selecting && showSelection) {
+            Box(Modifier.align(Alignment.TopEnd).size(48.dp)
+                .clickable(onClickLabel = if (selected) "取消选择" else "选择照片", onClick = onToggle), contentAlignment = Alignment.TopEnd) {
+                SelectionMark(selected, Modifier.padding(6.dp))
+            }
+        } else if (selecting || selected) {
+            SelectionMark(selected, Modifier.align(Alignment.TopEnd).padding(6.dp))
         }
         Row(Modifier.align(Alignment.BottomStart).padding(inset + 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (showFormat) TileLabel(asset.format.label())
             if (asset.rating > 0) TileLabel("★ ${asset.rating}")
         }
-        if (groupSize > 1) Box(Modifier.align(Alignment.BottomEnd).size(56.dp).clickable(onClickLabel = "展开分组", onClick = onExpand),
-            contentAlignment = Alignment.BottomEnd) {
-            TileLabel("$groupSize 张", Modifier.padding(inset + 6.dp))
+        if (groupSize > 1) {
+            Box(Modifier.align(Alignment.BottomEnd).size(56.dp).clickable(onClickLabel = "展开分组", onClick = onExpand),
+                contentAlignment = Alignment.BottomEnd) {
+                TileLabel("$groupSize 张", Modifier.padding(6.dp))
+            }
         }
     }
 }
 
 @Composable
 internal fun TileLabel(
-    text: String, modifier: Modifier = Modifier, container: Color = Color.Black.copy(alpha = 0.55f), content: Color = Color.White
+    text: String, modifier: Modifier = Modifier, container: Color = PhotoCanvasOverlayContainer, content: Color = PhotoCanvasContent
 ) {
     Text(text, modifier.background(container, MaterialTheme.shapes.extraSmall).padding(horizontal = 6.dp, vertical = 2.dp),
-        color = content, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        color = content, style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"), maxLines = 1)
 }
 
 @Composable
-internal fun SelectionMark(selected: Boolean, modifier: Modifier = Modifier) {
-    Surface(modifier.size(28.dp), shape = CircleShape, color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.3f),
+internal fun SelectionMark(selected: Boolean, modifier: Modifier = Modifier, compact: Boolean = false) {
+    val color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.3f)
+    Surface(modifier.size(if (compact) 20.dp else 28.dp), shape = CircleShape, color = color,
         contentColor = MaterialTheme.colorScheme.onPrimary, border = if (selected) null else BorderStroke(2.dp, Color.White)) {
-        Box(contentAlignment = Alignment.Center) { if (selected) AppIcon(AppGlyph.CHECK, modifier = Modifier.size(18.dp)) }
+        Box(contentAlignment = Alignment.Center) {
+            if (selected) AppIcon(AppGlyph.CHECK, modifier = Modifier.size(if (compact) 14.dp else 18.dp))
+        }
     }
 }
 
