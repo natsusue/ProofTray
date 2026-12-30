@@ -1,8 +1,11 @@
 package org.prooftray.app.ui
 
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.*
 import org.junit.Test
+import org.prooftray.app.color.GlQuadBounds
+import org.prooftray.app.color.glQuadBounds
 import org.prooftray.app.domain.ColorLookSettings
 import org.prooftray.app.domain.ExportDialogDraft
 import org.prooftray.app.domain.ExportEffects
@@ -12,6 +15,8 @@ import org.prooftray.app.domain.LutUsage
 import org.prooftray.app.domain.MediaFormat
 import org.prooftray.app.domain.PhotoAsset
 import org.prooftray.app.domain.PhotoEditTab
+import org.prooftray.app.domain.PreviewDimensions
+import org.prooftray.app.domain.PreviewTransform
 import org.prooftray.app.domain.editSessionScopeNotice
 import org.prooftray.app.domain.previousEditWarning
 import org.prooftray.app.frame.FrameTemplates
@@ -36,6 +41,28 @@ class PhotoEditorStateTest {
         assertEquals(248.dp, editToolDeckHeight(500.dp))
         assertEquals(288.dp, editToolDeckHeight(640.dp))
         assertEquals(372.dp, editToolDeckHeight(1024.dp))
+    }
+
+    @Test fun colorPreviewFitsLandscapeAndPortraitAtTheCenterOfTheGlViewport() {
+        val fit = PreviewTransform()
+        assertEquals(GlQuadBounds(-1f, 1f, 0.5f, -0.5f), glQuadBounds(400, 300, PreviewDimensions(800, 300), fit))
+        assertEquals(GlQuadBounds(-0.5f, 0.5f, 1f, -1f), glQuadBounds(300, 400, PreviewDimensions(300, 800), fit))
+    }
+
+    @Test fun zoomedGlQuadClampsPanAtTheEdgesAndInvertsScreenY() {
+        val image = PreviewDimensions(800, 600)
+        assertEquals(GlQuadBounds(-1f, 3f, 2f, -1f), glQuadBounds(400, 400, image, PreviewTransform(2f, 1f, -1f)))
+        assertEquals(GlQuadBounds(-2.5f, 1.5f, 1f, -2f), glQuadBounds(400, 400, image, PreviewTransform(2f, -0.25f, 1f)))
+    }
+
+    @Test fun colorPreviewLimitsZoomAndPanToTheFittedPhotoAndRecentersAtFit() {
+        val viewport = IntSize(400, 400)
+        val image = PreviewDimensions(800, 400)
+        val capped = PreviewTransform(16f, 9f, -9f).forColorPreview(viewport, image)
+        assertEquals(8f, MAX_COLOR_PREVIEW_ZOOM, 0f)
+        assertEquals(PreviewTransform(MAX_COLOR_PREVIEW_ZOOM, 3.5f, -1.5f), capped)
+        assertEquals(PreviewTransform(), PreviewTransform(1f, 1f, -1f).forColorPreview(viewport, image))
+        assertEquals(PreviewTransform(), PreviewTransform(0.5f, -1f, 1f).forColorPreview(viewport, image))
     }
 
     @Test fun originalToggleSurvivesReleaseButBothGesturesAndDirectAdjustmentsResumeTheEffect() {

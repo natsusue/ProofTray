@@ -11,11 +11,26 @@ import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicReference
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import org.prooftray.app.domain.DetailViewport
 import org.prooftray.app.domain.LutPreviewData
+import org.prooftray.app.domain.PreviewDimensions
+import org.prooftray.app.domain.PreviewTransform
+
+internal data class GlQuadBounds(val left: Float, val right: Float, val top: Float, val bottom: Float)
+
+internal fun glQuadBounds(viewportWidth: Int, viewportHeight: Int, image: PreviewDimensions, transform: PreviewTransform): GlQuadBounds {
+    val frame = DetailViewport(viewportWidth, viewportHeight, transform).frame(image)
+    val w = viewportWidth.coerceAtLeast(1).toFloat()
+    val h = viewportHeight.coerceAtLeast(1).toFloat()
+    return GlQuadBounds(
+        left = (frame.left / w) * 2f - 1f, right = (frame.right / w) * 2f - 1f,
+        top = 1f - (frame.top / h) * 2f, bottom = 1f - (frame.bottom / h) * 2f
+    )
+}
 
 /** On-demand GLES 3 preview. The full-resolution export uses the equivalent C++ color pipeline. */
 class GlColorView(context: Context, onError: (String) -> Unit) : GLSurfaceView(context) {
-    private data class Frame(val bitmap: Bitmap, val lut: LutPreviewData?)
+    private data class Frame(val bitmap: Bitmap, val lut: LutPreviewData?, val transform: PreviewTransform = PreviewTransform())
     private val pending = AtomicReference<Frame?>(null)
     private val renderer = ColorRenderer { message -> post { onError(message) } }
 
@@ -27,8 +42,10 @@ class GlColorView(context: Context, onError: (String) -> Unit) : GLSurfaceView(c
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun update(bitmap: Bitmap, lut: LutPreviewData?) {
-        pending.set(Frame(bitmap, lut))
+    fun update(bitmap: Bitmap, lut: LutPreviewData?) = update(bitmap, lut, PreviewTransform())
+
+    internal fun update(bitmap: Bitmap, lut: LutPreviewData?, transform: PreviewTransform) {
+        pending.set(Frame(bitmap, lut, transform))
         requestRender()
     }
 
@@ -83,7 +100,7 @@ class GlColorView(context: Context, onError: (String) -> Unit) : GLSurfaceView(c
                     0f, 0f, 1f, 1f, 0f, 1f, 0f, 1f, 1f, 1f, 1f, 1f)
                 uploadLut(2, identity)
                 GLES30.glDisable(GLES30.GL_BLEND)
-                GLES30.glClearColor(0.12f, 0.12f, 0.12f, 1f)
+                GLES30.glClearColor(22f / 255f, 24f / 255f, 29f / 255f, 1f)
             } catch (failure: Exception) { fail(failure) }
         }
 
@@ -117,12 +134,12 @@ class GlColorView(context: Context, onError: (String) -> Unit) : GLSurfaceView(c
                 GLES30.glUniform1i(location("hasLut"), if (lut == null) 0 else 1)
                 GLES30.glUniform1i(location("lutSize"), lut?.size ?: 2)
                 GLES30.glUniform1i(location("premultiplied"), if (frame.bitmap.isPremultiplied) 1 else 0)
-                val aspect = frame.bitmap.width.toFloat() / frame.bitmap.height
-                val viewport = width.toFloat() / height
-                val x = minOf(1f, aspect / viewport)
-                val y = minOf(1f, viewport / aspect)
+                val quad = glQuadBounds(width, height, PreviewDimensions(frame.bitmap.width, frame.bitmap.height), frame.transform)
                 vertices.clear()
-                vertices.put(floatArrayOf(-x, -y, 0f, 1f, x, -y, 1f, 1f, -x, y, 0f, 0f, x, y, 1f, 0f)).position(0)
+                vertices.put(floatArrayOf(
+                    quad.left, quad.bottom, 0f, 1f, quad.right, quad.bottom, 1f, 1f,
+                    quad.left, quad.top, 0f, 0f, quad.right, quad.top, 1f, 0f
+                )).position(0)
                 GLES30.glBindVertexArray(vertexArray[0])
                 GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vertexBuffer[0])
                 GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, 64, vertices)
@@ -196,7 +213,7 @@ class GlColorView(context: Context, onError: (String) -> Unit) : GLSurfaceView(c
                 vec3 original = premultiplied == 1 ? source.rgb / max(source.a, 0.00001) : source.rgb;
                 original = clamp(original, 0.0, 1.0);
                 vec3 color = hasLut == 1 ? clamp(lookup(original), 0.0, 1.0) : original;
-                result = vec4(color * source.a + vec3(0.12) * (1.0-source.a), 1.0);
+                result = vec4(color * source.a + vec3(0.0863, 0.0941, 0.1137) * (1.0-source.a), 1.0);
             }
         """.trimIndent()
     }
