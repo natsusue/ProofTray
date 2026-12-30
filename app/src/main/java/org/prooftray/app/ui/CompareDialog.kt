@@ -25,10 +25,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -261,40 +263,54 @@ private fun ViewerActions(
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         RatingStars(photo.rating) { onRate(photo, it) }
     }
-    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(PickState.PICKED to "入选", PickState.REJECTED to "排除").forEach { (pick, label) ->
-            FilterChip(selected = photo.pickState == pick, label = { Text(label) },
-                onClick = { onPick(photo, if (photo.pickState == pick) PickState.UNMARKED else pick) })
+    FlowRow(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, bottom = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(PickState.PICKED to "入选", PickState.REJECTED to "排除").forEach { (pick, label) ->
+                FilterChip(selected = photo.pickState == pick, label = { Text(label) },
+                    onClick = { onPick(photo, if (photo.pickState == pick) PickState.UNMARKED else pick) })
+            }
         }
-        Spacer(Modifier.weight(1f))
-        if (importing) {
-            val (kind, label) = viewerImportAction(photo, hasVisibleLibraryPhoto, variant, connected, canImport,
-                hasLibraryJump = onViewInLibrary != null, hasTasksJump = onViewTasks != null)
-            FilledTonalButton(onClick = {
-                when (kind) {
-                    ViewerImportActionKind.VIEW_TASKS -> onViewTasks?.invoke()
-                    ViewerImportActionKind.VIEW_LIBRARY -> onViewInLibrary?.invoke(photo)
-                    ViewerImportActionKind.CONNECT_CAMERA -> onCamera()
-                    else -> onImport(photo)
-                }
-            }, contentPadding = PaddingValues(horizontal = 12.dp)) { Text(label) }
-        } else FilledTonalButton(onClick = { onExport(photo) }) { Text("导出") }
-        Box {
-            IconButton(onClick = { more = true }) { AppIcon(AppGlyph.MORE, "照片操作") }
-            DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
-                DropdownMenuItem(text = { Text("照片信息") }, onClick = { more = false; onInfo() })
-                DropdownMenuItem(text = { Text("评分或标记后自动下一张") }, trailingIcon = { Checkbox(autoAdvance, onCheckedChange = null) },
-                    onClick = { more = false; onAutoAdvance(!autoAdvance) })
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (importing) {
+                val (kind, label) = viewerImportAction(photo, hasVisibleLibraryPhoto, variant, connected, canImport,
+                    hasLibraryJump = onViewInLibrary != null, hasTasksJump = onViewTasks != null)
+                FilledTonalButton(onClick = {
+                    when (kind) {
+                        ViewerImportActionKind.VIEW_TASKS -> onViewTasks?.invoke()
+                        ViewerImportActionKind.VIEW_LIBRARY -> onViewInLibrary?.invoke(photo)
+                        ViewerImportActionKind.CONNECT_CAMERA -> onCamera()
+                        else -> onImport(photo)
+                    }
+                }, contentPadding = PaddingValues(horizontal = 12.dp)) { Text(label) }
+            } else {
                 if (canEdit) {
-                    DropdownMenuItem(text = { Text("调色") }, onClick = { more = false; onEdit(photo) })
-                    DropdownMenuItem(text = { Text("边框") }, onClick = { more = false; onFrame(photo) })
+                    FilledTonalButton(onClick = { onEdit(photo) }, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            AppIcon(AppGlyph.TUNE, modifier = Modifier.size(16.dp))
+                            Text("编辑", maxLines = 1)
+                        }
+                    }
                 }
-                if (canCompare) DropdownMenuItem(text = { Text("比较 $selectedCount 张") }, onClick = { more = false; onCompare?.invoke() })
-                if ((canEdit || canCompare) && (versions > 0 || canPromote)) HorizontalDivider()
-                if (versions > 0) DropdownMenuItem(text = { Text("$versions 个导出版本") },
-                    onClick = { more = false; onShowVersions(photo) })
-                if (canPromote) DropdownMenuItem(text = { Text("放入照片") }, onClick = { more = false; onPromote?.invoke(photo) })
+                Button(onClick = { onExport(photo) }, contentPadding = PaddingValues(horizontal = 12.dp)) {
+                    Text("导出", maxLines = 1)
+                }
+            }
+            Box {
+                IconButton(onClick = { more = true }) { AppIcon(AppGlyph.MORE, "照片操作") }
+                DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                    DropdownMenuItem(text = { Text("照片信息") }, onClick = { more = false; onInfo() })
+                    DropdownMenuItem(text = { Text("评分或标记后自动下一张") }, trailingIcon = { Checkbox(autoAdvance, onCheckedChange = null) },
+                        onClick = { more = false; onAutoAdvance(!autoAdvance) })
+                    if (canEdit) {
+                        DropdownMenuItem(text = { Text("边框") }, onClick = { more = false; onFrame(photo) })
+                    }
+                    if (canCompare) DropdownMenuItem(text = { Text("比较 $selectedCount 张") }, onClick = { more = false; onCompare?.invoke() })
+                    if ((canEdit || canCompare) && (versions > 0 || canPromote)) HorizontalDivider()
+                    if (versions > 0) DropdownMenuItem(text = { Text("$versions 个导出版本") },
+                        onClick = { more = false; onShowVersions(photo) })
+                    if (canPromote) DropdownMenuItem(text = { Text("放入照片") }, onClick = { more = false; onPromote?.invoke(photo) })
+                }
             }
         }
     }

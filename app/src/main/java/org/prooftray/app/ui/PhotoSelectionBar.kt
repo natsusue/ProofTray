@@ -66,6 +66,7 @@ internal fun SelectionBar(
                 HorizontalFloatingToolbar(expanded = true, modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
                     if (onExpandGroup != null) TextButton(onClick = onExpandGroup) { Text("展开分组") }
                     if (count in 1..4) TextButton(onClick = onCompare) { Text(if (count == 1) "查看" else "比较") }
+                    if (!importing && count > 0) TextButton(onClick = onGrade, enabled = canGrade) { Text("编辑") }
                     Box {
                         IconButton(onClick = { ratingMenu = true }, enabled = count > 0) { AppIcon(AppGlyph.STAR, "评分") }
                         DropdownMenu(expanded = ratingMenu, onDismissRequest = { ratingMenu = false }) {
@@ -79,7 +80,6 @@ internal fun SelectionBar(
                             }
                         }
                     }
-                    if (!importing && count > 0) TextButton(onClick = onGrade, enabled = canGrade) { Text("编辑") }
                 }
                 Surface(shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Box {
