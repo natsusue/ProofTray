@@ -1,5 +1,9 @@
 package org.prooftray.app.ui
 
+import android.Manifest
+import android.app.NotificationManager
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -18,39 +22,53 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.prooftray.app.R
 import org.prooftray.app.camera.BleCamera
 import org.prooftray.app.camera.CatalogBatchSize
 import org.prooftray.app.camera.CameraMake
+import org.prooftray.app.camera.LocationSyncPhase
+import org.prooftray.app.camera.LocationSyncState
 import org.prooftray.app.camera.importHistoryBlockReason
 import org.prooftray.app.domain.BluetoothRole
 import org.prooftray.app.domain.PowerProfile
 import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.domain.DownloadVariant
 import org.prooftray.app.domain.MediaFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 private enum class SettingsSection(val title: String, val glyph: AppGlyph) {
     DEVICES("相机设备", AppGlyph.CAMERA), AUTO("自动导入", AppGlyph.REFRESH), IMPORT("导入", AppGlyph.DOWNLOAD),
@@ -69,6 +87,8 @@ internal fun SettingsScreen(
     val settings = state.settings
     val autoKind = settings.autoKind.takeUnless { it == AutoDownloadKind.SONY_SELECTED } ?: AutoDownloadKind.CAMERA_JPEG
     val connection = cameraConnectionSummary(state).title
+    val locationInfo = locationSyncPresentation(settings.locationSync, state.location,
+        formatLocationClock(state.location.lastSentMillis, withSeconds = false))
     LazyColumn(contentPadding = PaddingValues(bottom = 8.dp)) {
         item(key = "camera-header") { SettingsHeader("相机与导入") }
         item(key = "camera") {
@@ -86,10 +106,15 @@ internal fun SettingsScreen(
                             else -> "差量导入"
                         }
                         SettingsSection.IMPORT -> state.manualImport.variant.label()
-                        SettingsSection.LOCATION -> if (settings.locationSync) "开启" else "关闭"
+                        SettingsSection.LOCATION -> locationInfo.settingsSummary
                         SettingsSection.POWER -> settings.powerProfile.label()
                     }
-                    SettingsRow(option.title, option.glyph, value) { section = option }
+                    val valueColor = when (locationInfo.tone.takeIf { option == SettingsSection.LOCATION }) {
+                        StatusTone.ERROR -> MaterialTheme.colorScheme.error
+                        StatusTone.ACCENT -> MaterialTheme.colorScheme.primary
+                        else -> Color.Unspecified
+                    }
+                    SettingsRow(option.title, option.glyph, value, valueColor) { section = option }
                 }
             }
         }
@@ -97,7 +122,7 @@ internal fun SettingsScreen(
         item(key = "general") {
             SettingsCardGroup(Modifier.padding(horizontal = 16.dp)) {
                 val resources = "${state.luts.size + state.removedLuts.size} 个 LUT · ${state.colorPresets.size} 个预设"
-                SettingsRow("调色与边框", AppGlyph.FRAME, resources, onManage)
+                SettingsRow("调色与边框", AppGlyph.FRAME, resources, onClick = onManage)
                 SettingsDivider()
                 SettingsRow("关于 ${stringResource(R.string.app_name)}", AppGlyph.INFO, onClick = onAbout)
             }
@@ -172,10 +197,7 @@ internal fun SettingsScreen(
                     } else if (settings.locationSync) {
                         SettingSwitch("允许通过尼康局域网同步位置", settings.nikonStationLocation, actions.onSetNikonStationLocation)
                     }
-                    Text(state.location.message)
-                    if (settings.locationSync) TextButton(onClick = { actions.onSetLocationSync(true) }) {
-                        Text(if (settings.sonySelected || !state.location.running) "恢复同步" else "立即同步")
-                    }
+                    LocationSyncStatusCard(state, locationInfo, actions, manageCamera)
                 }
                 SettingsSection.POWER -> {
                     if (settings.sonySelected) SettingSwitch("后台保留索尼 Wi-Fi", settings.keepSonyWifi, actions.onSetKeepCameraWifi)
@@ -189,6 +211,126 @@ internal fun SettingsScreen(
                     TextButton(onClick = actions.onOpenAppSettings) { Text("系统权限与电池管理") }
                 }
             }
+        }
+    }
+}
+
+internal data class LocationSyncPresentation(
+    val badge: String, val cardBadge: String, val settingsSummary: String, val detail: String, val tone: StatusTone,
+    val loading: Boolean = false, val isFailure: Boolean = false, val needsCamera: Boolean = false, val needsRestart: Boolean = false
+)
+
+internal fun locationSyncPresentation(enabled: Boolean, state: LocationSyncState, lastTime: String? = null): LocationSyncPresentation {
+    if (!enabled) {
+        if (state.phase == LocationSyncPhase.FAILED && !state.lastError.isNullOrBlank()) {
+            return LocationSyncPresentation("启动失败", "定位失败", "关闭 · 上次启动失败", state.lastError, StatusTone.ERROR, isFailure = true)
+        }
+        return LocationSyncPresentation("未开启", "定位关闭", "关闭", "开启后将为后续拍摄的照片写入手机 GPS 坐标", StatusTone.NEUTRAL)
+    }
+    if (!state.running && state.phase == LocationSyncPhase.OFF) {
+        return LocationSyncPresentation("未运行", "定位未运行", "未运行 · 点此恢复", "位置同步服务未在运行，请点击下方按钮重新启动",
+            StatusTone.ERROR, isFailure = true, needsRestart = true)
+    }
+    return when (state.phase) {
+        LocationSyncPhase.SYNCED -> LocationSyncPresentation("已同步", "定位已同步",
+            listOfNotNull("已同步", state.lastRoute, lastTime).joinToString(" · "), state.message, StatusTone.ACCENT)
+        LocationSyncPhase.LOCATING -> LocationSyncPresentation("定位中", "正在定位", "定位中…", state.message, StatusTone.NEUTRAL, loading = true)
+        LocationSyncPhase.PAUSED -> LocationSyncPresentation("已暂停", "定位已暂停", "机身已暂停",
+            state.lastError ?: state.message, StatusTone.ERROR, isFailure = true)
+        LocationSyncPhase.FAILED -> LocationSyncPresentation("同步失败", "定位失败", "同步失败",
+            state.lastError ?: state.message, StatusTone.ERROR, isFailure = true)
+        LocationSyncPhase.WAITING, LocationSyncPhase.OFF -> {
+            val waitingCamera = state.waitingForCamera
+            if (waitingCamera) {
+                LocationSyncPresentation("等待相机", "定位等相机", "等待相机连接", state.message, StatusTone.NEUTRAL, needsCamera = true)
+            } else {
+                LocationSyncPresentation("待机中", "定位待机", "已开启 · 待机中", state.message, StatusTone.NEUTRAL)
+            }
+        }
+    }
+}
+
+private val locationClock = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
+private val compactLocationClock = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
+internal fun formatLocationClock(millis: Long, withSeconds: Boolean = true): String? {
+    if (millis <= 0L) return null
+    val time = Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalTime()
+    return time.format(if (withSeconds) locationClock else compactLocationClock)
+}
+
+internal fun locationSuccessCaption(state: LocationSyncState, lastTime: String?): String {
+    val accuracy = state.accuracyMetres?.let { "约 ${it.toInt()} 米" }
+    if (state.phase == LocationSyncPhase.SYNCED) {
+        return listOfNotNull(state.lastRoute, accuracy).filterNot { state.message.contains(it) }.joinToString(" · ")
+    }
+    if (lastTime == null) return ""
+    return listOfNotNull("上次成功：$lastTime", state.lastRoute, accuracy?.let { "精度$it" }).joinToString(" · ")
+}
+
+@Composable
+private fun LocationSyncStatusCard(state: LibraryUiState, info: LocationSyncPresentation, actions: LibraryActions, manageCamera: () -> Unit) {
+    val location = state.location
+    val lastTime = formatLocationClock(location.lastSentMillis)
+    val scheme = MaterialTheme.colorScheme
+    val typography = MaterialTheme.typography
+    Surface(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium, color = scheme.surfaceContainer) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                StatusPill(info.badge, info.tone, dot = true)
+                if (lastTime != null && location.phase == LocationSyncPhase.SYNCED) {
+                    Text("上次 $lastTime", style = typography.labelSmall.copy(fontFeatureSettings = "tnum"), color = scheme.onSurfaceVariant)
+                }
+            }
+            if (info.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (info.isFailure) ErrorNotice(info.detail) else Text(info.detail, style = typography.bodyMedium)
+            val caption = locationSuccessCaption(location, lastTime)
+            if (caption.isNotEmpty()) Text(caption, style = typography.bodySmall, color = scheme.onSurfaceVariant)
+            if (state.settings.locationSync) {
+                LocationNotificationNotice(actions.onOpenAppSettings)
+                val label = when {
+                    info.loading -> "定位中…"
+                    info.isFailure && !info.needsRestart && location.phase == LocationSyncPhase.FAILED -> "重试同步"
+                    info.isFailure || info.needsRestart || state.settings.sonySelected -> "恢复同步"
+                    else -> "立即同步"
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { actions.onSetLocationSync(true) }, enabled = !info.loading) { Text(label) }
+                    if (info.needsCamera) TextButton(onClick = manageCamera) { Text("相机连接") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocationNotificationNotice(onOpenAppSettings: () -> Unit) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    fun notificationsEnabled(): Boolean {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (!manager.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            return false
+        }
+        val channel = manager.getNotificationChannel("location-status")
+        return channel == null || channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    var enabled by remember(context) { mutableStateOf(notificationsEnabled()) }
+    DisposableEffect(lifecycle, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) enabled = notificationsEnabled()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    if (!enabled) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("系统通知未开启，后台同步结果不会显示在通知栏", Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            TextButton(onClick = onOpenAppSettings) { Text("去开启") }
         }
     }
 }
@@ -252,10 +394,10 @@ private fun SettingsDivider() {
 }
 
 @Composable
-private fun SettingsRow(title: String, glyph: AppGlyph, value: String? = null, onClick: () -> Unit) {
+private fun SettingsRow(title: String, glyph: AppGlyph, value: String? = null, valueColor: Color = Color.Unspecified, onClick: () -> Unit) {
     ListItem(modifier = Modifier.clickable(onClick = onClick), headlineContent = { Text(title) },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-        supportingContent = value?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
+        supportingContent = value?.let { { Text(it, color = valueColor, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
         leadingContent = { AppIcon(glyph, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
         trailingContent = { AppIcon(AppGlyph.FORWARD, tint = MaterialTheme.colorScheme.onSurfaceVariant) })
 }

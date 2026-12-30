@@ -3,6 +3,8 @@ package org.prooftray.app.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +39,7 @@ internal fun CameraConnectionSummary.statusTone(camera: CameraState): StatusTone
     else -> StatusTone.NEUTRAL
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, onOpen: (CameraPanel?) -> Unit) {
     val summary = cameraConnectionSummary(state)
@@ -56,7 +59,13 @@ internal fun CameraStatusCard(state: LibraryUiState, actions: LibraryActions, on
                             style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (canSelect) AppIcon(AppGlyph.CHEVRON_DOWN)
                     }
-                    StatusPill(if (camera.connected) "已连接" else summary.title, summary.statusTone(camera), dot = true)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        StatusPill(if (camera.connected) "已连接" else summary.title, summary.statusTone(camera), dot = true)
+                        if (state.settings.locationSync) {
+                            val loc = locationSyncPresentation(true, state.location)
+                            StatusPill(loc.cardBadge, loc.tone, dot = true)
+                        }
+                    }
                 }
                 if (camera.connected) {
                     if (!camera.readingCatalog) IconButton(onClick = actions.onRefreshCamera, enabled = !camera.busy && !camera.connecting) {
