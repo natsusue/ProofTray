@@ -39,6 +39,13 @@ data class UiNotice(
 ) {
     internal fun queueTimeLeft(now: Long, onTasks: Boolean): Long? =
         queueExpiresAt?.let { if (onTasks) 0L else (it - now).coerceAtLeast(0L) }
+
+    internal fun displayTimeoutMillis(now: Long, onTasks: Boolean): Long =
+        queueTimeLeft(now, onTasks) ?: when (action) {
+            null -> 1500L
+            UiNoticeAction.UNDO_EDIT -> 4000L
+            else -> 2000L
+        }
 }
 
 internal fun List<UiNotice>.withQueueConfirmation(notice: UiNotice) = filterNot { it.queueExpiresAt != null } + notice

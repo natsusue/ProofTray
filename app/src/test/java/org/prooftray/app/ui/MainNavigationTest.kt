@@ -37,4 +37,20 @@ class MainNavigationTest {
             assertEquals(MainTab.LIBRARY, restoredMainTab(saved))
         }
     }
+
+    @Test fun displayTimeoutUsesNoticeActionAndRespectsQueueExpiry() {
+        val plain = UiNotice("plain", "模板已保存")
+        assertEquals(1500L, plain.displayTimeoutMillis(1000L, onTasks = false))
+        for (action in listOf(UiNoticeAction.VIEW_PHOTOS, UiNoticeAction.VIEW_IMPORTS, UiNoticeAction.VIEW_EXPORTS)) {
+            val notice = UiNotice("result", "操作完成", "查看", action)
+            assertEquals(2000L, notice.displayTimeoutMillis(1000L, onTasks = false))
+        }
+        val undo = UiNotice("undo", "照片已修改", "撤销", UiNoticeAction.UNDO_EDIT)
+        assertEquals(4000L, undo.displayTimeoutMillis(1000L, onTasks = false))
+
+        val queued = UiNotice("queued", "已加入任务", "查看", UiNoticeAction.VIEW_IMPORTS, queueExpiresAt = 2500L)
+        assertEquals(500L, queued.displayTimeoutMillis(2000L, onTasks = false))
+        assertEquals(0L, queued.displayTimeoutMillis(2600L, onTasks = false))
+        assertEquals(0L, queued.displayTimeoutMillis(2000L, onTasks = true))
+    }
 }

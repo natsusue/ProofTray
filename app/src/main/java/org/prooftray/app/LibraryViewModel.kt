@@ -756,7 +756,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private fun showQueueConfirmation(message: String, action: UiNoticeAction) {
         // The notice can move across windows or wait behind an undo action. Its lifetime starts at enqueue.
-        val notice = UiNotice(UUID.randomUUID().toString(), message, "查看", action, queueExpiresAt = SystemClock.elapsedRealtime() + 2500L)
+        val notice = UiNotice(UUID.randomUUID().toString(), message, "查看", action, queueExpiresAt = SystemClock.elapsedRealtime() + 1500L)
         mutableState.update { it.copy(notices = it.notices.withQueueConfirmation(notice)) }
     }
 
