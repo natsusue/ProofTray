@@ -93,10 +93,17 @@ internal fun decodeAuto(data: JSONObject) = with(data) {
 
 internal fun encodeLocation(value: LocationSyncState) = JSONObject().apply {
     put("running", value.running); put("message", value.message); put("accuracy", value.accuracyMetres?.toDouble()); put("sent", value.lastSentMillis)
+    put("phase", value.phase.name); put("route", value.lastRoute); put("error", value.lastError)
+    put("seq", value.eventSeq); put("updated", value.updatedAtMillis); put("waitingCamera", value.waitingForCamera)
 }
 
 internal fun decodeLocation(data: JSONObject) = with(data) {
-    LocationSyncState(getBoolean("running"), getString("message"), if (has("accuracy")) getDouble("accuracy").toFloat() else null, getLong("sent"))
+    val running = getBoolean("running")
+    val phase = optional("phase")?.let { runCatching { LocationSyncPhase.valueOf(it) }.getOrNull() }
+        ?: if (running) LocationSyncPhase.WAITING else LocationSyncPhase.OFF
+    LocationSyncState(running, getString("message"), if (!isNull("accuracy")) getDouble("accuracy").toFloat() else null, getLong("sent"),
+        phase = phase, lastRoute = optional("route"), lastError = optional("error"), eventSeq = optLong("seq", 0L),
+        updatedAtMillis = optLong("updated", 0L), waitingForCamera = optBoolean("waitingCamera", false))
 }
 
 internal fun encodeDay(day: CameraCaptureDay) = JSONObject().put("slot", day.slot).put("date", day.localMillis)

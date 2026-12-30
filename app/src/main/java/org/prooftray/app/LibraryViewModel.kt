@@ -40,11 +40,14 @@ import org.prooftray.app.ui.LibraryUiState
 import org.prooftray.app.ui.ExportDirectoryInfo
 import org.prooftray.app.ui.UiNotice
 import org.prooftray.app.ui.UiNoticeAction
+import org.prooftray.app.ui.withLocationNotice
 import org.prooftray.app.ui.withQueueConfirmation
 import org.prooftray.app.ui.PhotoEditorState
 import org.prooftray.app.camera.CameraClient
 import org.prooftray.app.camera.CameraMake
 import org.prooftray.app.camera.DownloadStatus
+import org.prooftray.app.camera.LocationSyncPhase
+import org.prooftray.app.camera.LocationSyncState
 import org.prooftray.app.domain.DownloadState
 import org.prooftray.app.color.LutRepository
 import org.prooftray.app.domain.ColorLookSettings
@@ -69,6 +72,25 @@ import org.prooftray.app.data.PhotoPreviewLoader
 import org.prooftray.app.domain.ExportFormat
 import org.prooftray.app.frame.FrameRepository
 import org.prooftray.app.data.withGeometryFrom
+
+internal fun shouldEmitLocationNotice(
+    state: LocationSyncState, lastEventKey: Pair<Long, Long>?, observeStartedAt: Long
+): Boolean {
+    if (state.eventSeq <= 0L || state.updatedAtMillis <= 0L) return false
+    val key = state.eventSeq to state.updatedAtMillis
+    if (key == lastEventKey) return false
+    return state.updatedAtMillis >= observeStartedAt - 1000L
+}
+
+internal fun locationSyncNotice(state: LocationSyncState): Pair<String, Long>? = when (state.phase) {
+    LocationSyncPhase.SYNCED -> {
+        val accuracy = state.accuracyMetres?.let { " · 约 ${it.toInt()} 米" }.orEmpty()
+        "位置同步成功：${state.lastRoute ?: "相机"}$accuracy" to 2000L
+    }
+    LocationSyncPhase.FAILED -> "位置同步失败：${state.lastError ?: state.message}" to 3500L
+    LocationSyncPhase.PAUSED -> "机身已暂停位置同步" to 3000L
+    else -> null
+}
 
 class LibraryViewModel(application: Application) : AndroidViewModel(application) {
     private data class PendingExport(val assets: List<PhotoAsset>, val options: ExportOptions)
@@ -120,7 +142,19 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             if (previous != state.value.manualImport.variant) browser.refresh()
         } }
         viewModelScope.launch { camera.autoState.collect { value -> mutableState.update { it.copy(automatic = value) } } }
-        viewModelScope.launch { camera.locationState.collect { value -> mutableState.update { it.copy(location = value) } } }
+        viewModelScope.launch {
+            var lastEventKey: Pair<Long, Long>? = null
+            val observeStartedAt = System.currentTimeMillis()
+            camera.locationState.collect { value ->
+                mutableState.update { it.copy(location = value) }
+                if (shouldEmitLocationNotice(value, lastEventKey, observeStartedAt)) {
+                    lastEventKey = value.eventSeq to value.updatedAtMillis
+                    locationSyncNotice(value)?.let { (message, lifetimeMs) -> showLocationNotice(message, lifetimeMs) }
+                } else if (value.eventSeq > 0L && value.updatedAtMillis > 0L) {
+                    lastEventKey = value.eventSeq to value.updatedAtMillis
+                }
+            }
+        }
         viewModelScope.launch { camera.failures.collect { showError(it) } }
         viewModelScope.launch { camera.catalogChanged.conflate().collect { reloadAssets(); delay(120) } }
         runOperation {
@@ -752,6 +786,12 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         val previous = autoImportNoticeId
         autoImportNoticeId = notice.id
         mutableState.update { it.copy(notices = it.notices.filterNot { item -> item.id == previous } + notice) }
+    }
+
+    private fun showLocationNotice(message: String, lifetimeMs: Long) {
+        val notice = UiNotice(UUID.randomUUID().toString(), message, "查看", UiNoticeAction.VIEW_LOCATION,
+            queueExpiresAt = SystemClock.elapsedRealtime() + lifetimeMs)
+        mutableState.update { it.copy(notices = it.notices.withLocationNotice(notice)) }
     }
 
     private fun showQueueConfirmation(message: String, action: UiNoticeAction) {

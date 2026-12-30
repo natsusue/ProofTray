@@ -15,6 +15,7 @@ internal fun UiNoticeAction.appTarget(): AppTarget? = when (this) {
     UiNoticeAction.VIEW_IMPORTS -> AppTarget.IMPORT_TASKS
     UiNoticeAction.VIEW_EXPORTS -> AppTarget.EXPORT_TASKS
     UiNoticeAction.VIEW_PHOTOS -> AppTarget.PHOTOS
+    UiNoticeAction.VIEW_LOCATION -> AppTarget.LOCATION
     UiNoticeAction.UNDO_EDIT -> null
 }
 

@@ -521,8 +521,9 @@ internal class SonyCameraController(
 private class SonyLocationChannel(
     owner: Any, private val control: SonyControl, private val session: SonyBleSession, private val selected: () -> Boolean
 ) : CameraLocationChannel(owner, SonyLocationProtocol.MAX_AGE_NANOS, "机身已暂停位置关联，请在机身确认后点「恢复同步」", periodSeconds = 10) {
+    override val paused: Boolean get() = session.locationSync.paused
     override fun isCurrent() = selected() && control.isCurrent(session)
-    override fun requested(manual: Boolean) = !session.locationSync.paused
+    override fun requested(manual: Boolean) = !paused
     override suspend fun prepare(resume: Boolean) = session.locationSync.prepare(resume)
     override suspend fun send(fix: CameraLocationFix): String {
         session.locationSync.send(fix, ::isCurrent)

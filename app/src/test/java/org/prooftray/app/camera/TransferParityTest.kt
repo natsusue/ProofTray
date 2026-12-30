@@ -161,9 +161,32 @@ class TransferParityTest {
         assertEquals(event, decodeStatus(JSONObject(encodeStatus(event).toString())))
         val automatic = AutoDownloadState(true, "ready", 42L, false, "complete", true)
         assertEquals(automatic, decodeAuto(JSONObject(encodeAuto(automatic).toString())))
-        val location = LocationSyncState(true, "ready", 4.5f, 37L)
-        assertEquals(location, decodeLocation(JSONObject(encodeLocation(location).toString())))
         assertEquals(CameraConnection(), decodeConnection(JSONObject(encodeConnection(CameraConnection()).toString())))
+    }
+
+    @Test fun locationStatePreservesResultsAndOptionalMetadataAcrossProcesses() {
+        val failed = LocationSyncState(true, "位置同步失败：定位超时", 4.5f, 37L, phase = LocationSyncPhase.FAILED,
+            lastRoute = "索尼蓝牙", lastError = "定位超时", eventSeq = 4_000_000_001L, updatedAtMillis = 1_800_000_000_000L)
+        val synced = failed.copy(message = "已同步", phase = LocationSyncPhase.SYNCED, lastError = null)
+        val waiting = synced.copy(message = "等待相机连接", phase = LocationSyncPhase.WAITING, waitingForCamera = true)
+        val standby = waiting.copy(message = "等待机身请求", waitingForCamera = false)
+        val startup = failed.copy(running = false, accuracyMetres = null, lastSentMillis = 0L, lastRoute = null)
+        for (value in listOf(failed, synced, waiting, standby, startup, LocationSyncState())) {
+            assertEquals(value, decodeLocation(JSONObject(encodeLocation(value).toString())))
+        }
+    }
+
+    @Test fun explicitNullLocationAccuracyDecodesAsAbsent() {
+        val data = JSONObject().put("running", true).put("message", "ok").put("accuracy", JSONObject.NULL).put("sent", 1L)
+        assertNull(decodeLocation(data).accuracyMetres)
+    }
+
+    @Test fun legacyAndUnknownLocationPhasesFallBackToRunningState() {
+        val legacy = JSONObject().put("running", true).put("message", "ready").put("accuracy", 4.5).put("sent", 37L)
+        val waiting = LocationSyncState(true, "ready", 4.5f, 37L, phase = LocationSyncPhase.WAITING)
+        assertEquals(waiting, decodeLocation(legacy))
+        assertEquals(waiting, decodeLocation(legacy.put("phase", "UNKNOWN")))
+        assertEquals(waiting.copy(running = false, phase = LocationSyncPhase.OFF), decodeLocation(legacy.put("running", false)))
     }
 
     @Test fun repeatedConfirmationsHaveDistinctIdsAndDoNotSurviveDisconnect() {

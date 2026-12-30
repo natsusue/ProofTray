@@ -245,7 +245,7 @@ class MainActivity : ComponentActivity() {
                     onSetPowerProfile = model::setPowerProfile,
                     onSetLocationSync = { enabled ->
                         if (!enabled) { model.setLocationSync(false); CameraLocationService.stop(this@MainActivity) }
-                        else access.withPermissions(state.settings.sonySelected, wifi = false) {
+                        else access.withPermissions(state.settings.sonySelected, wifi = false, notify = !state.settings.locationSync) {
                             if (granted(Manifest.permission.ACCESS_FINE_LOCATION)) startLocationSync()
                             else locationPermissions.launch(
                                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))

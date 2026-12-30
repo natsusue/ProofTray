@@ -32,23 +32,27 @@ import org.prooftray.app.domain.AutoDownloadKind
 import org.prooftray.app.domain.SonyImportOptions
 import org.prooftray.app.domain.DownloadVariant
 
-enum class UiNoticeAction { VIEW_IMPORTS, VIEW_EXPORTS, VIEW_PHOTOS, UNDO_EDIT }
+enum class UiNoticeAction { VIEW_IMPORTS, VIEW_EXPORTS, VIEW_PHOTOS, UNDO_EDIT, VIEW_LOCATION }
 data class UiNotice(
     val id: String, val message: String, val actionLabel: String? = null, val action: UiNoticeAction? = null, val photoId: String? = null,
     val queueExpiresAt: Long? = null
 ) {
+    internal val targetsTasks: Boolean get() = action == UiNoticeAction.VIEW_IMPORTS || action == UiNoticeAction.VIEW_EXPORTS
+
     internal fun queueTimeLeft(now: Long, onTasks: Boolean): Long? =
-        queueExpiresAt?.let { if (onTasks) 0L else (it - now).coerceAtLeast(0L) }
+        queueExpiresAt?.let { if (onTasks && targetsTasks) 0L else (it - now).coerceAtLeast(0L) }
 
     internal fun displayTimeoutMillis(now: Long, onTasks: Boolean): Long =
         queueTimeLeft(now, onTasks) ?: when (action) {
             null -> 1500L
             UiNoticeAction.UNDO_EDIT -> 4000L
+            UiNoticeAction.VIEW_LOCATION -> 2500L
             else -> 2000L
         }
 }
 
-internal fun List<UiNotice>.withQueueConfirmation(notice: UiNotice) = filterNot { it.queueExpiresAt != null } + notice
+internal fun List<UiNotice>.withQueueConfirmation(notice: UiNotice) = filterNot { it.queueExpiresAt != null && it.targetsTasks } + notice
+internal fun List<UiNotice>.withLocationNotice(notice: UiNotice) = filterNot { it.action == UiNoticeAction.VIEW_LOCATION } + notice
 
 data class ExportDirectoryInfo(val address: String, val displayName: String?)
 

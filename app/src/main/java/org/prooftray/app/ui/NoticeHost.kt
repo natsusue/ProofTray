@@ -54,7 +54,7 @@ import kotlinx.coroutines.launch
 
 private data class NoticeVisuals(
     override val message: String, override val actionLabel: String?, val timeoutMillis: Long,
-    val queueExpiresAt: Long? = null, val onTasks: Boolean = false, val maxTimeoutMillis: Long
+    val queueExpiresAt: Long? = null, val suppressOnTasks: Boolean = false, val maxTimeoutMillis: Long
 ) : SnackbarVisuals {
     override val withDismissAction: Boolean = false
     override val duration: SnackbarDuration = SnackbarDuration.Indefinite
@@ -91,7 +91,7 @@ internal fun NoticeHost(
                 return@LaunchedEffect
             }
             val visuals = NoticeVisuals(
-                notice.message, notice.actionLabel, timeout, notice.queueExpiresAt, onTasks,
+                notice.message, notice.actionLabel, timeout, notice.queueExpiresAt, suppressOnTasks = onTasks && notice.targetsTasks,
                 maxTimeoutMillis = if (notice.action == UiNoticeAction.UNDO_EDIT) 8000L else 5000L
             )
             val result = snackbar.showSnackbar(visuals)
@@ -130,7 +130,7 @@ private fun SwipeableSnackbar(data: SnackbarData) {
         val accessibilityManager = LocalAccessibilityManager.current
         LaunchedEffect(data) {
             val base = visuals.queueExpiresAt?.let {
-                if (visuals.onTasks) 0L else (it - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                if (visuals.suppressOnTasks) 0L else (it - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
             } ?: visuals.timeoutMillis
             if (base <= 0L) {
                 data.dismiss()

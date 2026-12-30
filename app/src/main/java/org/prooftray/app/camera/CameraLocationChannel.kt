@@ -11,6 +11,7 @@ internal data class CameraLocationFix(
 internal abstract class CameraLocationChannel(
     val owner: Any, val maxAgeNanos: Long, val idleMessage: String, val periodSeconds: Long? = null
 ) {
+    open val paused: Boolean get() = false
     abstract fun isCurrent(): Boolean
     abstract fun requested(manual: Boolean): Boolean
     open fun sampling(active: Boolean) = Unit
