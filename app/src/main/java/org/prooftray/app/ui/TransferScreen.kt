@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -31,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -38,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Locale
@@ -51,11 +55,19 @@ import org.prooftray.app.domain.ExportStatus
 import org.prooftray.app.domain.ExportTask
 import org.prooftray.app.domain.PhotoAsset
 
+internal fun transferTabLabel(base: String, active: Int, failed: Int): String = when {
+    active > 0 && failed > 0 -> "$base · $active 进行中 · $failed 失败"
+    active > 0 -> "$base · $active"
+    failed > 0 -> "$base · $failed 失败"
+    else -> base
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenActions, showExports: Boolean, onShowExports: (Boolean) -> Unit) {
     val source = if (showExports) 1 else 0
-    var view by rememberSaveable(source) { mutableStateOf(TaskView.ALL) }
+    var view by rememberSaveable { mutableStateOf(TaskView.ALL) }
+    val listState = key(source, view) { rememberLazyListState() }
     var filterMenu by remember(source) { mutableStateOf(false) }
     var clearing by remember { mutableStateOf(false) }
     val downloads = source == 0
@@ -74,13 +86,28 @@ internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenA
     val visibleCount = if (downloads) downloadRows.size else exportRows.size
     val activeCounts = listOf(state.downloads.count { it.taskView() == TaskView.ACTIVE },
         state.exports.count { it.status.taskView() == TaskView.ACTIVE })
+    val failedCounts = listOf(state.downloads.count { it.taskView() == TaskView.FAILED },
+        state.exports.count { it.status.taskView() == TaskView.FAILED })
+    val labels = listOf("相机导入", "照片导出")
+    val other = 1 - source
     Column(Modifier.fillMaxSize()) {
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
-            listOf("相机导入", "照片导出").forEachIndexed { index, label ->
-                SegmentedButton(selected = source == index, onClick = { onShowExports(index == 1) },
-                    shape = SegmentedButtonDefaults.itemShape(index, 2)) {
-                    Text(if (activeCounts[index] > 0) "$label · ${activeCounts[index]}" else label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            labels.forEachIndexed { index, label ->
+                SegmentedButton(selected = source == index, onClick = {
+                    if (index != source) view = TaskView.ALL
+                    onShowExports(index == 1)
+                }, shape = SegmentedButtonDefaults.itemShape(index, labels.size)) {
+                    Text(transferTabLabel(label, activeCounts[index], failedCounts[index]), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"))
                 }
+            }
+        }
+        if (activeCounts[source] == 0 && failedCounts[source] == 0 && failedCounts[other] > 0) {
+            ErrorNotice("${labels[other]}有 ${failedCounts[other]} 项失败", Modifier.padding(horizontal = 16.dp)) {
+                TextButton(onClick = {
+                    view = TaskView.FAILED
+                    onShowExports(!showExports)
+                }) { Text("查看失败项") }
             }
         }
         if (count > 0 || paused) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
@@ -124,7 +151,7 @@ internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenA
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 else TextButton(onClick = { view = TaskView.ALL }) { Text("显示全部任务") }
             }
-        } else LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
+        } else LazyColumn(state = listState, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
             if (downloads) items(downloadRows, key = { it.id }) { task ->
                 val sourceAsset = assetsById[task.asset.id] ?: task.asset
                 val thumbnail = if (task.status == DownloadStatus.COMPLETED && task.outputUri != null) {
@@ -150,7 +177,7 @@ internal fun TransferScreen(state: TransferScreenState, actions: TransferScreenA
 @Composable
 private fun TaskRow(
     asset: PhotoAsset, name: String, status: String, detail: String, failed: Boolean, progress: Float?, onOpen: (() -> Unit)?,
-    action: @Composable () -> Unit
+    running: Boolean = progress != null, action: @Composable () -> Unit
 ) {
     var showingError by remember(name, detail) { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth().clickable(enabled = onOpen != null || failed) {
@@ -161,15 +188,18 @@ private fun TaskRow(
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                Text(status, style = MaterialTheme.typography.labelSmall,
-                    color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                StatusPill(status, when {
+                    failed -> StatusTone.ERROR
+                    running -> StatusTone.ACCENT
+                    else -> StatusTone.NEUTRAL
+                })
             }
-            if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
+            if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = if (failed) 3 else 2, overflow = TextOverflow.Ellipsis)
             if (failed) TextButton(onClick = { showingError = true }, contentPadding = PaddingValues(0.dp)) { Text("查看原因") }
             if (progress != null) LinearProgressIndicator(progress = { progress.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth().height(2.dp))
+                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape))
         }
         action()
     }
@@ -209,7 +239,7 @@ private fun DownloadRow(task: TransferUiState, thumbnail: PhotoAsset, actions: T
     }
     val progress = if (running && task.expectedBytes > 0) (task.received.toDouble() / task.expectedBytes).toFloat().coerceAtMost(0.99f) else null
     val open = task.outputUri?.takeIf { task.status == DownloadStatus.COMPLETED }?.let { uri -> { onOpenOutput(uri) } }
-    TaskRow(thumbnail, task.asset.name, status, detail.replace("下载", "导入").replace("原图", "原片"), failed, progress, open) {
+    TaskRow(thumbnail, task.asset.name, status, detail.replace("下载", "导入").replace("原图", "原片"), failed, progress, open, running) {
         when (task.status) {
             DownloadStatus.WAITING -> Row(verticalAlignment = Alignment.CenterVertically) {
                 if (task.canRetry) {

@@ -8,14 +8,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
@@ -29,7 +33,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,30 +71,37 @@ internal fun SettingsScreen(
     val connection = cameraConnectionSummary(state).title
     LazyColumn(contentPadding = PaddingValues(bottom = 8.dp)) {
         item(key = "camera-header") { SettingsHeader("相机与导入") }
-        SettingsSection.entries.forEach { option ->
-            item(key = option.name) {
-                val value = when (option) {
-                    SettingsSection.DEVICES -> settings.selectedName.takeIf { it.isNotBlank() }?.let { "$it · $connection" }
-                        ?: if (settings.cameras.isEmpty()) "未添加" else "待选择 · ${settings.cameras.size} 台相机"
-                    SettingsSection.AUTO -> when {
-                        !settings.automaticEnabled -> "关闭"
-                        !settings.sonySelected -> autoKind.label()
-                        settings.sonyTransferNotifications && settings.sonyDifferenceEnabled -> "机身选片和差量导入"
-                        settings.sonyTransferNotifications -> "机身选片通知"
-                        else -> "差量导入"
+        item(key = "camera") {
+            SettingsCardGroup(Modifier.padding(horizontal = 16.dp)) {
+                SettingsSection.entries.forEachIndexed { index, option ->
+                    if (index > 0) SettingsDivider()
+                    val value = when (option) {
+                        SettingsSection.DEVICES -> settings.selectedName.takeIf { it.isNotBlank() }?.let { "$it · $connection" }
+                            ?: if (settings.cameras.isEmpty()) "未添加" else "待选择 · ${settings.cameras.size} 台相机"
+                        SettingsSection.AUTO -> when {
+                            !settings.automaticEnabled -> "关闭"
+                            !settings.sonySelected -> autoKind.label()
+                            settings.sonyTransferNotifications && settings.sonyDifferenceEnabled -> "机身选片和差量导入"
+                            settings.sonyTransferNotifications -> "机身选片通知"
+                            else -> "差量导入"
+                        }
+                        SettingsSection.IMPORT -> state.manualImport.variant.label()
+                        SettingsSection.LOCATION -> if (settings.locationSync) "开启" else "关闭"
+                        SettingsSection.POWER -> settings.powerProfile.label()
                     }
-                    SettingsSection.IMPORT -> state.manualImport.variant.label()
-                    SettingsSection.LOCATION -> if (settings.locationSync) "开启" else "关闭"
-                    SettingsSection.POWER -> settings.powerProfile.label()
+                    SettingsRow(option.title, option.glyph, value) { section = option }
                 }
-                SettingsRow(option.title, option.glyph, value) { section = option }
             }
         }
         item(key = "general-header") { SettingsHeader("通用") }
-        item(key = "color") {
-            SettingsRow("调色与边框", AppGlyph.FRAME, "${state.luts.size + state.removedLuts.size} 个 LUT · ${state.colorPresets.size} 个预设", onManage)
+        item(key = "general") {
+            SettingsCardGroup(Modifier.padding(horizontal = 16.dp)) {
+                val resources = "${state.luts.size + state.removedLuts.size} 个 LUT · ${state.colorPresets.size} 个预设"
+                SettingsRow("调色与边框", AppGlyph.FRAME, resources, onManage)
+                SettingsDivider()
+                SettingsRow("关于 ${stringResource(R.string.app_name)}", AppGlyph.INFO, onClick = onAbout)
+            }
         }
-        item(key = "about") { SettingsRow("关于 ${stringResource(R.string.app_name)}", AppGlyph.INFO, onClick = onAbout) }
     }
     section?.let { selected ->
         val dismiss = { section = null }
@@ -115,7 +129,7 @@ internal fun SettingsScreen(
                             Text("无法生成副本时可接收不超过 16 MiB 的 JPEG 或 HEIF 原片。", style = MaterialTheme.typography.bodySmall)
                             TextButton(onClick = actions.onCheckBluetoothTransfers, enabled = !state.automatic.checking) { Text("检查待传照片") }
                         } else {
-                            Text("OpenBridge 原片模式仅自动接收连接后新拍的照片。", style = MaterialTheme.typography.bodySmall)
+                            Text("仅自动导入连接后新拍的原片。", style = MaterialTheme.typography.bodySmall)
                             SettingSwitch("在尼康机身热点上也自动收原片", settings.nikonHotspotImport, actions.onSetNikonHotspotImport)
                         }
                     }
@@ -233,8 +247,14 @@ private fun SettingsHeader(title: String) {
 }
 
 @Composable
+private fun SettingsDivider() {
+    HorizontalDivider(Modifier.padding(start = 56.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+}
+
+@Composable
 private fun SettingsRow(title: String, glyph: AppGlyph, value: String? = null, onClick: () -> Unit) {
     ListItem(modifier = Modifier.clickable(onClick = onClick), headlineContent = { Text(title) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         supportingContent = value?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
         leadingContent = { AppIcon(glyph, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
         trailingContent = { AppIcon(AppGlyph.FORWARD, tint = MaterialTheme.colorScheme.onSurfaceVariant) })
@@ -291,9 +311,10 @@ private fun DeviceChoices(title: String, devices: List<BleCamera>, selected: Str
 
 @Composable
 private fun SettingSwitch(label: String, checked: Boolean, onChecked: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clip(MaterialTheme.shapes.small)
+        .toggleable(value = checked, role = Role.Switch, onValueChange = onChecked), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        Switch(checked = checked, onCheckedChange = onChecked)
+        Switch(checked = checked, onCheckedChange = null)
     }
 }
 
